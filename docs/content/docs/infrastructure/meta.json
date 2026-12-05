@@ -1,0 +1,12 @@
+{
+  "title": "Infrastructure",
+  "pages": [
+    "index",
+    "manifest",
+    "declarations",
+    "composite-kinds",
+    "environments",
+    "cli",
+    "limits"
+  ]
+}

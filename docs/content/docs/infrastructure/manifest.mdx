@@ -1,0 +1,105 @@
+---
+title: Infrastructure manifest
+description: Reference for the AxiomDeps.toml of an infrastructure project, its required fields, the projects table, forbidden keys and the entry file.
+pageType: reference
+---
+
+Every infrastructure project has an `AxiomDeps.toml` beside its entry file.
+This page lists the fields the infrastructure compiler accepts and the rules it
+enforces with `AIN131`.
+
+<StatusNote status="experimental" title="Experimental">
+The `infrastructure` manifest type is Experimental.
+</StatusNote>
+
+## Minimal manifest
+
+```toml title="infra/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+```
+
+| Field | Required | Rule |
+| --- | --- | --- |
+| `type` | yes | Must be `"infrastructure"`. A missing manifest or another type is `AIN104` for the infrastructure compiler. |
+| `targets` | yes | Must be exactly `["server"]`. |
+| `[projects.<alias>]` | no | Sibling projects that resources refer to. See below. |
+
+## The `projects` table
+
+A `sqlDatabase` resource names the database project it provisions by an alias
+declared here.
+
+```toml title="infra/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+
+[projects.database]
+path = "../database"
+kind = "database"
+```
+
+```acore title="Acore excerpt: infra/main.acore"
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+```
+
+| Key | Rule |
+| --- | --- |
+| alias | Matches `[a-z][a-z0-9-]{0,62}`. |
+| `path` | A relative, portable, normal directory path. Absolute paths, drive letters and characters such as `\`, `:`, `*`, `?` and `"` are refused. |
+| `kind` | One of `backend`, `database` or `frontend`. |
+
+The table is checked for its shape only. The compiler does not open the
+sibling project, so a `path` that does not exist is not reported yet. A
+`sqlDatabase(project:)` alias that is not declared, or whose `kind` is not
+`database`, is `AIN305`.
+
+The `projects` table is allowed only in an infrastructure manifest. In any
+other manifest type it is `AIN131`.
+
+## Keys an infrastructure manifest refuses
+
+Each of these is `AIN131` with the key named in the message:
+
+| Key | Why |
+| --- | --- |
+| `framework` | Infrastructure has no application framework. |
+| `contracts`, `audiences`, `extensions` | These belong to application projects. |
+| dependency environments, dependency registries, dependency policy | Infrastructure projects do not resolve application dependencies. |
+| `[auth]` | Authentication is configured in the backend. |
+
+Any `[packages.<alias>]` entry is refused with `AIN112`: infrastructure
+packages cannot be consumed yet. A `[packages.<alias>]` entry with
+`kind = "infrastructure"` is also refused with `AIN112` in backend, frontend
+and database manifests.
+
+## Entry file and imports
+
+The entry file is `main.acore` beside the manifest. `axiom infra --entry <FILE>`
+names another file, relative to the project folder; see
+[axiom infra](/infrastructure/cli#common-options).
+It must contain exactly one `project(id:, version:)` declaration (`AIN115`).
+`id` is a dotted lower-case identifier and becomes the package name; `version`
+is a semantic version.
+
+Other files join the project with `import`:
+
+```acore title="Acore excerpt: infra/main.acore"
+import "queues.acore"
+import "storage/buckets.acore"
+```
+
+| Rule | Code |
+| --- | --- |
+| The path is relative, portable, normal and ends in `.acore`. | `AIN105` |
+| Imports do not form a cycle. | `AIN106` |
+| The file exists in the project and is not under another `AxiomDeps.toml`. | `AIN107` |
+| At most 128 files, 1 MiB of source in total and 256 KiB per file. | `AIN102` |
+
+An `import` names a file in the same project only. Package aliases are not
+accepted in `import`.
+
+## Related
+
+- [Declarations](/infrastructure/declarations)
+- [Limits and availability](/infrastructure/limits)

@@ -1,0 +1,138 @@
+---
+title: Composite kinds
+description: Define your own infrastructure kinds that group resources and outputs behind typed parameters, then instantiate and override them per environment.
+pageType: reference
+---
+
+A composite kind packages several resources and outputs behind a few typed
+parameters. Each instance expands at compile time into ordinary resources with
+dotted names, so the plan is the same as if you had written them by hand.
+
+<StatusNote status="experimental" title="Experimental">
+Composite kinds are Experimental. A kind is local to the project that defines
+it; kinds cannot be shared through packages yet.
+</StatusNote>
+
+## Define and instantiate a kind
+
+```acore title="Acore excerpt: infra/main.acore"
+kind UploadPipeline(
+  retention: Duration(default: 7d),
+  access: BucketAccess(default: BucketAccess.private),
+  key: Key(optional: true)
+) {
+  bucket files(
+    access: Args.access,
+    expire: [rule(prefix: "tmp/", after: Args.retention)],
+    encryption: Args.key,
+  )
+  queue events(visibility: 60s, deadLetter: deadLetter(after: 5))
+  output filesBucket(value: Buckets.files.name)
+}
+
+UploadPipeline avatars()
+UploadPipeline documents(retention: 30d, on: Providers.archive)
+```
+
+A kind is declared at the top level with an upper camel case name. Its
+parameters are written `name: Type` (required), `name: Type(default: value)`
+or `name: Type(optional: true)`. `default` and `optional` cannot be combined.
+
+An instance is `KindName instanceName(arguments)`. Besides the kind's
+parameters it accepts `on`, `labels` and `renamedFrom`. `on:` sets the provider
+for inner resources that do not set their own; `labels` merge, with the inner
+resource's keys winning.
+
+## Parameter types
+
+| Type | Notes |
+| --- | --- |
+| `String`, `Int32`, `Int64`, `Bool`, `Duration`, `Size` | Literal values. |
+| any enumeration, such as `BucketAccess` | |
+| `List<String>` | Required only. |
+| `Output<String>` | A deferred value. Inside the body it may only reach an `output(value:)`. Required only. |
+| `Provider`, `Bucket`, `Queue`, `Topic`, `Collection`, `Cache`, `SqlDatabase`, `Secret`, `Key` | A reference to a project resource, passed in from outside. |
+
+Parameter names cannot be `on`, `labels`, `renamedFrom`, `name`, `removal`,
+`options` or `from` (`AIN184`).
+
+## What a body may contain
+
+- Resource declarations (`bucket`, `queue`, `topic`, `subscription`,
+  `collection`, `cache`, `sqlDatabase`, `secret`, `encryptionKey`).
+- `output` declarations, which become attributes of each instance.
+- Instances of other kinds.
+
+`project`, `module`, `import`, `provider`, `environment`, `parameter`,
+`override` and `kind` are `AIN111` inside a body.
+
+A body sees only its own declarations and `Args.<parameter>`. A reference to
+anything outside the body, such as `Parameters.x` or a top-level
+`Buckets.logs`, is `AIN187`: pass it in as a parameter instead. `options:` is
+also `AIN187` inside a body; set provider options with an override on the inner
+resource. `Args` outside a body, or `Args.x` that names no parameter, is
+`AIN186`.
+
+`Args.x` replaces the whole argument value or one interpolation placeholder.
+When `x` is an optional parameter that was not passed, the argument behaves as
+if it were omitted.
+
+## Names and references
+
+| Item | Example |
+| --- | --- |
+| Instance namespace | The plural of the kind name: `UploadPipeline` gives `UploadPipelines`. Words ending in `s`, `x`, `z`, `ch` or `sh` add `es`; a consonant followed by `y` becomes `ies`. |
+| Inner resource | `UploadPipelines.avatars.files` |
+| Inner output | `UploadPipelines.avatars.filesBucket` |
+| Logical id of an inner resource | `bucket.avatars.files` |
+
+Inner resources are not registered in `Buckets`, `Queues` and the other kind
+namespaces; reach them through the instance. `renamedFrom:` on an instance
+renames every inner logical id.
+
+| Mistake | Code |
+| --- | --- |
+| The plural equals a built-in namespace or another kind's plural | `AIN182` |
+| An inner output and an inner resource share a name | `AIN183` |
+| An instance of a kind that does not exist | `AIN185` |
+
+## Override an inner resource
+
+A top-level override changes an inner resource in every environment. An
+environment override changes it in that environment and applies after the
+top-level one.
+
+```acore title="Acore excerpt"
+override bucket UploadPipelines.avatars.files(versioning: true)
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter productionAccount(value: "123456789012")
+  provider cloud(region: "ap-south-1", account: Parameters.productionAccount)
+  override bucket UploadPipelines.avatars.files(
+    options: Aws.S3.Bucket(tieringAfter: 30d),
+  )
+}
+```
+
+The parameters of an instance itself cannot be overridden
+(`override UploadPipeline UploadPipelines.avatars(...)` is `AIN244`). Pass a
+`Parameters.x` as the instance argument instead. See
+[Environments and overrides](/infrastructure/environments#overrides).
+
+## Bounds
+
+| Bound | Value | Code |
+| --- | --- | --- |
+| Kinds that use each other in a cycle | not allowed | `AIN180` |
+| Nesting depth of instances | 4 | `AIN181` |
+| Resources produced by one top-level instance | 64 | `AIN181` |
+| Kinds per project | 64 | `AIN181` |
+| Resources in the project after expansion | 512 | `AIN160` |
+
+A diagnostic inside an expansion points at the inner declaration and adds a
+related location at the instance.
+
+## Related
+
+- [Declarations](/infrastructure/declarations)
+- [Limits and availability](/infrastructure/limits)

@@ -10,6 +10,7 @@
     "backend",
     "frontend",
     "database",
+    "infrastructure",
     "authentication",
     "examples",
     "---Use your own stack---",

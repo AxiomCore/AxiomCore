@@ -107,7 +107,41 @@ fn failed(message: impl Into<String>) -> anyhow::Error {
 }
 
 pub async fn handle(args: &InfraArgs) -> Result<()> {
-    execute(args)
+    let result = execute(args);
+    if result.as_ref().err().is_some_and(|e| e.is::<ClosedPipe>()) {
+        // The reader went away (`| head`): stop quietly with the status a
+        // shell reports for SIGPIPE (128 + 13), no message, no panic.
+        std::process::exit(CLOSED_PIPE_STATUS);
+    }
+    result
+}
+
+/// Exit status after stdout's reader closed the pipe: 128 + SIGPIPE.
+pub const CLOSED_PIPE_STATUS: i32 = 141;
+
+/// Stdout was a pipe whose reader closed it.
+#[derive(Debug)]
+pub struct ClosedPipe;
+
+impl std::fmt::Display for ClosedPipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stdout closed")
+    }
+}
+
+impl std::error::Error for ClosedPipe {}
+
+/// Write to stdout. `println!` panics when the reader has closed the pipe;
+/// this returns `ClosedPipe` instead, which `handle` turns into a quiet exit.
+fn out(text: impl std::fmt::Display) -> Result<()> {
+    write_out(&mut std::io::stdout().lock(), text)
+}
+
+fn write_out(w: &mut impl Write, text: impl std::fmt::Display) -> Result<()> {
+    match write!(w, "{text}").and_then(|()| w.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(ClosedPipe.into()),
+        other => Ok(other?),
+    }
 }
 
 pub fn execute(args: &InfraArgs) -> Result<()> {
@@ -130,8 +164,7 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
             let compiled = compile_at(&start, args.entry.as_deref())?;
             let format = if args.json { GraphFormat::Json } else { *format };
             let plan = compiled_plan(&compiled)?;
-            println!("{}", graph(plan, format));
-            Ok(())
+            out(format_args!("{}\n", graph(plan, format)))
         }
     }
 }
@@ -289,20 +322,20 @@ pub fn check_json(compiled: &Compiled) -> Value {
 
 fn report_check(compiled: &Compiled, as_json: bool) -> Result<()> {
     if as_json {
-        println!("{}", check_json(compiled));
+        out(format_args!("{}\n", check_json(compiled)))?;
     } else {
-        print!("{}", render_diagnostics(&compiled.output.diagnostics, &compiled.input));
+        out(render_diagnostics(&compiled.output.diagnostics, &compiled.input))?;
     }
     if compiled.errors() > 0 {
         return Err(failed(summary_line(compiled)));
     }
     if !as_json {
         let w = compiled.warnings();
-        println!(
-            "Valid infrastructure project: {} ({w} warning{})",
+        out(format_args!(
+            "Valid infrastructure project: {} ({w} warning{})\n",
             compiled.root.display(),
             if w == 1 { "" } else { "s" }
-        );
+        ))?;
     }
     Ok(())
 }
@@ -432,8 +465,8 @@ fn write_private_pair(files: &[(&Path, &Vec<u8>)]) -> Result<()> {
 
 fn print_built(built: &Built, as_json: bool) -> Result<()> {
     if as_json {
-        println!(
-            "{}",
+        out(format_args!(
+            "{}\n",
             json!({
                 "package": built.package,
                 "packageSha256": built.package_sha256,
@@ -442,17 +475,20 @@ fn print_built(built: &Built, as_json: bool) -> Result<()> {
                 "contractSha256": built.contract_sha256,
                 "diagnostics": built.warnings,
             })
-        );
+        ))?;
     } else {
         if let Some(warnings) = built.warnings.as_array() {
             for w in warnings {
                 eprintln!("warning[{}]: {}", w["code"].as_str().unwrap_or(""), w["message"].as_str().unwrap_or(""));
             }
         }
-        println!("Built infrastructure contract package: {}", built.package.display());
-        println!("  sha256 {}", built.package_sha256);
-        println!("Built infrastructure plan (private): {}", built.plan.display());
-        println!("  sha256 {}", built.plan_sha256);
+        out(format_args!(
+            "Built infrastructure contract package: {}\n  sha256 {}\nBuilt infrastructure plan (private): {}\n  sha256 {}\n",
+            built.package.display(),
+            built.package_sha256,
+            built.plan.display(),
+            built.plan_sha256
+        ))?;
     }
     Ok(())
 }
@@ -517,7 +553,7 @@ fn fmt(start: &Path, entry: Option<&str>, files: &[PathBuf], write: bool, check:
                     if targets.len() > 1 {
                         eprintln!("==> {label} <==");
                     }
-                    print!("{formatted}");
+                    out(&formatted)?;
                 } else if !as_json && is_changed {
                     eprintln!("{} {label}", if write { "Formatted" } else { "Not formatted:" });
                 }
@@ -548,7 +584,7 @@ fn fmt(start: &Path, entry: Option<&str>, files: &[PathBuf], write: bool, check:
         }
     }
     if as_json {
-        println!("{}", json!({"files": results, "changed": changed, "refused": refused}));
+        out(format_args!("{}\n", json!({"files": results, "changed": changed, "refused": refused})))?;
     }
     if refused > 0 {
         return Err(failed(format!("{refused} file(s) could not be formatted")));
@@ -604,11 +640,10 @@ fn inspect(start: &Path, entry: Option<&str>, path: Option<&Path>, as_json: bool
         );
     };
     if as_json {
-        println!("{document}");
+        out(format_args!("{document}\n"))
     } else {
-        print!("{text}");
+        out(text)
     }
-    Ok(())
 }
 
 /// Decode and validate an infrastructure contract package.
@@ -628,7 +663,23 @@ pub fn read_package(path: &Path) -> Result<(PackageIdentity, InfrastructureContr
 /// Decode and validate an infrastructure plan.
 pub fn read_plan(path: &Path) -> Result<Plan> {
     let bytes = std::fs::read(path).with_context(|| format!("Read {}", path.display()))?;
-    Plan::from_canonical_bytes(&bytes).with_context(|| format!("{} is not a valid infrastructure plan", path.display()))
+    Plan::from_canonical_bytes(&bytes).map_err(|e| plan_error(path, e))
+}
+
+/// A plan in another (or no) format names the file and the format accepted;
+/// any other defect keeps its code under "not a valid infrastructure plan".
+fn plan_error(path: &Path, error: axiom_lib::infrastructure::InfraError) -> anyhow::Error {
+    if error.code == axiom_lib::infrastructure::codes::FORMAT_UNSUPPORTED {
+        anyhow::anyhow!(
+            "{}: {}: {}; infrastructure plans have `\"format\": \"{}\"`",
+            error.code,
+            path.display(),
+            error.message,
+            axiom_lib::infrastructure::PLAN_FORMAT
+        )
+    } else {
+        anyhow::Error::new(error).context(format!("{} is not a valid infrastructure plan", path.display()))
+    }
 }
 
 fn contract_summary(contract: &InfrastructureContractIR) -> String {
@@ -1005,6 +1056,41 @@ mod tests {
         std::fs::write(&built.plan, bytes).unwrap();
         assert!(read_plan(&built.plan).is_err());
         assert!(execute(&args(dir.path(), true, InfraAction::Inspect { path: Some(dir.path().join("x.txt")) })).is_err());
+    }
+
+    #[test]
+    fn plan_without_a_format_names_the_file_and_the_accepted_format() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [("none.plan.json", "{}"), ("other.plan.json", "{\"format\":\"x/v9\"}")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let error = format!("{:#}", read_plan(&path).unwrap_err());
+            assert!(error.starts_with("AXINFRA_FORMAT_UNSUPPORTED: "), "{error}");
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains("\"format\": \"axiom-infrastructure-plan/v1\""), "{error}");
+        }
+    }
+
+    /// A writer whose reader has gone, as stdout is under `| head`.
+    struct ClosedReader;
+
+    impl Write for ClosedReader {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_pipe_is_a_quiet_stop_not_a_panic() {
+        let error = write_out(&mut ClosedReader, "{}\n").unwrap_err();
+        assert!(error.is::<ClosedPipe>(), "{error}");
+        let mut sink = Vec::new();
+        write_out(&mut sink, format_args!("{}\n", 1)).unwrap();
+        assert_eq!(sink, b"1\n");
+        assert_eq!(CLOSED_PIPE_STATUS, 128 + libc::SIGPIPE);
     }
 
     #[test]

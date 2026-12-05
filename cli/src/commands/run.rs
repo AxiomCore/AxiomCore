@@ -48,8 +48,8 @@ fn default_application_version() -> String {
 }
 
 /// IF1 L1 gate: `axiom run` never classifies infrastructure as a backend or
-/// general source. Running infrastructure locally arrives with the sandbox.
-pub const INFRASTRUCTURE_RUN_REFUSAL: &str = "AIN158: infrastructure declarations require the offline infrastructure compiler; `axiom run` cannot run an infrastructure project. Check and build it with `axiom infra`; running infrastructure locally arrives with the sandbox";
+/// general source.
+pub const INFRASTRUCTURE_RUN_REFUSAL: &str = "AIN158: infrastructure declarations require the offline infrastructure compiler; `axiom run` cannot run an infrastructure project. Check and build it with `axiom infra`.";
 
 pub fn classify_acore_source(source: &Path) -> Result<AcoreSourceKind> {
     if source.extension().is_some_and(|e| e == "axiom") {
@@ -690,7 +690,8 @@ mod tests {
     fn assert_refused(path: &Path) {
         let error = format!("{:#}", classify_acore_source(path).unwrap_err());
         assert!(error.starts_with("AIN158: "), "{error}");
-        assert!(error.contains("`axiom infra`"), "{error}");
+        assert!(error.ends_with("Check and build it with `axiom infra`."), "{error}");
+        assert!(!error.contains("sandbox") && !error.contains("arrives"), "{error}");
     }
 
     #[test]

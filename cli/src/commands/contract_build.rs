@@ -16,8 +16,8 @@ pub enum Kind {
     Backend,
     Frontend,
     Database,
-    /// IF1: recognised so it is never built as a backend; refused with `AIN158`
-    /// until `axiom infra` dispatch lands.
+    /// IF1: compiled by the offline infrastructure compiler (`axiom infra`),
+    /// never built as a backend.
     Infrastructure,
 }
 
@@ -30,15 +30,6 @@ impl Kind {
             Self::Infrastructure => "infrastructure",
         }
     }
-}
-
-pub const INFRASTRUCTURE_BUILD_REFUSAL: &str = "AIN158: infrastructure declarations require the offline infrastructure compiler; this is an infrastructure project, so use `axiom infra build`";
-
-fn refuse_infrastructure(kind: Kind) -> Result<()> {
-    if kind == Kind::Infrastructure {
-        bail!("{INFRASTRUCTURE_BUILD_REFUSAL}");
-    }
-    Ok(())
 }
 
 pub struct Source {
@@ -152,7 +143,6 @@ pub struct Options<'a> {
 }
 
 pub fn validate_options(kind: Kind, options: Options<'_>) -> Result<()> {
-    refuse_infrastructure(kind)?;
     if kind != Kind::Backend
         && (options.variant.is_some()
             || options.compatibility_baseline.is_some()
@@ -312,6 +302,10 @@ pub fn validate_output(path: &Path) -> Result<()> {
 pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> Result<PathBuf> {
     let source = source(file)?;
     validate_options(source.kind, options)?;
+    if source.kind == Kind::Infrastructure {
+        // `<name>.axiom` and `<name>.plan.json` (IF1 DC10), or `--out` and its plan beside it.
+        return super::infra::build_source(&source.path, output);
+    }
     if let Some(baseline) = options.frozen_interface {
         verify_frozen_interface(file, options.variant, baseline)?;
     }
@@ -344,7 +338,7 @@ pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> 
             }
             write_artifact(&output, &serde_jcs::to_vec(&contract)?)?;
         }
-        Kind::Infrastructure => refuse_infrastructure(source.kind)?,
+        Kind::Infrastructure => unreachable!("infrastructure returns above"),
     }
     println!(
         "Built {} contract: {}",
@@ -356,6 +350,7 @@ pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> 
 
 pub fn check(file: &Path, options: Options<'_>, json: bool) -> Result<()> {
     let mut kind = None;
+    let mut infrastructure_diagnostics = None;
     let result = (|| -> Result<serde_json::Value> {
         let source = source(file)?;
         kind = Some(source.kind);
@@ -375,14 +370,20 @@ pub fn check(file: &Path, options: Options<'_>, json: bool) -> Result<()> {
             }
             Kind::Frontend => Ok(serde_json::to_value(compile_frontend(&source, options)?.1)?),
             Kind::Infrastructure => {
-                refuse_infrastructure(source.kind)?;
-                unreachable!("infrastructure is refused above")
+                let (diagnostics, failure) = super::infra::check_source(&source.path)?;
+                infrastructure_diagnostics = Some(diagnostics.clone());
+                match failure {
+                    Some(report) => bail!("{report}"),
+                    None => Ok(diagnostics),
+                }
             }
         }
     })();
-    let diagnostics = match &result {
-        Ok(diagnostics) => diagnostics.clone(),
-        Err(error) => serde_json::json!([format!("{error:#}")]),
+    let diagnostics = match (&result, infrastructure_diagnostics) {
+        (Ok(diagnostics), _) => diagnostics.clone(),
+        // The compiler's structured `AIN` diagnostics, not the rendered text.
+        (Err(_), Some(diagnostics)) => diagnostics,
+        (Err(error), None) => serde_json::json!([format!("{error:#}")]),
     };
     if json {
         println!(
@@ -457,13 +458,12 @@ mod tests {
     }
 
     fn refused(result: Result<impl Sized>) {
-        let error = format!("{:#}", result.err().expect("infrastructure must be refused"));
-        assert!(error.starts_with("AIN158: "), "{error}");
-        assert!(error.contains("`axiom infra build`"), "{error}");
+        let error = format!("{:#}", result.err().expect("invalid infrastructure must fail"));
+        assert!(error.contains("(AIN"), "infrastructure diagnostics, not a backend error: {error}");
     }
 
     #[test]
-    fn infrastructure_projects_are_refused_never_built_as_backend() {
+    fn infrastructure_projects_go_to_the_infrastructure_compiler_never_the_backend() {
         let valid = "format = \"axiom-deps/v2\"\ntype = \"infrastructure\"\ntargets = [\"server\"]\n";
         // Malformed for the strict reader; still classified on the authored type.
         let malformed = "format = \"axiom-deps/v2\"\ntype = \"infrastructure\"\ntargets = [\"web\"]\n";
@@ -477,12 +477,13 @@ mod tests {
                 let source = source(&file).unwrap();
                 assert_eq!(source.kind, Kind::Infrastructure);
                 assert_eq!(source.kind.name(), "infrastructure");
-                refused(validate_options(source.kind, Options::default()));
+                validate_options(source.kind, Options::default()).unwrap();
                 refused(check(&file, Options::default(), true));
                 let out = file.with_file_name("out.axiom");
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 refused(runtime.block_on(build(&file, Some(&out), Options::default())));
-                assert!(!out.exists(), "nothing is written on refusal");
+                assert!(!out.exists(), "nothing is written on failure");
+                assert!(!file.with_file_name("out.plan.json").exists());
             }
         }
     }

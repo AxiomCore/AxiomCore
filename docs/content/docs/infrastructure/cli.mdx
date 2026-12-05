@@ -251,6 +251,11 @@ Plan shop.infra (axiom-infrastructure-plan/v1, private)
 On a project folder, `inspect` compiles the source and prints the contract
 summary followed by the plan summary.
 
+Every `axiom infra` subcommand can be piped into a command that stops reading
+early, such as `axiom infra inspect --json | head`. When the reader closes the
+pipe, the command stops without a message and exits with status 141, the
+status a shell reports for a closed pipe.
+
 A package or plan that is not valid is refused with status 1, for example:
 
 ```text title="Output: a plan that is not canonical"
@@ -260,7 +265,14 @@ Caused by:
     AIN127: axiom-infrastructure-plan/v1 document is not canonical JCS
 ```
 
-The `AIN127` to `AIN134` codes cover these refusals; see
+A file that is not an infrastructure plan at all, such as one with no `format`
+key, is refused with the file name and the format a plan has:
+
+```text title="Output: a file with no format key"
+Error: AXINFRA_FORMAT_UNSUPPORTED: notes.plan.json: missing `format` key; infrastructure plans have `"format": "axiom-infrastructure-plan/v1"`
+```
+
+The `AIN127` to `AIN134` codes cover the other refusals; see
 [Error codes](/reference/error-codes#infrastructure-diagnostics-ain).
 
 ## axiom infra graph
@@ -313,7 +325,7 @@ no error. `axiom build` writes and prints the same two files as
 `axiom run` does not run an infrastructure project. It exits with status 1:
 
 ```text title="Output: axiom run main.acore"
-Error: AIN158: infrastructure declarations require the offline infrastructure compiler; `axiom run` cannot run an infrastructure project. Check and build it with `axiom infra`; running infrastructure locally arrives with the sandbox
+Error: AIN158: infrastructure declarations require the offline infrastructure compiler; `axiom run` cannot run an infrastructure project. Check and build it with `axiom infra`.
 ```
 
 Cloud planning and applying are not available, and `axiom infra` has no

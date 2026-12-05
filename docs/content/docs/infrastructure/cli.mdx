@@ -8,12 +8,11 @@ pageType: reference
 five subcommands work offline: they read local files, never contact a cloud
 provider and never read cloud credentials or Axiom Cloud login.
 
-<StatusNote status="experimental" title="Experimental">
-The `axiom infra` commands are Experimental. Their flags and output can change
-between releases.
+<StatusNote status="experimental" title="Experimental, not yet released">
+The `axiom infra` commands are Experimental and are not in any released Axiom
+CLI yet. Do not rely on them until a release lists them. Their flags and output
+can change between releases.
 </StatusNote>
-
-{/* TODO(CLI): replace every Usage block and flag table below with the real `--help` output of the released CLI, and name the CLI version. */}
 
 ```mermaid title="Offline infrastructure commands"
 flowchart LR
@@ -27,120 +26,301 @@ flowchart LR
   S --> G[infra graph]
 ```
 
-The project is found from the current directory or from `--project <dir>`.
-The entry file is `main.acore` beside `AxiomDeps.toml` unless `--entry` names
-another file.
+```text title="Usage"
+axiom infra [OPTIONS] <COMMAND>
+```
 
-{/* TODO(CLI): confirm `--project` and `--entry` names and whether they are global to `axiom infra` or per subcommand. */}
+## Common options
+
+Every subcommand accepts these options.
+
+| Option | Meaning |
+| --- | --- |
+| `--project <DIR>` | The infrastructure project folder, or any folder inside it. Defaults to the current directory. |
+| `--entry <FILE>` | The entry source file, relative to the project folder. Defaults to `main.acore`. |
+| `--json` | Print one JSON object on stdout instead of text. |
+
+The project folder is the nearest folder at or above `--project`, or the
+current directory, that holds an `AxiomDeps.toml`.
 
 ## axiom infra check
 
-Compile the project and report diagnostics. Writes no files.
+Type-check the project and print its diagnostics. Writes nothing.
 
 ```text title="Usage"
-axiom infra check [--project <dir>] [--entry <file>] [--json]
+axiom infra check [OPTIONS]
 ```
 
-| Option | Meaning |
-| --- | --- |
-| `--json` | Print diagnostics as JSON. |
+The command exits with status 1 when there is any error. Warnings alone exit
+0. Each diagnostic has a code, a severity (`error` or `warning`), a message,
+the project-relative file and a byte range. Some carry related locations, such
+as the first declaration of a duplicate.
 
-The command exits with a non-zero status when any error is reported. Warnings
-alone do not fail it. Each diagnostic has a code, a severity (`error` or
-`warning`), a message, the project-relative file and a byte range. Some carry
-related locations, such as the first declaration of a duplicate.
+```text title="Output: a valid project"
+Valid infrastructure project: /work/shop/infra (0 warnings)
+```
 
-{/* TODO(CLI): add a real text and JSON example of a failing check. */}
+This source declares `queue orders` twice and subscribes to a topic it never
+declares:
 
-`axiom check` and `axiom build` on an infrastructure project run the same
-compiler.
-{/* TODO(CLI): confirm `axiom check` / `axiom build` dispatch once the command group is merged. */}
+```acore title="Acore excerpt: infra/main.acore"
+queue orders(visibility: 30s)
+queue orders(visibility: 60s)
+
+subscription fulfilment(topic: Topics.orderEvents, queue: Queues.orders)
+```
+
+```text title="Output: a failing check"
+main.acore:7:7: error[AIN114]: Duplicate declaration `queue orders` (first declared at line 6)
+  note: main.acore:6:7: first declared here
+main.acore:9:32: error[AIN140]: Unresolved reference `Topics.orderEvents`
+axiom infra: infrastructure check failed: 2 errors, 0 warnings
+```
+
+Each text diagnostic is `file:line:column: severity[code]: message`. The last
+line goes to stderr.
+
+With `--json`, stdout holds one object. `start` and `end` are byte offsets in
+the file. The summary line still goes to stderr.
+
+```json title="Output: axiom infra check --json"
+{
+  "diagnostics": [
+    {
+      "code": "AIN114",
+      "end": 160,
+      "file": "main.acore",
+      "message": "Duplicate declaration `queue orders` (first declared at line 6)",
+      "related": [
+        {
+          "end": 130,
+          "file": "main.acore",
+          "message": "first declared here",
+          "start": 124
+        }
+      ],
+      "severity": "error",
+      "start": 154
+    },
+    {
+      "code": "AIN140",
+      "end": 228,
+      "file": "main.acore",
+      "message": "Unresolved reference `Topics.orderEvents`",
+      "severity": "error",
+      "start": 210
+    }
+  ],
+  "errors": 2,
+  "project": "/work/shop/infra",
+  "valid": false,
+  "warnings": 0
+}
+```
+
+The CLI prints the object on one line; it is shown indented here.
 
 ## axiom infra build
 
-Compile the project and write the contract package and the private plan.
+Compile the project into its contract package and private plan.
 
 ```text title="Usage"
-axiom infra build [--project <dir>] [--entry <file>] [--out-dir <dir>]
+axiom infra build [OPTIONS]
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--out-dir <dir>` | Write the artifacts here instead of `.axiom/contracts/`. |
+| `--out-dir <DIR>` | Write the two files into this folder instead of `.axiom/contracts`. |
 
 | File | Contents |
 | --- | --- |
 | `.axiom/contracts/<name>.axiom` | The public contract package. |
-| `.axiom/contracts/<name>.plan.json` | The private plan, readable by its owner only. |
+| `.axiom/contracts/<name>.plan.json` | The private plan. |
 
-`<name>` is the last dotted segment of `project(id:)`: `shop.infra` gives
-`infra.axiom` and `infra.plan.json`. Both files are written together, and
-nothing is written when the project has an error. The command prints the
-SHA-256 digest of each file.
+`<name>` is the last segment of `project(id:)`: `shop.infra` gives
+`infra.axiom` and `infra.plan.json`. Both files are readable by their owner
+only and are replaced together. Nothing is written when the project has an
+error; the diagnostics are printed as for `check` and the command exits with
+status 1.
 
-{/* TODO(CLI): add the real output lines, including the digest format. */}
+The command prints each file's path and the SHA-256 digest of its bytes as 64
+lower-case hexadecimal characters:
+
+```text title="Output: axiom infra build"
+Built infrastructure contract package: /work/shop/infra/.axiom/contracts/infra.axiom
+  sha256 d7f7ad84a40fc830f2df3a8909130f48d1ed1f350cde579b3c01314315610f65
+Built infrastructure plan (private): /work/shop/infra/.axiom/contracts/infra.plan.json
+  sha256 bf5745a6574eb6308a830129b4a2b9edcd463c695887aa7e67fa2a9602fa7842
+```
+
+With `--json`, the object also carries `contractSha256`, the digest of the
+contract inside the package. `inspect` shows the same value.
+
+```json title="Output: axiom infra build --json"
+{
+  "contractSha256": "36766a030a8cfa780d9975971b98ce4eeca44f7faeee013c7c0e3394dcf670be",
+  "diagnostics": [],
+  "package": "/work/shop/infra/.axiom/contracts/infra.axiom",
+  "packageSha256": "d7f7ad84a40fc830f2df3a8909130f48d1ed1f350cde579b3c01314315610f65",
+  "plan": "/work/shop/infra/.axiom/contracts/infra.plan.json",
+  "planSha256": "bf5745a6574eb6308a830129b4a2b9edcd463c695887aa7e67fa2a9602fa7842"
+}
+```
 
 Keep the plan out of version control and shared storage: it holds account ids,
 regions and parameter values.
 
 ## axiom infra fmt
 
-Format infrastructure source in the canonical layout. Comments and literal
+Format infrastructure sources in the canonical style. Comments and literal
 spelling are kept, and formatting twice gives the same result.
 
 ```text title="Usage"
-axiom infra fmt [--project <dir>] [--write | --check]
+axiom infra fmt [OPTIONS] [FILE]...
 ```
 
-| Option | Meaning |
+| Argument or option | Meaning |
 | --- | --- |
-| (none) | Print the formatted source. |
-| `--write` | Rewrite the files in place. |
-| `--check` | Exit with a non-zero status if any file is not formatted. |
+| `[FILE]...` | Source files to format. With no file, every source the entry file imports, and the entry file itself. |
+| (no `--write` or `--check`) | Print the formatted source on stdout. |
+| `--write` | Rewrite files in place. |
+| `--check` | Change nothing; exit 1 if any file is not formatted. |
 
-{/* TODO(CLI): confirm whether fmt takes file arguments or always formats the whole project. */}
+`--write` and `--check` cannot be used together.
+
+```text title="Output: axiom infra fmt --check"
+Not formatted: main.acore
+axiom infra: 1 file(s) are not formatted; run `axiom infra fmt --write`
+```
+
+```text title="Output: axiom infra fmt --write"
+Formatted main.acore
+```
 
 ## axiom infra inspect
 
-Summarise a project directory, a contract package or a plan.
+Summarise a project, a built contract package (`.axiom`) or a plan
+(`.plan.json`).
 
 ```text title="Usage"
-axiom infra inspect <dir | file.axiom | file.plan.json> [--json]
+axiom infra inspect [OPTIONS] [PATH]
 ```
 
-| Option | Meaning |
+| Argument or option | Meaning |
 | --- | --- |
-| `--json` | Print the document as decoded and validated. |
+| `[PATH]` | A project folder, a `.axiom` package or a `.plan.json` plan. Defaults to the project. |
+| `--json` | Print the document as decoded and validated: the contract for a package, the plan for a plan file, both for a project. |
 
-A package or plan that is not canonical or breaks a format rule is refused
-with an `AIN127` to `AIN134` code.
+```text title="Output: axiom infra inspect .axiom/contracts/infra.axiom"
+Package shop.infra@1.0.0
+Contract shop.infra (axiom-infrastructure-contract/v1)
+  contractSha256 36766a030a8cfa780d9975971b98ce4eeca44f7faeee013c7c0e3394dcf670be
+  environments (3)
+    production live
+    sandbox emulated
+    staging live
+  resources (7)
+    bucket.uploads bucket [bucket/v1]
+    collection.sessions collection [collection/v1]
+    queue.orders queue [queue/v1]
+    secret.paymentKey secret
+    sqlDatabase.main sqlDatabase
+    subscription.fulfilment subscription
+    topic.orderEvents topic [topic/v1]
+  outputs (1)
+    uploadsBucket: string
+```
+
+```text title="Output: axiom infra inspect .axiom/contracts/infra.plan.json"
+Plan shop.infra (axiom-infrastructure-plan/v1, private)
+  contractSha256 36766a030a8cfa780d9975971b98ce4eeca44f7faeee013c7c0e3394dcf670be
+  sourceSha256 346b03508f39e0f6630e83e890376474dede634342040f51a1551017c26c37b4
+  providers (1)
+    provider.cloud aws (default)
+  environments (3)
+    production live protected overrides: 2
+    sandbox emulated overrides: 0
+    staging live overrides: 0
+  resources (7)
+    bucket.uploads via provider.cloud
+    ...
+  outputs (1)
+    output.uploadsBucket
+```
+
+On a project folder, `inspect` compiles the source and prints the contract
+summary followed by the plan summary.
+
+A package or plan that is not valid is refused with status 1, for example:
+
+```text title="Output: a plan that is not canonical"
+Error: infra.plan.json is not a valid infrastructure plan
+
+Caused by:
+    AIN127: axiom-infrastructure-plan/v1 document is not canonical JCS
+```
+
+The `AIN127` to `AIN134` codes cover these refusals; see
+[Error codes](/reference/error-codes#infrastructure-diagnostics-ain).
 
 ## axiom infra graph
 
-Show resources and their dependencies.
+Print the resource dependency graph of the project.
 
 ```text title="Usage"
-axiom infra graph [--project <dir>] [--format text|dot|json]
+axiom infra graph [OPTIONS]
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--format` | `text` (default), `dot` for Graphviz, or `json`. |
+| `--format <FORMAT>` | `text` (default), `dot` for Graphviz, or `json`. `--json` is the same as `--format json`. |
 
-The JSON output is for display only. It is not a versioned format; do not build
-tools on it.
+```text title="Output: axiom infra graph"
+bucket.uploads (bucket)
+collection.sessions (collection)
+queue.orders (queue)
+secret.paymentKey (secret)
+sqlDatabase.main (sqlDatabase)
+subscription.fulfilment (subscription)
+  -> queue.orders
+  -> topic.orderEvents
+topic.orderEvents (topic)
+```
 
-{/* TODO(CLI): confirm the default `--format`. */}
+Each resource is listed by logical id and kind, followed by the resources it
+depends on.
+
+The text, DOT and JSON shapes are for display only. They are not a versioned
+format; do not build tools on them.
+
+## axiom check and axiom build
+
+`axiom check <file.acore>` and `axiom build <file.acore>` on a file in an
+infrastructure project run the same compiler as `axiom infra check` and
+`axiom infra build`:
+
+```bash title="Terminal: infra/"
+axiom check main.acore
+axiom build main.acore
+```
+
+`axiom check` prints `Valid infrastructure contract: main.acore` when there is
+no error. `axiom build` writes and prints the same two files as
+`axiom infra build`.
 
 ## Commands that refuse infrastructure
 
-`axiom run` does not run an infrastructure project. It stops with `AIN158` and
-suggests `axiom infra`. Cloud planning and applying are not available; see
-[Limits and availability](/infrastructure/limits).
+`axiom run` does not run an infrastructure project. It exits with status 1:
 
-{/* TODO(CLI): quote the exact `axiom run` refusal text. */}
+```text title="Output: axiom run main.acore"
+Error: AIN158: infrastructure declarations require the offline infrastructure compiler; `axiom run` cannot run an infrastructure project. Check and build it with `axiom infra`; running infrastructure locally arrives with the sandbox
+```
+
+Cloud planning and applying are not available, and `axiom infra` has no
+subcommand for them; see [Limits and availability](/infrastructure/limits).
 
 ## Related
 
 - [Infrastructure overview](/infrastructure)
+- [Manifest](/infrastructure/manifest)
 - [Error codes](/reference/error-codes#infrastructure-diagnostics-ain)

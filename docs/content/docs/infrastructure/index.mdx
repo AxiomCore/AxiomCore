@@ -18,7 +18,10 @@ connect to a cloud provider, read credentials or create resources. Declarations
 and arguments can still change between releases.
 </StatusNote>
 
-{/* TODO(CLI): name the first Axiom CLI release that ships `axiom infra` once it is cut. */}
+<StatusNote status="experimental" title="Not yet released">
+No released Axiom CLI includes `axiom infra` yet. Do not rely on these
+commands until a release lists them.
+</StatusNote>
 
 ## Where it fits
 
@@ -88,7 +91,13 @@ axiom infra check
 axiom infra build
 ```
 
-{/* TODO(CLI): add the real expected output of check and build (digests, paths). */}
+```text title="Output"
+Valid infrastructure project: /work/shop/infra (0 warnings)
+Built infrastructure contract package: /work/shop/infra/.axiom/contracts/infra.axiom
+  sha256 <64 hexadecimal characters>
+Built infrastructure plan (private): /work/shop/infra/.axiom/contracts/infra.plan.json
+  sha256 <64 hexadecimal characters>
+```
 
 `check` writes no files. `build` writes `.axiom/contracts/infra.axiom` and
 `.axiom/contracts/infra.plan.json`; the file names come from the last segment

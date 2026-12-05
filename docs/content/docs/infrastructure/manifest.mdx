@@ -75,8 +75,9 @@ and database manifests.
 
 ## Entry file and imports
 
-The entry file is `main.acore` beside the manifest.
-{/* TODO(CLI): confirm the `--entry` flag name and document it here. */}
+The entry file is `main.acore` beside the manifest. `axiom infra --entry <FILE>`
+names another file, relative to the project folder; see
+[axiom infra](/infrastructure/cli#common-options).
 It must contain exactly one `project(id:, version:)` declaration (`AIN115`).
 `id` is a dotted lower-case identifier and becomes the package name; `version`
 is a semantic version.

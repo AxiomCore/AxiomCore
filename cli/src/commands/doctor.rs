@@ -431,15 +431,24 @@ mod tests {
     fn current_project_manifests_do_not_require_a_legacy_framework() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("AxiomDeps.toml");
-        for kind in ["backend", "frontend", "database", "package", "extension"] {
-            let database_fields = if kind == "database" {
-                r#"targets = ["server"]
+        for kind in [
+            "backend",
+            "frontend",
+            "database",
+            "infrastructure",
+            "package",
+            "extension",
+        ] {
+            let database_fields = match kind {
+                "database" => {
+                    r#"targets = ["server"]
 [application]
 name = "example.storage"
 version = "1.0.0"
 "#
-            } else {
-                ""
+                }
+                "infrastructure" => "targets = [\"server\"]\n",
+                _ => "",
             };
             let source =
                 format!("format = \"axiom-deps/v2\"\ntype = \"{kind}\"\n{database_fields}");

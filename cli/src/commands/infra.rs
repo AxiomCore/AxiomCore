@@ -153,6 +153,11 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         }
         InfraAction::Build { out_dir } => {
             let compiled = compile_at(&start, args.entry.as_deref())?;
+            if args.json && compiled.errors() > 0 {
+                // The `check --json` document on stdout, as `check` prints it.
+                out(format_args!("{}\n", check_json(&compiled)))?;
+                return Err(failed(summary_line(&compiled).replace("check failed", "build failed")));
+            }
             let built = build(&compiled, out_dir.as_deref(), None)?;
             print_built(&built, args.json)
         }
@@ -403,7 +408,9 @@ pub fn build(compiled: &Compiled, out_dir: Option<&Path>, package_path: Option<&
             (dir.join(format!("{name}.axiom")), dir.join(format!("{name}.plan.json")))
         }
     };
-    write_private_pair(&[(&package, &package_bytes), (&plan, plan_bytes)])?;
+    // The plan first, the package last: the package is the commit point, so
+    // no reader sees a new package beside an old plan (see write_private_pair).
+    write_private_pair(&[(&plan, plan_bytes), (&package, &package_bytes)])?;
     Ok(Built {
         package_sha256: Sha256Digest::of(&package_bytes).to_hex(),
         plan_sha256: Sha256Digest::of(plan_bytes).to_hex(),
@@ -432,7 +439,16 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Stage every file next to its target (owner read/write only), then rename
-/// them all into place. A refused target is detected before anything is staged.
+/// them into place in the order given. A refused target is detected before
+/// anything is staged.
+///
+/// Two renames cannot be one atomic step, so the order is the guarantee:
+/// `build` passes the plan first and the package last, so a reader never sees
+/// a new package beside an old plan. If a later rename fails, the files
+/// already renamed are put back as they were (the previous file restored, or
+/// the new one removed when there was none). Only a crash between the renames
+/// can leave a new plan beside the old package; the plan's `contractSha256`
+/// then differs from the package's contract digest, so a reader can tell.
 fn write_private_pair(files: &[(&Path, &Vec<u8>)]) -> Result<()> {
     for (path, _) in files {
         if path.is_symlink() || path.is_dir() {
@@ -443,24 +459,65 @@ fn write_private_pair(files: &[(&Path, &Vec<u8>)]) -> Result<()> {
     for (path, bytes) in files {
         let parent = super::contract_build::parent(path);
         create_private_dir(parent)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            temporary
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
+        let mut temporary = private_temp(parent)?;
         temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
-        staged.push((temporary, *path));
+        // A copy of the file this replaces, to put back if a later rename fails.
+        let previous = if path.is_file() {
+            let backup = private_temp(parent)?;
+            std::fs::copy(path, backup.path()).with_context(|| format!("Back up {}", path.display()))?;
+            Some(backup)
+        } else {
+            None
+        };
+        staged.push((temporary, *path, previous));
     }
-    for (temporary, path) in staged {
-        temporary
-            .persist(path)
-            .with_context(|| format!("Write {}", path.display()))?;
+    let mut done: Vec<(&Path, Option<tempfile::NamedTempFile>)> = Vec::new();
+    for (index, (temporary, path, previous)) in staged.into_iter().enumerate() {
+        #[cfg(test)]
+        let temporary = match tests::FAIL_RENAME_AT.with(|f| f.get()) {
+            Some(at) if at == index => {
+                // Fault injection: persist into a missing folder fails.
+                let missing = path.with_file_name("missing-folder").join("file");
+                if let Err(error) = temporary.persist(&missing) {
+                    rollback(done);
+                    return Err(anyhow::Error::from(error.error).context(format!("Write {}", path.display())));
+                }
+                unreachable!()
+            }
+            _ => temporary,
+        };
+        let _ = index;
+        if let Err(error) = temporary.persist(path) {
+            rollback(done);
+            return Err(anyhow::Error::from(error.error).context(format!("Write {}", path.display())));
+        }
+        done.push((path, previous));
     }
     Ok(())
+}
+
+/// Put back the files [`write_private_pair`] already renamed, newest first.
+fn rollback(done: Vec<(&Path, Option<tempfile::NamedTempFile>)>) {
+    for (path, previous) in done.into_iter().rev() {
+        let _ = match previous {
+            Some(backup) => backup.persist(path).map(drop).map_err(|e| e.error),
+            None => std::fs::remove_file(path),
+        };
+    }
+}
+
+/// An owner-only temporary file in `dir`, removed when dropped.
+fn private_temp(dir: &Path) -> Result<tempfile::NamedTempFile> {
+    let temporary = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(temporary)
 }
 
 fn print_built(built: &Built, as_json: bool) -> Result<()> {
@@ -811,6 +868,56 @@ pub fn graph(plan: &Plan, format: GraphFormat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Makes `write_private_pair`'s rename number N fail (fault injection).
+        pub(super) static FAIL_RENAME_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// IF1 VFIX L6: the plan is renamed before the package, and a failed
+    /// package rename puts the plan back, so a new package never sits beside
+    /// an old plan and a failed build leaves the old pair.
+    #[test]
+    fn a_failed_package_rename_leaves_the_old_pair() {
+        let dir = shop();
+        let out = dir.path().join("out");
+        assert_eq!(exit_code(execute(&args(dir.path(), false, InfraAction::Build { out_dir: Some(out.clone()) }))), 0);
+        let (package, plan) = (out.join("infra.axiom"), out.join("infra.plan.json"));
+        let old = (std::fs::read(&package).unwrap(), std::fs::read(&plan).unwrap());
+        edit(dir.path(), "retention: 4d", "retention: 5d");
+        let compiled = compile_at(dir.path(), None).unwrap();
+        FAIL_RENAME_AT.with(|f| f.set(Some(1)));
+        let result = build(&compiled, Some(&out), None);
+        FAIL_RENAME_AT.with(|f| f.set(None));
+        assert!(result.is_err());
+        assert_eq!((std::fs::read(&package).unwrap(), std::fs::read(&plan).unwrap()), old);
+        #[cfg(unix)]
+        assert_eq!(mode(&plan), 0o600);
+        // A first build with no previous pair removes the plan it renamed.
+        let fresh = dir.path().join("fresh");
+        FAIL_RENAME_AT.with(|f| f.set(Some(1)));
+        assert!(build(&compiled, Some(&fresh), None).is_err());
+        FAIL_RENAME_AT.with(|f| f.set(None));
+        assert!(!fresh.join("infra.plan.json").exists() && !fresh.join("infra.axiom").exists());
+        // No staging or backup file is left behind, and a normal build works.
+        let built = build(&compiled, Some(&out), None).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["infra.axiom", "infra.plan.json"]);
+        assert_ne!(std::fs::read(&built.plan).unwrap(), old.1);
+        let empty: Vec<std::ffi::OsString> = Vec::new();
+        assert_eq!(std::fs::read_dir(&fresh).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>(), empty);
+    }
+
+    /// IF1 VFIX L5: `--json build` fails with exit 1 and writes nothing; its
+    /// stdout is the `check --json` document (checked on the binary).
+    #[test]
+    fn json_build_failure_writes_nothing() {
+        let dir = shop();
+        broken(dir.path());
+        assert_eq!(exit_code(execute(&args(dir.path(), true, InfraAction::Build { out_dir: None }))), 1);
+        assert!(!dir.path().join(".axiom").exists());
+    }
 
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/infrastructure/shop");
     /// The package digest acore's `valid/shop-aws/expected.sha256` pins.

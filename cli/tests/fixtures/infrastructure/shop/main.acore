@@ -1,0 +1,48 @@
+// IF0 part 10 §9: the shop example, conforming, minus `provider axiom` (IF10),
+// `workload api` and `output apiUrl` (IF2), as IF1 contract §6.2 (COMP) says.
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+provider cloud(kind: ProviderKind.aws, default: true)
+
+parameter productionAccount(type: String)
+parameter stagingAccount(type: String)
+
+bucket uploads(
+  access: BucketAccess.private,
+  versioning: true,
+  removal: RemovalPolicy.retain,
+  expire: [rule(prefix: "tmp/", after: 7d)],
+)
+
+queue orders(
+  visibility: 30s,
+  retention: 4d,
+  deadLetter: deadLetter(after: 5),
+)
+
+topic orderEvents()
+subscription fulfilment(topic: Topics.orderEvents, queue: Queues.orders)
+
+collection sessions(key: .id, expiry: .expiresAt)
+
+secret paymentKey(purpose: SecretPurpose.authenticateHttp)
+
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+environment staging(mode: EnvironmentMode.live) {
+  parameter stagingAccount(value: "210987654321")
+  provider cloud(region: "ap-south-1", account: Parameters.stagingAccount)
+}
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter productionAccount(value: "123456789012")
+  provider cloud(region: "ap-south-1", account: Parameters.productionAccount)
+
+  override sqlDatabase SqlDatabases.main(size: SqlSize.small, highAvailability: true)
+  override bucket Buckets.uploads(options: Aws.S3.Bucket(tieringAfter: 30d))
+}
+
+output uploadsBucket(value: Buckets.uploads.name)

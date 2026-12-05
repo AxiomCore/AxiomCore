@@ -1,0 +1,10 @@
+type = "infrastructure"
+targets = ["server"]
+
+[projects.database]
+path = "../database"
+kind = "database"
+
+[projects.backend]
+path = "../backend"
+kind = "backend"

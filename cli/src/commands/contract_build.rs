@@ -16,6 +16,9 @@ pub enum Kind {
     Backend,
     Frontend,
     Database,
+    /// IF1: compiled by the offline infrastructure compiler (`axiom infra`),
+    /// never built as a backend.
+    Infrastructure,
 }
 
 impl Kind {
@@ -24,6 +27,7 @@ impl Kind {
             Self::Backend => "backend",
             Self::Frontend => "frontend",
             Self::Database => "database",
+            Self::Infrastructure => "infrastructure",
         }
     }
 }
@@ -56,6 +60,19 @@ pub fn source(path: &Path) -> Result<Source> {
         if candidate.try_exists()? {
             let text = std::fs::read_to_string(&candidate)
                 .with_context(|| format!("Read {}", candidate.display()))?;
+            // On the authored type, before the strict read, so a malformed
+            // infrastructure manifest is refused the same way (IF1 L1).
+            if axiom_lib::deps_manifest::contract_type_hint(&text).as_deref()
+                == Some(axiom_lib::deps_manifest::INFRASTRUCTURE_CONTRACT_TYPE)
+            {
+                let root = directory.to_path_buf();
+                return Ok(Source {
+                    path,
+                    root,
+                    kind: Kind::Infrastructure,
+                    manifest: None,
+                });
+            }
             // Legacy manifests can contain extractor-owned fields. A typed
             // manifest, however, must pass the entire shared schema.
             if axiom_lib::deps_manifest::authored_contract_type(&text)?.is_some() {
@@ -69,6 +86,7 @@ pub fn source(path: &Path) -> Result<Source> {
         Some("backend") => Kind::Backend,
         Some("frontend") => Kind::Frontend,
         Some("database") => Kind::Database,
+        Some("infrastructure") => Kind::Infrastructure,
         Some(other) => bail!("Project type `{other}` is not an application contract; use `axiom packages` or `axiom extensions` for those artifacts"),
         None => legacy_kind(&text),
     };
@@ -284,6 +302,10 @@ pub fn validate_output(path: &Path) -> Result<()> {
 pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> Result<PathBuf> {
     let source = source(file)?;
     validate_options(source.kind, options)?;
+    if source.kind == Kind::Infrastructure {
+        // `<name>.axiom` and `<name>.plan.json` (IF1 DC10), or `--out` and its plan beside it.
+        return super::infra::build_source(&source.path, output);
+    }
     if let Some(baseline) = options.frozen_interface {
         verify_frozen_interface(file, options.variant, baseline)?;
     }
@@ -316,6 +338,7 @@ pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> 
             }
             write_artifact(&output, &serde_jcs::to_vec(&contract)?)?;
         }
+        Kind::Infrastructure => unreachable!("infrastructure returns above"),
     }
     println!(
         "Built {} contract: {}",
@@ -327,6 +350,7 @@ pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> 
 
 pub fn check(file: &Path, options: Options<'_>, json: bool) -> Result<()> {
     let mut kind = None;
+    let mut infrastructure_diagnostics = None;
     let result = (|| -> Result<serde_json::Value> {
         let source = source(file)?;
         kind = Some(source.kind);
@@ -345,11 +369,21 @@ pub fn check(file: &Path, options: Options<'_>, json: bool) -> Result<()> {
                 Ok(serde_json::json!([]))
             }
             Kind::Frontend => Ok(serde_json::to_value(compile_frontend(&source, options)?.1)?),
+            Kind::Infrastructure => {
+                let (diagnostics, failure) = super::infra::check_source(&source.path)?;
+                infrastructure_diagnostics = Some(diagnostics.clone());
+                match failure {
+                    Some(report) => bail!("{report}"),
+                    None => Ok(diagnostics),
+                }
+            }
         }
     })();
-    let diagnostics = match &result {
-        Ok(diagnostics) => diagnostics.clone(),
-        Err(error) => serde_json::json!([format!("{error:#}")]),
+    let diagnostics = match (&result, infrastructure_diagnostics) {
+        (Ok(diagnostics), _) => diagnostics.clone(),
+        // The compiler's structured `AIN` diagnostics, not the rendered text.
+        (Err(_), Some(diagnostics)) => diagnostics,
+        (Err(error), None) => serde_json::json!([format!("{error:#}")]),
     };
     if json {
         println!(
@@ -414,6 +448,54 @@ pub fn validate_release(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project(manifest: &str, source: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("axiom-contract-build-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AxiomDeps.toml"), manifest).unwrap();
+        std::fs::write(root.join("main.acore"), source).unwrap();
+        root.join("main.acore")
+    }
+
+    fn refused(result: Result<impl Sized>) {
+        let error = format!("{:#}", result.err().expect("invalid infrastructure must fail"));
+        assert!(error.contains("(AIN"), "infrastructure diagnostics, not a backend error: {error}");
+    }
+
+    #[test]
+    fn infrastructure_projects_go_to_the_infrastructure_compiler_never_the_backend() {
+        let valid = "format = \"axiom-deps/v2\"\ntype = \"infrastructure\"\ntargets = [\"server\"]\n";
+        // Malformed for the strict reader; still classified on the authored type.
+        let malformed = "format = \"axiom-deps/v2\"\ntype = \"infrastructure\"\ntargets = [\"web\"]\n";
+        for manifest in [valid, malformed] {
+            for text in [
+                "provider aws main {\n  region = \"eu-west-1\"\n}\n",
+                "project { id = \"example\" version = \"v0.1.0\" }",
+                "profile backend 1\nmodule shop",
+            ] {
+                let file = project(manifest, text);
+                let source = source(&file).unwrap();
+                assert_eq!(source.kind, Kind::Infrastructure);
+                assert_eq!(source.kind.name(), "infrastructure");
+                validate_options(source.kind, Options::default()).unwrap();
+                refused(check(&file, Options::default(), true));
+                let out = file.with_file_name("out.axiom");
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                refused(runtime.block_on(build(&file, Some(&out), Options::default())));
+                assert!(!out.exists(), "nothing is written on failure");
+                assert!(!file.with_file_name("out.plan.json").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_application_manifests_keep_their_kind() {
+        let file = project(
+            "format = \"axiom-deps/v2\"\ntype = \"backend\"\n",
+            "project { id = \"example\" version = \"v0.1.0\" }",
+        );
+        assert_eq!(source(&file).unwrap().kind, Kind::Backend);
+    }
     #[test]
     fn routing_ignores_strings_and_comments() {
         assert_eq!(legacy_kind("// module demo.ui\n// page Fake {}\nproject { description = \"\"\"module demo.ui\npage Fake {}\"\"\" }"), Kind::Backend);

@@ -30,6 +30,7 @@ pub mod extension_replay;
 pub mod extensions;
 pub mod extensions_inspect;
 pub mod ownership_session;
+pub mod infra;
 pub mod init;
 pub mod init_flutter;
 pub mod inspector;

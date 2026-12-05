@@ -47,6 +47,10 @@ fn default_application_version() -> String {
     "0.1.0".into()
 }
 
+/// IF1 L1 gate: `axiom run` never classifies infrastructure as a backend or
+/// general source.
+pub const INFRASTRUCTURE_RUN_REFUSAL: &str = "AIN158: infrastructure declarations require the offline infrastructure compiler; `axiom run` cannot run an infrastructure project. Check and build it with `axiom infra`.";
+
 pub fn classify_acore_source(source: &Path) -> Result<AcoreSourceKind> {
     if source.extension().is_some_and(|e| e == "axiom") {
         if axiom_database::developer::read_release(source).is_ok()
@@ -57,6 +61,9 @@ pub fn classify_acore_source(source: &Path) -> Result<AcoreSourceKind> {
         if let Ok(axiom_lib::package::DecodedAxiomPackage::Package(package)) =
             axiom_lib::package::decode_axiom_package(&fs::read(source)?)
         {
+            if package.contents.kind() == axiom_lib::package::PackageKind::Infrastructure {
+                bail!("{INFRASTRUCTURE_RUN_REFUSAL}");
+            }
             if axiom_lib::database::contract_from_package(&package).is_ok() {
                 return Ok(AcoreSourceKind::Database);
             }
@@ -67,6 +74,13 @@ pub fn classify_acore_source(source: &Path) -> Result<AcoreSourceKind> {
     if let Some((_, manifest)) =
         acore::backend::audience::manifest(uri.as_str(), &std::collections::HashMap::new())
     {
+        // On the authored type, before the strict read, so a malformed
+        // infrastructure manifest is refused the same way.
+        if axiom_lib::deps_manifest::contract_type_hint(&manifest).as_deref()
+            == Some(axiom_lib::deps_manifest::INFRASTRUCTURE_CONTRACT_TYPE)
+        {
+            bail!("{INFRASTRUCTURE_RUN_REFUSAL}");
+        }
         if axiom_lib::deps_manifest::authored_contract_type(&manifest)?.as_deref()
             == Some("database")
         {
@@ -662,6 +676,68 @@ mod tests {
             classify_acore_source(&backend).unwrap(),
             AcoreSourceKind::Backend
         );
+    }
+
+    fn infrastructure_project(manifest: &str, entry: &str, source: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("axiom-run-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("AxiomDeps.toml"), manifest).unwrap();
+        let path = root.join(entry);
+        fs::write(&path, source).unwrap();
+        path
+    }
+
+    fn assert_refused(path: &Path) {
+        let error = format!("{:#}", classify_acore_source(path).unwrap_err());
+        assert!(error.starts_with("AIN158: "), "{error}");
+        assert!(error.ends_with("Check and build it with `axiom infra`."), "{error}");
+        assert!(!error.contains("sandbox") && !error.contains("arrives"), "{error}");
+    }
+
+    #[test]
+    fn refuses_infrastructure_projects_before_backend_classification() {
+        let valid = "format = \"axiom-deps/v2\"\ntype = \"infrastructure\"\ntargets = [\"server\"]\n";
+        // Malformed for the strict reader; still refused on the authored type.
+        let malformed = "format = \"axiom-deps/v2\"\ntype = \"infrastructure\"\ntargets = [\"web\"]\n";
+        for manifest in [valid, malformed] {
+            // Infrastructure shape, backend shape and a UI-looking module: none
+            // may fall through to the regex fallback.
+            for source in [
+                "provider aws main {\n  region = \"eu-west-1\"\n}\n",
+                "project { id = \"example\" version = \"v0.1.0\" }",
+                "module example.ui\napp Example { route \"/\" => Home }\n",
+            ] {
+                assert_refused(&infrastructure_project(manifest, "main.acore", source));
+            }
+        }
+        // A nested source still finds the infrastructure manifest.
+        let nested = infrastructure_project(valid, "main.acore", "");
+        let deeper = nested.parent().unwrap().join("modules");
+        fs::create_dir_all(&deeper).unwrap();
+        fs::write(deeper.join("network.acore"), "").unwrap();
+        assert_refused(&deeper.join("network.acore"));
+    }
+
+    #[test]
+    fn refuses_infrastructure_packages() {
+        // axiom-lib's IF1 package fixture, re-encoded canonically.
+        let package: axiom_lib::package::AxiomPackageEnvelope = serde_json::from_slice(
+            include_bytes!("../../../../axiom-lib/tests/fixtures/infrastructure-kind/shop.infra.axiom"),
+        )
+        .unwrap();
+        let path = temporary_file("shop.axiom", "");
+        fs::write(&path, axiom_lib::package::encode_axiom_package(&package).unwrap().bytes).unwrap();
+        assert_refused(&path);
+    }
+
+    #[test]
+    fn backend_manifest_still_classifies_as_backend() {
+        let path = infrastructure_project(
+            "format = \"axiom-deps/v2\"\ntype = \"backend\"\n",
+            "axiom.acore",
+            "project { id = \"example\" version = \"v0.1.0\" }",
+        );
+        assert_eq!(classify_acore_source(&path).unwrap(), AcoreSourceKind::Backend);
     }
 
     #[test]

@@ -337,6 +337,8 @@ enum Commands {
     },
     /// Inspect and administer Cloud project intelligence.
     Intel(commands::intel::IntelArgs),
+    /// Check, build, format and explore an infrastructure project, offline
+    Infra(commands::infra::InfraArgs),
     Project {
         #[command(subcommand)]
         action: ProjectAction,
@@ -2051,6 +2053,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Pull { .. } => "pull",
         Commands::Watch { .. } => "watch",
         Commands::Intel(..) => "intel",
+        Commands::Infra(..) => "infra",
         Commands::Project { .. } => "project",
         Commands::Auth(..) => "auth",
         Commands::Branch(..) => "branch",
@@ -2210,6 +2213,7 @@ fn confirmation_preflight(command: &Commands) {
 fn is_local_command(command: &Commands) -> bool {
     match command {
         Commands::Data(_) => true,
+        Commands::Infra(_) => true,
         Commands::Secrets { .. } => true,
         Commands::Editor { .. } => true,
         Commands::Scenario { .. } => true,
@@ -3613,6 +3617,7 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
         Commands::Auth(args) => commands::auth::handle(args).await,
         Commands::Branch(args) => commands::branch::handle(args).await,
         Commands::Intel(args) => commands::intel::handle(args).await,
+        Commands::Infra(args) => commands::infra::handle(args).await,
         Commands::Workspace(args) => commands::workspace::handle(args).await,
         Commands::Project { action } => match action {
             ProjectAction::List { archived: false } => commands::project::handle_project_list().await,
@@ -4377,5 +4382,23 @@ mod development_scenario_commands {
             "test.scenario.json"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn infra_commands_are_local_compiler_work() {
+        for args in [
+            vec!["axiom", "infra", "check"],
+            vec!["axiom", "infra", "check", "--json", "--project", "infra"],
+            vec!["axiom", "infra", "build", "--out-dir", "out"],
+            vec!["axiom", "infra", "fmt", "--write"],
+            vec!["axiom", "infra", "fmt", "--check", "main.acore"],
+            vec!["axiom", "infra", "inspect", "infra.plan.json"],
+            vec!["axiom", "infra", "graph", "--format", "dot"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(is_local_command(&cli.command), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["axiom", "infra", "fmt", "--write", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["axiom", "infra", "apply"]).is_err());
     }
 }

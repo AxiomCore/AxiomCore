@@ -1,0 +1,78 @@
+---
+title: Infrastructure limits and availability
+description: Size limits of infrastructure projects and artifacts, and the infrastructure keywords that are recognised but not available yet.
+pageType: reference
+---
+
+This page lists the hard limits the infrastructure compiler enforces and the
+parts of the language that are recognised but refused today.
+
+<StatusNote status="experimental" title="Experimental">
+The infrastructure compiler is Experimental. The limits below can change.
+</StatusNote>
+
+## Limits
+
+| Limit | Value | Code |
+| --- | --- | --- |
+| Source files per project | 128 | `AIN102` |
+| Source per project | 1 MiB | `AIN102` |
+| Source per file | 256 KiB | `AIN102` |
+| Nesting of declarations and values | 24 levels | `AIN102` |
+| Environments per project | 1 to 32 | `AIN220` |
+| Resources after composite-kind expansion | 512 | `AIN160` |
+| Composite kinds per project | 64 | `AIN181` |
+| Resources per top-level kind instance | 64 | `AIN181` |
+| Kind instance nesting | 4 levels | `AIN181` |
+| Labels per resource | 32 | `AIN125` |
+| `description` text | 512 bytes | `AIN125` |
+| Contract package payload | 1 MiB | `AIN134` |
+
+{/* TODO(CLI): add the 8 MiB plan limit if `axiom infra build` or `inspect` reports it to users, with its code. */}
+
+## Recognised but not available yet
+
+The compiler knows every keyword the language will have. A keyword, argument or
+enum member that is not available yet fails with `AIN112`, never with an
+unknown-declaration error, so source written today keeps the same meaning
+later.
+
+<StatusNote status="coming-soon" title="Not available in infrastructure projects">
+The items below are planned. None of them can be used today, and the compiler
+refuses each one with `AIN112`.
+
+- Creating, changing or deleting cloud resources, and local emulation of an
+  environment.
+- Binding a backend to infrastructure resources, deployable workloads and
+  cross-project imports.
+- Infrastructure packages, sharing composite kinds, and public outputs for
+  frontends.
+- Reading existing Terraform or OpenTofu configuration.
+- Schedulers, bucket notifications, networks, ingress, hostnames, certificates,
+  registries, identity providers, sites, alerts and notifications.
+- References to existing resources that the project does not manage, and
+  provider-native resources.
+- Provider kinds other than `aws` and `gcp`, and environment instances.
+</StatusNote>
+
+| Refused word or form | Code |
+| --- | --- |
+| `workload`, `bind`, `use infrastructure`, `output(public:)`, `Alias.<...>` references | `AIN112` |
+| `scheduler`, `notify` | `AIN112` |
+| `amends`, `use terraform`, `terraform(...)`, `from:` | `AIN112` |
+| `external` | `AIN112` |
+| `network`, `ingress`, `hostname`, `certificate`, `registry` | `AIN112` |
+| `identity`, `site` | `AIN112` |
+| `alert`, `notification` | `AIN112` |
+| `native` | `AIN112` |
+| `environment(instances:)` | `AIN112` |
+| `ProviderKind.local`, `axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
+| `[packages.<alias>]` in an infrastructure manifest | `AIN112` |
+
+`domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any
+other unknown word is `AIN110` with the nearest known word.
+
+## Related
+
+- [Infrastructure overview](/infrastructure)
+- [Error codes](/reference/error-codes#infrastructure-diagnostics-ain)

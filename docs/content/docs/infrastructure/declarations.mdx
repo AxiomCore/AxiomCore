@@ -1,0 +1,353 @@
+---
+title: Infrastructure declarations
+description: Reference for infrastructure source syntax, values, references, providers, parameters, the nine resource kinds, provider options and outputs.
+pageType: reference
+---
+
+This page lists every declaration an infrastructure project can use today,
+with its arguments, defaults, ranges and the diagnostics it can raise.
+Environments and overrides have their own page:
+[Environments and overrides](/infrastructure/environments). Composite kinds are
+on [Composite kinds](/infrastructure/composite-kinds).
+
+<StatusNote status="experimental" title="Experimental">
+The declarations on this page are Experimental. The compiler checks and builds
+them offline; no command creates the resources yet.
+</StatusNote>
+
+## Source rules
+
+Infrastructure source is UTF-8 `.acore` text. Whitespace is not significant and
+comments run from `//` to the end of the line.
+
+| Value | Syntax | Notes |
+| --- | --- | --- |
+| String | `"text"` | JSON escapes. |
+| Interpolation | `$"shop-{Environment.name}"` | Each `{...}` placeholder is a reference. `{{` and `}}` write literal braces. |
+| Integer | `5`, `-1` | No fractions: no argument takes a fractional number. |
+| Duration | `30s`, `4d` | Digits followed directly by `s`, `m`, `h` or `d`. Fractions such as `1.5h` are `AIN126`. Every duration has one-second granularity, so `ms`, `us` and `ns` are `AIN125`. |
+| Size | `512Mi`, `20Gi` | Digits followed directly by `B`, `Ki`, `Mi`, `Gi` or `Ti`. Decimal units such as `MB` and `GB` are `AIN126`. A bare number where a size is expected is `AIN123`. `0B` is never valid. |
+| Boolean | `true`, `false` | |
+| Enum member | `BucketAccess.private` | See [Enumerations](#enumerations). |
+| List | `[a, b]` | Trailing commas are allowed. |
+| Map | `{team: "web"}` | Only for `labels`. |
+| Field | `.id` | Only for collection `key`, `sort` and `expiry`. |
+
+`null` is never accepted: omit the argument instead (`AIN123`). There are no
+operators, so `+`, `-` between values, `*`, `!` and `;` are `AIN101`.
+
+Every argument is named (`name: value`). A positional argument is `AIN120`, an
+unknown one is `AIN121`, a missing required one is `AIN122` and a value of the
+wrong type is `AIN123`.
+
+### Names
+
+| Name | Pattern | Maximum length |
+| --- | --- | --- |
+| Resource, parameter, output, provider, instance | lower camel case, letters and digits, such as `orderEvents` | 48 |
+| Environment | lower-case letters and digits, such as `staging` | 16 |
+| Composite kind | upper camel case, such as `UploadPipeline` | 40 |
+| Module | dotted lower camel segments, such as `shop.infra` | 128 |
+
+A name that breaks its rule, or a kind name that equals a built-in type, enum
+or namespace, is `AIN103`. A second declaration with the same name in the same
+namespace is `AIN114`.
+
+## References
+
+A declaration registers its name in a namespace. Other declarations refer to it
+as `Namespace.name`.
+
+| Namespace | Registered by |
+| --- | --- |
+| `Providers` | `provider` |
+| `Environments` | `environment` |
+| `Parameters` | `parameter` |
+| `Buckets`, `Queues`, `Topics`, `Subscriptions`, `Collections`, `Caches`, `SqlDatabases`, `Secrets` | the matching resource kind |
+| `Keys` | `encryptionKey` |
+| plural of a kind name, such as `UploadPipelines` | an instance of a composite kind |
+| `Args` | a kind's parameters, inside its body only |
+| `Environment` | the compile-time symbol `Environment.name`, allowed only in `name:` |
+
+| Rule | Code |
+| --- | --- |
+| The reference names something that exists. | `AIN140` |
+| The reference is in the namespace the argument expects, for example `topic:` needs `Topics.<name>`. | `AIN141` |
+| An attribute exists on that kind. Attributes are a closed table; there is no member access on an attribute. | `AIN142` |
+| Bracket selectors such as `x["key"]` are not used. | `AIN143` |
+
+Outputs of the project are not referable inside it. Refer to the attribute
+directly.
+
+### Values known later
+
+Most attributes, such as `Buckets.uploads.name`, are known only after the
+resource exists. These are deferred values. They are allowed only in
+`output(value:)` and in a composite-kind parameter of type `Output<String>`.
+
+| Mistake | Code |
+| --- | --- |
+| A deferred value in any other argument, such as `name:`, `labels`, a provider setting or a parameter value | `AIN260` |
+| A resource reference where a value is expected (`output(value: Buckets.uploads)`), or a deferred value where a reference is expected (`topic: Topics.orderEvents.id`) | `AIN261` |
+| An interpolation placeholder that is not a reference with an attribute | `AIN262` |
+| A dependency cycle between resources | `AIN263` |
+| A secret reference, such as `SqlDatabases.main.credential`, used as a value or output | `AIN264` |
+
+An interpolation whose placeholders are all known, such as
+`$"shop-{Parameters.region}"`, is folded to a string at compile time.
+
+## Project structure
+
+| Declaration | Where | Rules |
+| --- | --- | --- |
+| `project(id: "shop.infra", version: "1.0.0")` | entry file, once | Missing, repeated or malformed is `AIN115`. `id` is the package name. |
+| `module shop.infra` | any file, at most once | Optional. |
+| `import "path.acore"` | any file | See [Manifest](/infrastructure/manifest#entry-file-and-imports). |
+
+## `provider`
+
+```acore title="Acore excerpt"
+provider cloud(kind: ProviderKind.aws, default: true)
+provider analytics(kind: ProviderKind.gcp)
+```
+
+| Argument | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `kind` | `ProviderKind` | yes | | `aws` or `gcp`. |
+| `default` | `Bool` | no | `true` when it is the only provider, else `false` | With two or more providers exactly one must say `default: true`. |
+
+A project with managed resources and no provider, or with several providers and
+no default, is `AIN203`. A resource without `on:` is realised by the default
+provider. Accounts, projects and regions are set per environment; see
+[Provider settings](/infrastructure/environments#provider-settings).
+
+## `parameter`
+
+```acore title="Acore excerpt"
+parameter productionAccount(type: String)
+parameter queueVisibility(type: Duration, default: 30s, description: "Visibility timeout")
+```
+
+| Argument | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `type` | one of `String`, `Int32`, `Int64`, `Bool`, `Duration`, `Size` | yes | |
+| `default` | a literal of `type` | no | |
+| `description` | `String`, at most 512 bytes | no | Shown on hover. |
+
+A parameter is a non-secret value known per environment when the plan is
+built. Its value goes into the private plan, never into the contract. Set it
+with `parameter name(value:)` inside an environment. `Parameters.x` is accepted
+exactly where an override is, plus provider settings.
+
+## Resource kinds
+
+Nine resource kinds are available. Each registers its name in a namespace and
+appears in the contract with a logical id such as `bucket.uploads`.
+
+### Common arguments
+
+Every resource kind accepts these arguments.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `on` | `Providers.<name>` | the default provider | no | The provider that realises the resource. |
+| `removal` | `RemovalPolicy` | `retain` for `bucket`, `collection`, `sqlDatabase`, `secret`, `encryptionKey`; `destroy` for the others | yes | `protect` refuses any delete or replace of the resource. |
+| `name` | `String`, or `$"..."` whose only placeholder is `Environment.name` | generated | no | An explicit physical name. Must satisfy the provider's naming rule and must not collide across environments in one account (`AIN245`). |
+| `renamedFrom` | `String` | none | no | The previous name, to keep the resource's identity across a rename. |
+| `labels` | map of strings | `{}` | yes | At most 32. Keys match `[a-z][a-z0-9_-]{0,62}`, values `[a-z0-9_-]{0,63}`. Keys starting with `axiom` are reserved. |
+| `options` | a provider option constructor | none | yes | Not accepted on `subscription`. See [Provider options](#provider-options). |
+
+"Per environment" means the argument can be changed with an `override` in an
+environment and can take a `Parameters.x` reference.
+
+### `bucket`
+
+Object storage. Namespace `Buckets`. Interface `bucket/v1`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `access` | `BucketAccess` | `private` | yes | `publicRead` makes objects readable by anyone. |
+| `versioning` | `Bool` | `false` | yes | |
+| `expire` | list of `rule(prefix:, after:)`, at most 50 | `[]` | yes | `prefix` defaults to `""`; `after` is whole days, 1d to 3650d. |
+| `cors` | list of `cors(origins:, methods:, maxAge:)`, at most 10 | `[]` | yes | `origins`: 1 to 20 entries, each `"*"` or `https://host[:port]`. `methods`: `CorsMethod` members. `maxAge`: 0s to 24h, default 1h. |
+| `encryption` | `Keys.<name>` | provider-managed key | no | |
+
+Attributes: `id`, `name`, `url`.
+
+### `queue`
+
+A message queue. Namespace `Queues`. Interface `queue/v1`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `visibility` | `Duration` | `30s` | yes | 10s to 600s. |
+| `retention` | `Duration` | `4d` | yes | 10m to 14d. |
+| `deadLetter` | `deadLetter(after:, retention:)` | none | `after` and `retention` yes; adding or removing it no | `after`: 5 to 100 deliveries. `retention`: default 14d, counted from the original send, and must be at least the queue's `retention` and at most 14d (`AIN282`). |
+| `ordering` | `QueueOrdering` | `unordered` | no | `perKey` gives per-key ordering. Fixed at creation. |
+| `encryption` | `Keys.<name>` | provider-managed | no | |
+
+Attributes: `id`, `name`, `url`. A dead-letter queue is a resource of its own
+with the logical id `queue.<name>.deadLetter`.
+
+### `topic`
+
+A publish-subscribe topic. Namespace `Topics`. Interface `topic/v1`. Accepts
+the common arguments and `encryption: Keys.<name>`. Attributes: `id`, `name`.
+
+### `subscription`
+
+Delivers a topic's messages to a queue. Namespace `Subscriptions`.
+
+| Argument | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `topic` | `Topics.<name>` | yes | |
+| `queue` | `Queues.<name>` | yes | The topic and the queue must be on providers of the same kind (`AIN202`). |
+
+Accepts the common arguments except `options`. Attribute: `id`.
+
+### `collection`
+
+A key-value document collection. Namespace `Collections`. Interface
+`collection/v1`.
+
+| Argument | Type | Required | Default | Per environment |
+| --- | --- | --- | --- | --- |
+| `key` | field, such as `.id` | yes | | no |
+| `sort` | field | no | none | no |
+| `expiry` | field holding a timestamp | no | none | no |
+| `recovery` | `Bool` (point-in-time recovery) | no | `false` | yes |
+
+Attributes: `id`, `name`. `key`, `sort` and `expiry` are published in the
+contract.
+
+### `cache`
+
+An in-memory cache. Namespace `Caches`. Interface `cache/v1`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `engine` | `CacheEngine` | `valkey8` | no | |
+| `memory` | `Size` | `1Gi` | yes | 1Gi to 512Gi. |
+| `highAvailability` | `Bool` | `false` | yes | |
+
+Attributes: `id`, `host`, `port` (an integer).
+
+### `sqlDatabase`
+
+A managed PostgreSQL database for an Acore database project. Namespace
+`SqlDatabases`.
+
+| Argument | Type | Required | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `project` | `String` | yes | | no | An alias from `[projects]` with `kind = "database"` (`AIN305`). |
+| `engine` | `SqlEngine` | yes | | no | |
+| `size` | `SqlSize` | no | `small` | yes | |
+| `storage` | `Size` | no | `20Gi` | yes | 20Gi to 16Ti. |
+| `highAvailability` | `Bool` | no | `false` | yes | |
+| `backupRetention` | `Duration`, whole days | no | `7d` | yes | 1d to 35d. |
+| `encryption` | `Keys.<name>` | no | provider-managed | no | |
+
+Attributes: `id`, `host`, `port`, `databaseName` and `credential`.
+`credential` is a secret reference, not a value: it cannot be used in an
+output (`AIN264`).
+
+### `secret`
+
+A secret's container, never its value. Namespace `Secrets`.
+
+| Argument | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `purpose` | `SecretPurpose` | yes | Published in the contract. |
+| `encryption` | `Keys.<name>` | no | |
+
+There is no `value` argument. Attributes: `id`, `name`. No attribute returns
+the secret.
+
+### `encryptionKey`
+
+A customer-managed encryption key. Namespace `Keys`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `rotation` | `Duration`, whole days | `365d` | yes | 90d to 2560d. |
+
+Attributes: `id`, `version`. `version` changes when the key rotates. On a
+`gcp` provider an explicit `name:` is refused (`AIN245`), because Cloud KMS
+keys can never be deleted and the name could never be reused.
+
+## Provider options
+
+`options:` holds settings that exist on one cloud only. The constructor must
+match the kind of the resource's provider (`AIN200`); an unknown constructor or
+constructor argument is `AIN204`. Every argument is optional. Arguments marked
+"fixed" cannot be changed per environment.
+
+| Constructor | For | Arguments |
+| --- | --- | --- |
+| `Aws.S3.Bucket` | `bucket` on `aws` | `tieringAfter: Duration` (whole days): move objects to Intelligent-Tiering after this age. `transferAcceleration: Bool`. |
+| `Gcp.Storage.Bucket` | `bucket` on `gcp` | `location: String` (fixed; default the environment's region). `storageClass: Gcp.Storage.StorageClass`. `autoclass: Bool`. |
+| `Aws.Sqs.Queue` | `queue` on `aws` | `delay: Duration`, 0s to 15m, default 0s. |
+| `Gcp.PubSub.Queue` | `queue` on `gcp` | `exactlyOnce: Bool` (fixed). |
+| `Gcp.Firestore.Collection` | `collection` on `gcp` | `shareDatabase: String` (fixed). Collections in one environment with the same value share one Firestore database instead of each getting its own. |
+| `Aws.ElastiCache.Cache` | `cache` on `aws` | `nodeType: String`. |
+| `Gcp.Memorystore.Cache` | `cache` on `gcp` | `nodeType: String`. |
+| `Aws.Rds.Instance` | `sqlDatabase` on `aws` | `instanceClass: String`. |
+| `Gcp.CloudSql.Instance` | `sqlDatabase` on `gcp` | `tier: String`. `edition: Gcp.CloudSql.Edition`. |
+| `Gcp.SecretManager.Secret` | `secret` on `gcp` | `locations: List<String>` (fixed; absent means automatic replication). |
+| `Gcp.Kms.Key` | `encryptionKey` on `gcp` | `keyRing: String` (fixed). `protection: Gcp.Kms.Protection` (fixed). |
+
+There are no options for `topic`, `subscription`, AWS collections, AWS
+secrets or AWS keys.
+
+```acore title="Acore excerpt"
+bucket archive(options: Aws.S3.Bucket(tieringAfter: 30d))
+```
+
+## `output`
+
+An output names a value the project publishes. Its name and type go into the
+contract; its value goes into the plan.
+
+```acore title="Acore excerpt"
+output uploadsBucket(value: Buckets.uploads.name)
+output cacheAddress(value: $"{Caches.sessions.host}:{Caches.sessions.port}")
+output region(value: Parameters.region)
+```
+
+| Argument | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `value` | an attribute, a known `String`, `Int32` or `Bool`, a `Parameters.x`, or an interpolation | yes | A resource reference without an attribute is `AIN261`; a secret reference is `AIN264`. |
+| `description` | `String`, at most 512 bytes | no | |
+
+`public:` is refused with `AIN112`.
+
+## Enumerations
+
+Write members as `EnumName.member`. An unknown member is `AIN124` with the
+nearest member suggested.
+
+| Enum | Members |
+| --- | --- |
+| `ProviderKind` | `aws`, `gcp` |
+| `EnvironmentMode` | `live`, `emulated` |
+| `RemovalPolicy` | `destroy`, `retain`, `protect` |
+| `BucketAccess` | `private`, `publicRead` |
+| `CorsMethod` | `get`, `head`, `put`, `post`, `delete` |
+| `QueueOrdering` | `unordered`, `perKey` |
+| `CacheEngine` | `valkey8` |
+| `SqlEngine` | `postgres16`, `postgres17` |
+| `SqlSize` | `dev`, `small`, `medium`, `large`, `xlarge` |
+| `SecretPurpose` | `signRequest`, `authenticateHttp`, `verifyToken`, `connectDatabase`, `authenticateWorker` |
+| `Gcp.Storage.StorageClass` | `standard`, `nearline`, `coldline`, `archive` |
+| `Gcp.CloudSql.Edition` | `enterprise`, `enterprisePlus` |
+| `Gcp.Kms.Protection` | `software`, `hsm` |
+
+Other `ProviderKind` members are recognised and refused with `AIN112`.
+
+{/* TODO(COMP): confirm SqlSize sizing per provider before publishing any vCPU or memory figures. */}
+
+## Related
+
+- [Environments and overrides](/infrastructure/environments)
+- [Composite kinds](/infrastructure/composite-kinds)
+- [Error codes](/reference/error-codes#infrastructure-diagnostics-ain)

@@ -1,0 +1,139 @@
+---
+title: Environments and overrides
+description: Reference for live and emulated infrastructure environments, provider settings, parameter values, protection and per-environment overrides.
+pageType: reference
+---
+
+An environment is one deployment of the project's resources, such as
+`staging` or `production`. Each environment chooses a mode, supplies its
+provider settings and parameter values, and can change overridable arguments
+of individual resources.
+
+<StatusNote status="experimental" title="Experimental">
+Environments and overrides are Experimental. The compiler checks them and
+records them in the private plan; no environment is created yet.
+</StatusNote>
+
+## Declare environments
+
+```acore title="Acore excerpt: infra/main.acore"
+provider cloud(kind: ProviderKind.aws)
+
+parameter stagingAccount(type: String)
+parameter productionAccount(type: String)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+environment staging(mode: EnvironmentMode.live) {
+  parameter stagingAccount(value: "210987654321")
+  provider cloud(region: "ap-south-1", account: Parameters.stagingAccount)
+}
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter productionAccount(value: "123456789012")
+  provider cloud(region: "ap-south-1", account: Parameters.productionAccount)
+  override bucket Buckets.uploads(versioning: true)
+}
+```
+
+| Argument | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `mode` | `EnvironmentMode` | yes | | `live` is backed by a cloud account. `emulated` sets no provider settings; local emulation is not available yet. Published in the contract with the name. |
+| `protected` | `Bool` | no | `false` | Only for `live` environments (`AIN224`). |
+
+A project has 1 to 32 environments (`AIN220`). An environment block can contain
+provider settings, parameter values and overrides.
+
+## Provider settings
+
+Inside an environment, `provider <name>(...)` sets that provider's account,
+project and region. The name must be a provider declared at the top level, and
+each provider can be set once per environment (`AIN114`).
+
+| Provider kind | Setting | Rule |
+| --- | --- | --- |
+| `aws` | `account` | Must be a `Parameters.<name>` reference whose value is 12 digits. A literal is `AIN123`. |
+| `aws` | `region` | Such as `ap-south-1` or `us-gov-west-1`. |
+| `gcp` | `project` | A Google Cloud project id: 6 to 30 characters, lower-case letters, digits and hyphens, starting with a letter. |
+| `gcp` | `region` | Such as `europe-west1`. |
+
+Values are a literal string or a `Parameters.<name>` of type `String`, never a
+deferred value (`AIN260`).
+
+| Rule | Code |
+| --- | --- |
+| A live environment sets every required setting of every provider its resources use. | `AIN221` |
+| An emulated environment sets no provider settings. | `AIN222` |
+| A setting belongs to the provider's kind, and the provider exists. | `AIN223` |
+| Settings for a provider that no resource in the environment uses. | `AIN223` warning |
+
+## Parameter values
+
+`parameter <name>(value: ...)` inside an environment sets a top-level
+parameter for that environment. The value is a literal of the parameter's type.
+
+A parameter without a `default` needs a value in every environment that uses
+it. A parameter referenced at the top level is used in every environment; one
+referenced only inside an environment block is used only there. A missing
+value, a value of the wrong type, or a value for an unknown parameter is
+`AIN226`.
+
+## Protected environments
+
+`protected: true` marks an environment where destructive changes need explicit
+approval once changes can be applied. The flag is recorded in the private plan,
+not the contract.
+
+The compiler warns with `AIN281` when a data-bearing resource (`bucket`,
+`collection`, `sqlDatabase`, `secret` or `encryptionKey`) has an effective
+`removal: RemovalPolicy.destroy` in a protected environment.
+
+`removal: RemovalPolicy.protect` is different: it belongs to one resource and
+applies in every environment.
+
+## Overrides
+
+```acore title="Acore excerpt"
+environment production(mode: EnvironmentMode.live, protected: true) {
+  override sqlDatabase SqlDatabases.main(size: SqlSize.medium, highAvailability: true)
+  override queue Queues.orders(retention: 7d)
+}
+```
+
+`override <kind> <reference>(arguments)` replaces the named arguments of one
+resource in one environment. Replacement is per argument: an override of
+`options:` replaces the whole constructor.
+
+| Rule | Code |
+| --- | --- |
+| The keyword matches the target's kind (`override bucket` on a bucket). | `AIN241` |
+| Only overridable arguments change. | `AIN240` |
+| A top-level override targets a resource inside a composite-kind instance; to change a plain top-level resource, edit its declaration. | `AIN242` |
+| One override per target per environment. | `AIN243` |
+| The parameters of a kind instance are not overridden. | `AIN244` |
+| `options:` uses the constructor for the resource's provider kind. | `AIN200` |
+
+Overridable arguments:
+
+| Kind | Arguments |
+| --- | --- |
+| every resource | `removal`, `labels`, `options` (constructor arguments not marked fixed) |
+| `bucket` | `access`, `versioning`, `expire`, `cors` |
+| `queue` | `visibility`, `retention`, `deadLetter` `after` and `retention` |
+| `collection` | `recovery` |
+| `cache` | `memory`, `highAvailability` |
+| `sqlDatabase` | `size`, `storage`, `highAvailability`, `backupRetention` |
+| `encryptionKey` | `rotation` |
+
+Never overridable: `on`, `name`, `renamedFrom`, `ordering`, `key`, `sort`,
+`expiry`, `engine`, `project`, `purpose`, a subscription's `topic` and
+`queue`, `encryption`, and whether a queue has a `deadLetter`.
+
+Rules that compare arguments, such as a queue's `deadLetter.retention` being
+at least its `retention` (`AIN282`), are checked after overrides, per
+environment.
+
+## Related
+
+- [Declarations](/infrastructure/declarations)
+- [Composite kinds](/infrastructure/composite-kinds#override-an-inner-resource)

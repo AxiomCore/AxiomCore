@@ -1,0 +1,129 @@
+---
+title: Infrastructure
+description: Declare cloud resources, providers and environments in Acore, then check, format and build them offline into a public contract and a private plan.
+pageType: overview
+---
+
+An Acore infrastructure project declares the cloud resources an application
+needs (buckets, queues, topics, collections, caches, SQL databases, secrets and
+encryption keys), the providers that realise them and the environments they
+run in. The Axiom CLI checks the source offline and builds two artifacts: a
+public infrastructure contract that other projects can rely on, and a private
+plan that records the provider and environment detail.
+
+<StatusNote status="experimental" title="Experimental">
+The infrastructure language, its compiler and the `axiom infra` offline
+commands are Experimental. They read source and write files only. They never
+connect to a cloud provider, read credentials or create resources. Declarations
+and arguments can still change between releases.
+</StatusNote>
+
+{/* TODO(CLI): name the first Axiom CLI release that ships `axiom infra` once it is cut. */}
+
+## Where it fits
+
+```mermaid title="An infrastructure project from Acore source to its two artifacts"
+flowchart LR
+  A[AxiomDeps.toml with type infrastructure] --> C[axiom infra check]
+  B[main.acore and imported .acore files] --> C
+  C --> D[axiom infra build]
+  D --> E[Public contract package .axiom]
+  D --> F[Private plan .plan.json]
+  B --> G[axiom infra fmt]
+```
+
+1. **Declare** providers, environments, parameters and resources in `.acore`
+   files beside an `AxiomDeps.toml` with `type = "infrastructure"`. See
+   [Manifest](/infrastructure/manifest).
+2. **Check** the project with `axiom infra check`. Every independent error is
+   reported in one run, each with an `AIN` code and a source span. See
+   [Error codes](/reference/error-codes#infrastructure-diagnostics-ain).
+3. **Build** with `axiom infra build`. It writes the contract package and the
+   plan only when the project has no errors. See
+   [Commands](/infrastructure/cli).
+
+An infrastructure project sits beside your backend, database and frontend
+projects. It is a separate project type with its own compiler: `axiom run`
+does not run it, and the backend evaluator refuses infrastructure source with
+[`AIN158`](/reference/error-codes#infrastructure-diagnostics-ain).
+
+## A first project
+
+The manifest selects the infrastructure compiler:
+
+```toml title="infra/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+```
+
+The entry file declares one provider, two environments and two resources:
+
+```acore title="infra/main.acore"
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+provider cloud(kind: ProviderKind.aws)
+
+parameter productionAccount(type: String)
+
+bucket uploads(
+  versioning: true,
+  expire: [rule(prefix: "tmp/", after: 7d)],
+)
+
+queue orders(visibility: 30s, deadLetter: deadLetter(after: 5))
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter productionAccount(value: "123456789012")
+  provider cloud(region: "ap-south-1", account: Parameters.productionAccount)
+}
+
+output uploadsBucket(value: Buckets.uploads.name)
+```
+
+{/* TODO(COMP): run this exact project through `axiom infra check` and `build` and record the result; replace the account with a documented placeholder if the compiler adds an example-account rule. */}
+
+```bash title="Terminal: infra/"
+axiom infra check
+axiom infra build
+```
+
+{/* TODO(CLI): add the real expected output of check and build (digests, paths). */}
+
+`check` writes no files. `build` writes `.axiom/contracts/infra.axiom` and
+`.axiom/contracts/infra.plan.json`; the file names come from the last segment
+of `project(id:)`.
+
+## What each artifact holds
+
+| Artifact | Visibility | Contents |
+| --- | --- | --- |
+| `<name>.axiom` | Public. Safe to share with consumers. | Package name and version, each environment's name and mode, each resource's logical id, kind and interface, the attributes it exports, a small fixed set of consumer-visible settings, secret purposes, and output names and types. |
+| `<name>.plan.json` | Private to the project owner. The file is written readable by its owner only. | Everything in the contract plus providers, provider settings such as accounts and regions, parameter values, every resource setting after defaults, per-environment overrides and output values. |
+
+The contract never contains an account, region, parameter value, label or
+provider option. Two projects that differ only in those details produce the
+same contract bytes and different plans.
+
+## Boundaries
+
+- The commands are offline. Nothing is created, changed or read in a cloud
+  account.
+- Amazon Web Services (`aws`) and Google Cloud (`gcp`) are the two provider
+  kinds the compiler accepts. Each resource is realised by one provider.
+- Only local composite kinds are supported. Kinds cannot yet be shared through
+  packages.
+- Keywords that belong to later releases are recognised and refused with
+  `AIN112`, so they never fall through to an "unknown declaration" error. See
+  [Limits and availability](/infrastructure/limits).
+
+## Next steps
+
+- [Manifest](/infrastructure/manifest): the `AxiomDeps.toml` rules for an
+  infrastructure project.
+- [Declarations](/infrastructure/declarations): every declaration, argument,
+  default and range.
+- [Environments and overrides](/infrastructure/environments): live and
+  emulated environments, parameters and per-environment changes.

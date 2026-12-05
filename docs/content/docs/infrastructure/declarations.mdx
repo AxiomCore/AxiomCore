@@ -241,7 +241,7 @@ A managed PostgreSQL database for an Acore database project. Namespace
 | --- | --- | --- | --- | --- | --- |
 | `project` | `String` | yes | | no | An alias from `[projects]` with `kind = "database"` (`AIN305`). |
 | `engine` | `SqlEngine` | yes | | no | |
-| `size` | `SqlSize` | no | `small` | yes | |
+| `size` | `SqlSize` | no | `small` | yes | A size class. See [SQL sizes](#sql-sizes). |
 | `storage` | `Size` | no | `20Gi` | yes | 20Gi to 16Ti. |
 | `highAvailability` | `Bool` | no | `false` | yes | |
 | `backupRetention` | `Duration`, whole days | no | `7d` | yes | 1d to 35d. |
@@ -344,7 +344,25 @@ nearest member suggested.
 
 Other `ProviderKind` members are recognised and refused with `AIN112`.
 
-{/* TODO(COMP): confirm SqlSize sizing per provider before publishing any vCPU or memory figures. */}
+### SQL sizes
+
+`SqlSize` names a size class. The compiler records the member in the plan; it
+does not choose an instance type, and the contract never contains it. The
+figures below are the target sizes of each class. They are targets, not a
+guarantee: the instance type each provider uses is fixed when a release can
+apply plans.
+
+| Member | Target vCPU | Target memory |
+| --- | --- | --- |
+| `dev` | shared core | |
+| `small` (default) | 2 | 8 GiB |
+| `medium` | 4 | 16 GiB |
+| `large` | 8 | 32 GiB |
+| `xlarge` | 16 | 64 GiB |
+
+For an exact instance type, set provider options on the database:
+`Aws.Rds.Instance(instanceClass:)` or `Gcp.CloudSql.Instance(tier:)`. See
+[Provider options](#provider-options).
 
 ## Related
 

@@ -83,8 +83,6 @@ environment production(mode: EnvironmentMode.live, protected: true) {
 output uploadsBucket(value: Buckets.uploads.name)
 ```
 
-{/* TODO(COMP): run this exact project through `axiom infra check` and `build` and record the result; replace the account with a documented placeholder if the compiler adds an example-account rule. */}
-
 ```bash title="Terminal: infra/"
 axiom infra check
 axiom infra build

@@ -228,45 +228,43 @@ Infrastructure diagnostics are Experimental. Message wording can change; the
 codes are stable.
 </StatusNote>
 
-{/* TODO(COMP): compare every message below with the compiler's final text and align wording. */}
-
 ### Source and structure
 
 | Code | Message | Severity | What to do |
 | --- | --- | --- | --- |
 | `AIN101` | Lexical or syntax error: `{detail}` | error | Fix the syntax. There are no operators; build strings with `$"..."`. |
-| `AIN102` | Budget exceeded: files (128), bytes (1 MiB; 256 KiB per file) or nesting (24) | error | Split or simplify the project. See [Limits](/infrastructure/limits). |
-| `AIN103` | Invalid identifier `{name}`: pattern, case, length or reserved | error | Follow the [naming rules](/infrastructure/declarations#names). |
-| `AIN104` | Manifest missing, or its type is not `infrastructure` | error | Add `AxiomDeps.toml` with `type = "infrastructure"`. |
-| `AIN105` | Invalid import path `{path}` | error | Use a relative, normal path ending in `.acore`. |
+| `AIN102` | Budget exceeded: files (128), bytes (256 KiB per file; 1 MiB per project) or nesting (24), naming the one exceeded | error | Split or simplify the project. See [Limits](/infrastructure/limits). |
+| `AIN103` | Invalid identifier `{name}`: `{reason}` (pattern, length or reserved word) | error | Follow the [naming rules](/infrastructure/declarations#names). |
+| `AIN104` | Manifest missing, or its type is not `infrastructure`: `{detail}` | error | Add `AxiomDeps.toml` with `type = "infrastructure"`. |
+| `AIN105` | Invalid import path `{path}`: `{reason}` | error | Use a relative, normal path ending in `.acore`. |
 | `AIN106` | Import cycle: `{cycle}` | error | Remove one import from the cycle. |
-| `AIN107` | Import crosses a nested manifest, or the file is not provided | error | Import only files of this project. |
-| `AIN110` | Unknown declaration `{word}`; did you mean `{suggestion}`? | error | Use the suggested keyword. |
+| `AIN107` | Import crosses a nested manifest, or the file is not provided: `{detail}` | error | Import only files of this project. |
+| `AIN110` | Unknown declaration `{word}`; did you mean `{suggestion}`? (also: `project` is not allowed outside the entry file's top level) | error | Use the suggested keyword. |
 | `AIN111` | `{keyword}` is not allowed in `{context}` | error | Move the declaration, for example out of an environment or kind body. |
-| `AIN112` | `{keyword, argument or member}` is available from a later release | error | Remove it. See [Limits and availability](/infrastructure/limits#recognised-but-not-available-yet). |
-| `AIN113` | Missing or unexpected declaration name | error | Add or remove the name after the keyword. |
-| `AIN114` | Duplicate declaration, setting, binding or notify pair `{name}` (first declared at `{span}`) | error | Rename or remove one. |
-| `AIN115` | `project` or `module` missing, duplicated or malformed | error | Declare one `project(id:, version:)` in the entry file and at most one `module` per file. |
+| `AIN112` | `{keyword, argument or member}` is available in a later release | error | Remove it. See [Limits and availability](/infrastructure/limits#recognised-but-not-available-yet). |
+| `AIN113` | Missing declaration name: `{keyword}` needs a name, as in `{keyword} example(...)`; or Unexpected declaration name `{name}`: `{keyword}` takes no name | error | Add or remove the name after the keyword. |
+| `AIN114` | Duplicate declaration `{name}` (first declared at `{location}`), or Duplicate setting `{setting}` (first declared at line `{line}`) | error | Rename or remove one. |
+| `AIN115` | `project` is missing, duplicated or malformed, or `module` is duplicated: `{detail}` | error | Declare one `project(id:, version:)` in the entry file and at most one `module` per file. |
 | `AIN120` | Positional argument; write `name: value` | error | Name the argument. |
 | `AIN121` | Unknown argument `{arg}` on `{keyword}`; did you mean `{suggestion}`? | error | Use the suggested argument. |
 | `AIN122` | `{keyword}` requires `{arg}` | error | Add the argument. |
 | `AIN123` | `{arg}` expects `{type}`, found `{found}` | error | Pass a value of that type; sizes need a unit such as `Mi`. |
 | `AIN124` | `{Enum}` has no member `{m}`; did you mean `{suggestion}`? | error | Use a listed [member](/infrastructure/declarations#enumerations). |
-| `AIN125` | `{arg}` must be `{range}` (or is below its `{granularity}` granularity) | error | Use a value in range; durations are whole seconds or whole days. |
-| `AIN126` | Invalid literal unit `{unit}` (use binary units such as `Mi`), or fractional duration or size | error | Write `512Mi`, not `512MB`; write `90m`, not `1.5h`. |
-| `AIN143` | Bracket selectors are not allowed in these references | error | Use `Namespace.name` references. |
+| `AIN125` | `{arg}` must be `{range}` (or whole days, or whole seconds, for its granularity) | error | Use a value in range; durations are whole seconds or whole days. |
+| `AIN126` | Invalid literal unit `{unit}` (use binary units such as `Mi`), or Invalid literal `{text}`: durations and sizes take whole non-negative digits | error | Write `512Mi`, not `512MB`; write `90m`, not `1.5h`. |
+| `AIN143` | Bracket selectors are allowed only under `Terraform` or a `use terraform` alias | error | Use `Namespace.name` references. |
 
 ### Packages and manifests
 
 | Code | Message | Severity | What to do |
 | --- | --- | --- | --- |
-| `AIN127` | Contract or plan collection `{path}` is not canonical (unsorted or duplicate) | error | Rebuild the artifact; do not edit it by hand. |
+| `AIN127` | Internal: the compiled artifact is invalid: `{detail}`, or a contract or plan collection `{path}` is not canonical (unsorted or duplicate) | error | Rebuild the artifact; do not edit it by hand. |
 | `AIN128` | Payload schema is not `axiom-infrastructure/v1` | error | Rebuild the package with `axiom infra build`. |
 | `AIN129` | Payload must export exactly one `infrastructure` contract, or the typed payload is invalid | error | Rebuild the package. |
 | `AIN130` | Package targets must be `[server]`, and the namespace must equal the package name | error | Rebuild the package. |
-| `AIN131` | Manifest restriction for `type = "infrastructure"`: `{field}` | error | Remove the named key. See [Manifest](/infrastructure/manifest). |
-| `AIN134` | Typed payload exceeds 1 MiB | error | Reduce the number of resources or split the project. |
-| `AIN158` | Infrastructure declarations require the offline infrastructure compiler | error | Use `axiom infra check` or `axiom infra build`, not `axiom run` or the backend compiler. |
+| `AIN131` | manifest restriction for type = "infrastructure": `{detail}` | error | Remove the named key. See [Manifest](/infrastructure/manifest). |
+| `AIN134` | typed payload is `{size}` bytes; the limit is 1 MiB | error | Reduce the number of resources or split the project. |
+| `AIN158` | infrastructure declarations require the offline infrastructure compiler | error | Use `axiom infra check` or `axiom infra build`, not `axiom run` or the backend compiler. |
 
 ### References and composite kinds
 
@@ -277,13 +275,13 @@ codes are stable.
 | `AIN142` | `{kind}` has no attribute `{attr}` (attributes are a closed table; no member access on an Output) | error | Use a listed attribute. |
 | `AIN160` | More than 512 resources after expansion (`{n}`) | error | Split the project. |
 | `AIN180` | Kind recursion: `{cycle}` | error | Break the cycle between kinds. |
-| `AIN181` | Kind bound exceeded: nesting depth 4, 64 resources per instance or 64 kinds per project | error | Flatten or split the kinds. |
-| `AIN182` | Instance namespace `{plural}` collides with a built-in namespace or kind `{other}` | error | Rename the kind. |
+| `AIN181` | Kind bound exceeded: nesting depth 4, 64 resources per instance or 64 kinds per project (`{detail}`) | error | Flatten or split the kinds. |
+| `AIN182` | Instance namespace `{plural}` collides with a built-in namespace, or with kind `{other}` | error | Rename the kind. |
 | `AIN183` | Inner output and inner resource share the name `{name}` in kind `{Kind}` | error | Rename one of them. |
-| `AIN184` | Invalid kind parameter `{name}`: type, default or reserved name | error | See [parameter types](/infrastructure/composite-kinds#parameter-types). |
-| `AIN185` | Unknown kind `{Kind}` | error | Define the kind in this project. |
-| `AIN186` | `Args` used outside a kind body, or `Args.{x}` names no parameter | error | Use `Args` only inside a body, with a declared parameter. |
-| `AIN187` | Kind hygiene: project reference `{ref}` or `options:` inside the body of `{Kind}`; pass it as a parameter or use an override | error | Pass the value as a parameter, or override the inner resource. |
+| `AIN184` | Invalid kind parameter `{name}`: `{reason}` (reserved name, type or default) | error | See [parameter types](/infrastructure/composite-kinds#parameter-types). |
+| `AIN185` | Unknown kind `{Kind}`; did you mean `{suggestion}`? | error | Define the kind in this project. |
+| `AIN186` | `Args` used outside a kind body, or `Args.{x}` names no parameter of `{Kind}` | error | Use `Args` only inside a body, with a declared parameter. |
+| `AIN187` | Kind hygiene: project reference `{ref}` or `options:` inside the body of `{Kind}`; pass it as a parameter or use an override (also: Unresolved reference `{ref}` (the body of `{Kind}` declares no `{name}` there)) | error | Pass the value as a parameter, or override the inner resource. |
 
 ### Providers and environments
 
@@ -291,22 +289,22 @@ codes are stable.
 | --- | --- | --- | --- |
 | `AIN200` | `{Constructor}` options need a `{kind}` provider; `{resource}` is realised by `{provider}` (`{kind}`) | error | Use the constructor for the resource's provider. |
 | `AIN201` | Provider fit: `{feature or value}` is not supported by `{provider kind}` for `{resource}` (`{reason}`) | error | Change the value or the provider. |
-| `AIN202` | `subscription` wires resources on different provider kinds (`{a}`, `{b}`) | error | Put the topic and queue on the same provider kind. |
-| `AIN203` | No provider declared, or `{n}` providers declared and none has `default: true` | error | Declare a provider, and mark one `default: true` when there are several. |
-| `AIN204` | Unknown option constructor `{name}` or constructor argument `{arg}` | error | See [Provider options](/infrastructure/declarations#provider-options). |
+| `AIN202` | `subscription` wires resources on different provider kinds (`{topic}` on `{a}`, `{queue}` on `{b}`) | error | Put the topic and queue on the same provider kind. |
+| `AIN203` | No provider declared, or `{n}` providers declared and none (or more than one) has `default: true` | error | Declare a provider, and mark one `default: true` when there are several. |
+| `AIN204` | Unknown option constructor `{name}` for `{kind}`; it applies to `{other kind}` | error | Use the constructor for the resource's provider kind; an unknown constructor argument is `AIN121`. See [Provider options](/infrastructure/declarations#provider-options). |
 | `AIN220` | A project needs 1 to 32 environments (`{n}`) | error | Add or remove environments. |
 | `AIN221` | Environment `{env}` (live) uses provider `{p}` (`{kind}`) but does not set `{setting}` | error | Set it in the environment's `provider` block. |
-| `AIN222` | Emulated environment `{env}` must not set provider settings | error | Remove the provider block from the emulated environment. |
-| `AIN223` | Setting `{s}` is not valid for provider kind `{kind}`, or provider `{p}` is unknown | error, or warning when the settings are for a provider unused in `{env}` | Use the settings of that provider kind, or remove unused settings. |
-| `AIN224` | `protected` applies only to live environments | error | Remove `protected` or use `mode: EnvironmentMode.live`. |
+| `AIN222` | Emulated environment `{env}` must not set provider settings; the sandbox supplies them | error | Remove the provider block from the emulated environment. |
+| `AIN223` | Setting `{s}` is not valid for provider kind `{kind}`; Provider `{p}` is unknown; or Settings for provider `{p}` are unused in `{env}` | error, or warning when the settings are for a provider unused in `{env}` | Use the settings of that provider kind, or remove unused settings. |
+| `AIN224` | `protected` applies only to live environments, and never to an instance template | error | Remove `protected` or use `mode: EnvironmentMode.live`. |
 | `AIN226` | Parameter `{p}`: no value in `{env}`, value has the wrong type, or unknown parameter | error | Set a value of the declared type, or add a `default`. |
-| `AIN240` | `{arg}` is identity-defining or contract-visible; it cannot be overridden per environment | error | Change the declaration instead. See [overridable arguments](/infrastructure/environments#overrides). |
+| `AIN240` | `{arg}` is identity-defining or contract-visible; it cannot be overridden per environment (`removal` also cannot: the plan holds one removal policy per resource) | error | Change the declaration instead. See [overridable arguments](/infrastructure/environments#overrides). |
 | `AIN241` | `override {kind}` does not match target `{target}` (`{actual kind}`) | error | Use the target's kind after `override`. |
-| `AIN242` | Override target `{target}` is not allowed here (edit the declaration) | error | At the top level, override only resources inside kind instances. |
-| `AIN243` | Second override of `{target}` in `{env}` | error | Merge the two overrides. |
-| `AIN244` | Instance parameters of `{instance}` cannot be overridden; pass a `Parameters.x` | error | Pass a parameter as the instance argument. |
+| `AIN242` | Override target `{target}` is not allowed here (edit the declaration; only kind-inner resources are overridden at the top level) | error | At the top level, override only resources inside kind instances. |
+| `AIN243` | Second override of `{target}` in `{env}` (first at line `{line}`) | error | Merge the two overrides. |
+| `AIN244` | Instance parameters of `{instance}` cannot be overridden; pass a `Parameters.x` as the instance argument instead | error | Pass a parameter as the instance argument. |
 | `AIN245` | Explicit name `{name}` is invalid for `{provider resource}`, collides with another environment in the same account, or is refused for this provider (Cloud KMS keys) | error | Remove `name:` or include `Environment.name` in it. |
-| `AIN281` | Data-bearing `{resource}` has effective `removal: destroy` in protected environment `{env}` | warning | Use `retain` or `protect` if the data matters. |
+| `AIN281` | Data-bearing `{kind}` `{resource}` has effective `removal: destroy` in protected environment `{env}` | warning | Use `retain` or `protect` if the data matters. |
 | `AIN282` | Queue `{q}` in `{env}`: `deadLetter.retention` `{d}` must be at least the queue's `retention` `{r}` and at most 14d | error | Raise `deadLetter.retention` or lower the queue's `retention`. |
 | `AIN305` | `sqlDatabase(project: "{alias}")`: unknown alias, or alias is not kind database | error | Declare `[projects.{alias}]` with `kind = "database"`. |
 
@@ -315,7 +313,7 @@ codes are stable.
 | Code | Message | Severity | What to do |
 | --- | --- | --- | --- |
 | `AIN260` | `Output` value in `{position}`, which needs a value known at plan time | error | Use a literal or a `Parameters.x` there. |
-| `AIN261` | Ref where a value is expected, Output where a Ref is expected, or `Output<{T}>` where `{U}` is expected | error | Add or remove the attribute, or interpolate with `$"..."`. |
+| `AIN261` | `{arg}` expects `{type}`: Ref where a value is expected, or Output where a Ref is expected | error | Add or remove the attribute, or interpolate with `$"..."`. |
 | `AIN262` | Interpolation placeholder `{p}` must be a reference with an attribute | error | Write `{Buckets.uploads.name}`, not `{Buckets.uploads}`. |
 | `AIN263` | Dependency cycle: `{cycle}` | error | Remove one reference from the cycle. |
 | `AIN264` | Secret reference or sensitive attribute `{ref}` used as a value or output | error | Secrets never become values. Remove the reference. |

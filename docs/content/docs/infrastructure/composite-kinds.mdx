@@ -34,8 +34,6 @@ UploadPipeline avatars()
 UploadPipeline documents(retention: 30d, on: Providers.archive)
 ```
 
-{/* TODO(COMP): run this excerpt through `axiom infra check` inside a full project and record the result. */}
-
 A kind is declared at the top level with an upper camel case name. Its
 parameters are written `name: Type` (required), `name: Type(default: value)`
 or `name: Type(optional: true)`. `default` and `optional` cannot be combined.

@@ -88,4 +88,33 @@ for (const file of files) {
   if (reader !== expected) throw new Error(`Static reader lost source semantics: ${file}`);
   if (!agents.pages.some((page) => page.url === canonical)) throw new Error(`Agent index omits ${canonical}`);
 }
-console.log(`Cloudflare static export verified: routes, headers, ${legacyRedirects.length} human redirects, ${legacyReaderRedirects.length} reader redirects, and ${files.length} complete Markdown readers.`);
+// app/api/search/route.ts indexes only the properties the search client queries
+// and skips the sort index; both keep the file under the Cloudflare limit.
+const searchIndex = JSON.parse(requireFile(join(outputRoot, 'api', 'search')));
+const indexedProperties = [...searchIndex.index?.searchableProperties ?? []].sort().join(',');
+if (indexedProperties !== 'content,embeddings,page_id,tags') {
+  throw new Error(`Static search index has unexpected indexed properties: ${indexedProperties}`);
+}
+if (searchIndex.sorting?.enabled !== false) throw new Error('Static search index still contains a sort index');
+if (!(searchIndex.docs?.count > 0)) throw new Error('Static search index has no documents');
+
+// Cloudflare Pages rejects any asset over 25 MiB, and the release plane checks
+// the same bound. Fail here first, and warn early while there is room to act.
+const cloudflareFileLimit = 25 * 1024 * 1024;
+const fileSizeWarning = 20 * 1024 * 1024;
+const outputSizes = readdirSync(outputRoot, { recursive: true })
+  .map((file) => join(outputRoot, file))
+  .filter((path) => statSync(path).isFile())
+  .map((path) => ({ path: relative(outputRoot, path), size: statSync(path).size }))
+  .sort((a, b) => b.size - a.size);
+const formatMiB = (size) => `${(size / 1024 / 1024).toFixed(2)} MiB`;
+const oversized = outputSizes.filter((file) => file.size > cloudflareFileLimit);
+if (oversized.length > 0) {
+  throw new Error(`Static export files exceed the Cloudflare Pages 25 MiB limit: ${oversized.map((file) => `${file.path} (${formatMiB(file.size)})`).join(', ')}`);
+}
+for (const file of outputSizes.filter((entry) => entry.size > fileSizeWarning)) {
+  console.warn(`Warning: ${file.path} is ${formatMiB(file.size)}, close to the Cloudflare Pages 25 MiB limit.`);
+}
+const largest = outputSizes[0];
+
+console.log(`Cloudflare static export verified: routes, headers, ${legacyRedirects.length} human redirects, ${legacyReaderRedirects.length} reader redirects, and ${files.length} complete Markdown readers; largest file ${largest.path} (${formatMiB(largest.size)}).`);

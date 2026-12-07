@@ -95,6 +95,17 @@ fn read_manifest(dir: &Path) -> Result<AxiomDepsManifestV2> {
 /// package and plan are written (`axiom infra build`), as the development
 /// sibling build of part 50 §5.3; otherwise nothing is written.
 pub fn load_infra(root: &Path, write: bool) -> Result<InfraProject> {
+    let (project, compiled) = compile_infra(root)?;
+    if write {
+        infra::build(&compiled, None, None)?;
+    }
+    Ok(project)
+}
+
+/// Compile the infrastructure project at `root` without writing anything;
+/// the caller writes the build (`infra::build`) only once its checks pass
+/// (a refusal such as `AIN112` leaves the tree unchanged).
+fn compile_infra(root: &Path) -> Result<(InfraProject, Compiled)> {
     let compiled: Compiled = infra::compile_at(root, None)?;
     let (Some(plan), Some(contract), Some(package), 0) = (
         compiled.output.plan.clone(),
@@ -105,16 +116,14 @@ pub fn load_infra(root: &Path, write: bool) -> Result<InfraProject> {
         eprint!("{}", infra::render_diagnostics(&compiled.output.diagnostics, &compiled.input));
         return Err(failed(format!("AIN303: the infrastructure project {} does not compile", root.display())));
     };
-    if write {
-        infra::build(&compiled, None, None)?;
-    }
-    Ok(InfraProject {
+    let project = InfraProject {
         manifest: read_manifest(&compiled.root)?,
-        root: compiled.root,
+        root: compiled.root.clone(),
         plan,
         contract,
         artifact_sha256: Sha256Digest::of(&package),
-    })
+    };
+    Ok((project, compiled))
 }
 
 /// A backend's import of an infrastructure package.
@@ -579,13 +588,15 @@ pub struct DevSession {
 impl DevSession {
     /// `named`: the environment named on the command line.
     pub fn prepare(import: BackendImport, named: Option<&str>) -> Result<Self> {
-        let infra = load_infra(&import.infra_root, true)?;
+        // Checked before the build is written: a refusal writes nothing.
+        let (infra, compiled) = compile_infra(&import.infra_root)?;
         let environment = select_environment(&infra.plan, named, "--environment")?;
         if !is_emulated(&infra.plan, &environment) {
             bail!(
                 "AIN112: `axiom run` links emulated environments only; `{environment}` is live, and linking a live environment is available in a later release"
             );
         }
+        infra::build(&compiled, None, None)?;
         let alias = backend_alias(&infra, &import.backend_root)?;
         refresh_lock(&import)?;
         Ok(Self { import, infra, alias, environment })
@@ -804,11 +815,16 @@ pub async fn infra_link(
     as_json: bool,
 ) -> Result<()> {
     let root = owning_root(start).ok_or_else(|| anyhow!("AIN303: no AxiomDeps.toml at or above {}", start.display()))?;
-    let infra = load_infra(&root, !dry_run)?;
+    // The live-environment refusal comes before the build is written, so it
+    // leaves the tree unchanged.
+    let (infra, compiled) = compile_infra(&root)?;
     let environment = select_environment(&infra.plan, environment, "--env")?;
     let emulated = is_emulated(&infra.plan, &environment);
     if !emulated && !dry_run {
         bail!("AIN112: `{environment}` is a live environment; linking a live environment is available in a later release (use --dry-run to see the derivation)");
+    }
+    if !dry_run {
+        infra::build(&compiled, None, None)?;
     }
     // The projects lock is optional here (a development link builds the
     // siblings from source); when it exists, the link refuses siblings that

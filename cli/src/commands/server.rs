@@ -808,6 +808,9 @@ pub fn handle(action: &ServerAction) -> Result<()> {
     let contract: AxiomFile = read(contract)?;
     let plan: ServerPlan = read(plan)?;
     plan.validate(&contract)?;
+    if matches!(action, ServerAction::Deployment { .. }) {
+        refuse_infrastructure_import(&plan)?;
+    }
     match action {
         ServerAction::Deployment { output, project_id, environment_id, static_key, oauth_clients, .. } => {
             let bindings = plan
@@ -1058,6 +1061,27 @@ impl From<OAuthClientsFlag> for OAuthClients {
             OAuthClientsFlag::Allow => OAuthClients::Allow,
         }
     }
+}
+
+/// The hand-written deployment path cannot bind a resource that imports
+/// infrastructure (`from:`) or serves a standard interface: only the link
+/// step can, and no placeholder binding is ever written (IF2 DC2-7). This
+/// path is taken when the contract does not sit in a backend project that
+/// imports an infrastructure package (for example, a copied contract).
+fn refuse_infrastructure_import(plan: &ServerPlan) -> anyhow::Result<()> {
+    let imported: Vec<&str> = plan
+        .resources
+        .iter()
+        .filter(|(_, r)| r.from.is_some() || r.interface.is_some())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if imported.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "AIN301: this backend imports infrastructure ({}), so only the link step can generate its deployment; run `axiom server deployment` on the contract inside its backend project, or `axiom infra link` in the infrastructure project",
+        imported.join(", ")
+    )
 }
 
 #[cfg(test)]

@@ -543,6 +543,26 @@ fn server_deployment_of_an_infra_backend_links_and_refuses_output() {
 }
 
 #[test]
+fn server_deployment_of_a_copied_infra_backend_is_refused_with_no_placeholder() {
+    // The contract and plan copied out of their backend project: the link
+    // step cannot be found from them, and the hand-written path must not
+    // write a `reviewRequired` binding for `files` (DC2-7).
+    let shop = Shop::bucket_variant();
+    assert!(shop.link(&[]).status.success());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let copy = elsewhere.path().join("copied");
+    std::fs::create_dir_all(&copy).unwrap();
+    for f in ["backend.axiom", "backend.server.json"] {
+        std::fs::copy(shop.backend().join(".axiom/contracts").join(f), copy.join(f)).unwrap();
+    }
+    let out = axiom(&copy, &["server", "deployment", "backend.axiom", "backend.server.json", "--output", "d.json", "--static-key"], &[]);
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("AIN301") && err.contains("files") && err.contains("link step"), "{}", text(&out));
+    assert!(!copy.join("d.json").exists());
+}
+
+#[test]
 fn b9_server_deployment_without_infrastructure_keeps_the_hand_written_path() {
     let dir = tempfile::tempdir().unwrap();
     let root = &dir.path().join("plain");
@@ -582,6 +602,25 @@ fn b10_run_refuses_a_bucket_the_development_host_cannot_serve_before_start() {
     assert!(err.contains("files") && err.contains("awsS3"), "{}", text(&out));
     assert!(!err.contains("invalid.invalid"), "{}", text(&out));
     assert!(tree(&shop.generated()).is_empty());
+}
+
+#[test]
+fn live_environment_refusals_write_nothing() {
+    // `axiom infra link --env <live>` refuses before the infrastructure
+    // build is written.
+    let shop = Shop::shop_full();
+    let live = shop.link(&["--env", "production"]);
+    assert!(!live.status.success());
+    assert!(String::from_utf8_lossy(&live.stderr).contains("AIN112"), "{}", text(&live));
+    assert!(!shop.infra().join(".axiom").exists(), "{:?}", tree(&shop.infra()).keys().collect::<Vec<_>>());
+    assert!(!shop.backend().join(".axiom").exists());
+    // So does `axiom run --env <live>`.
+    let shop = Shop::bucket_variant();
+    let out = axiom(&shop.backend(), &["run", "main.acore", "--env", "production", "--port", "1"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN112"), "{}", text(&out));
+    assert!(!shop.infra().join(".axiom").exists(), "{:?}", tree(&shop.infra()).keys().collect::<Vec<_>>());
+    assert!(!shop.backend().join(".axiom").exists());
 }
 
 #[test]

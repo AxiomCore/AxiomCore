@@ -772,7 +772,7 @@ fn report(links: &[Linked], as_json: bool, dry_run: bool) -> Result<()> {
         let r = &l.output.record;
         if dry_run {
             println!("Link of {} for {} (dry run, nothing written):", r.workload, r.environment);
-            println!("  authority request: {}", r.authority_request.grants.iter().cloned().collect::<Vec<_>>().join(", "));
+            println!("  authority request: {}", r.authority_request.grants.join(", "));
             for b in &r.bindings {
                 println!("  {} → {}", b.resource, b.provider);
             }

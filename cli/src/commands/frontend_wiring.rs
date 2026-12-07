@@ -23,7 +23,7 @@ use axiom_lib::infrastructure::contract::{contract_from_package_value, Infrastru
 use axiom_lib::infrastructure::frontend::{parse_output_reference, wire_base_url, WiringProvenance};
 use axiom_lib::infrastructure::outputs::Outputs;
 use axiom_lib::infrastructure::{Mode, Plan};
-use axiom_lib::ui_contract::{read_wired_lock, BaseUrlResolver, UiContractLock};
+use axiom_lib::ui_contract::{read_wired_lock, wire_base_urls, BaseUrlResolver, UiContractLock};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -44,6 +44,48 @@ pub fn set_environment(environment: Option<String>, instance: Option<String>) ->
         (None, Some(_)) => bail!("--instance needs --env"),
         (None, None) => Ok(()),
     }
+}
+
+/// The `--env`/`--instance` selection of this command, if any.
+pub fn selected() -> Option<&'static (String, Option<String>)> {
+    SELECTED.get()
+}
+
+/// Check the `--env` selection of a frontend build before anything is
+/// compiled or assembled (`axiom build`, `axiom ui build`): every
+/// `baseUrlFrom` in the UI lock is wired for the selected environment
+/// (`AIN310`, `AIN311`, `AIN391`–`AIN393`, including `AIN392` for a
+/// non-https URL in a live environment), and every
+/// `[infrastructure.<alias>]` project of the frontend must declare it
+/// (`AIN310`). Without `--env` nothing is checked here: application
+/// assembly wires the single emulated environment when it reads the lock.
+pub fn check_selected_environment(lock_path: &Path) -> Result<()> {
+    check_selection(lock_path, SELECTED.get().cloned())
+}
+
+fn check_selection(lock_path: &Path, selected: Option<(String, Option<String>)>) -> Result<()> {
+    let Some(selected) = selected else {
+        return Ok(());
+    };
+    let mut wiring = FrontendWiring::with_environment(lock_path, Some(selected.clone()));
+    // Only the wiring is checked here; the build itself reads and verifies
+    // the lock (artifacts, signatures) as before.
+    if lock_path.is_file() {
+        let bytes = std::fs::read(lock_path).with_context(|| format!("read UI lock {}", lock_path.display()))?;
+        let mut lock: UiContractLock = serde_json::from_slice(&bytes).context("parse UI lock JSON")?;
+        wire_base_urls(&mut lock, &mut wiring)?;
+    }
+    let aliases: Vec<String> = wiring.manifest()?.1.infrastructure.keys().cloned().collect();
+    if aliases.is_empty() {
+        bail!(
+            "AIN310: --env {} selects an infrastructure environment, but this frontend declares no [infrastructure.<alias>] project",
+            selected.0
+        );
+    }
+    for alias in aliases {
+        wiring.project(&alias)?;
+    }
+    Ok(())
 }
 
 /// One infrastructure project, read for the selected environment.
@@ -359,6 +401,56 @@ mod tests {
         assert_eq!(code(resolve(&f, None, "infra.apiUrl")), "AIN303");
         let f = fixture("infra.apiUrl");
         assert!(format!("{:#}", resolve(&f, None, "platform.apiUrl").unwrap_err()).contains("[infrastructure.platform]"));
+    }
+
+    /// A UI lock whose one entry `shop` says `baseUrlFrom = from`.
+    fn write_lock(f: &Fixture, from: &str) -> PathBuf {
+        let lock = f.web.join(".axiom/dev/axiom.ui.lock.json");
+        let text = serde_json::json!({
+            "format": axiom_lib::ui_contract::UI_LOCK_FORMAT,
+            "contracts": {"shop": {
+                "artifact": "../backend/.axiom/contracts/backend.axiom",
+                "artifactSha256": "0".repeat(64),
+                "projectId": "shop.backend",
+                "projectVersion": "1.0.0",
+                "minRuntimeVersion": 1,
+                "baseUrlFrom": from,
+                "audience": "public",
+                "operations": [],
+            }},
+        });
+        std::fs::write(&lock, serde_json::to_vec(&text).unwrap()).unwrap();
+        lock
+    }
+
+    fn check_code(lock: &Path, selected: Option<(&str, Option<&str>)>) -> Option<String> {
+        check_selection(lock, selected.map(|(e, i)| (e.to_owned(), i.map(str::to_owned))))
+            .err()
+            .map(|e| format!("{e:#}").split(':').next().unwrap().to_owned())
+    }
+
+    #[test]
+    fn b12_selected_environment_is_checked_before_the_build() {
+        let f = fixture("infra.apiUrl");
+        let lock = write_lock(&f, "infra.apiUrl");
+        // No --env: nothing is checked here (assembly wires the emulated one).
+        assert_eq!(check_code(&lock, None), None);
+        assert_eq!(check_code(&lock, Some(("sandbox", None))), None);
+        // Undeclared environment.
+        assert_eq!(check_code(&lock, Some(("staging", None))).as_deref(), Some("AIN310"));
+        // http in a live environment.
+        write_outputs(&f.infra, "production", &outputs("production", Mode::Live, "http://api.shop.example"));
+        assert_eq!(check_code(&lock, Some(("production", None))).as_deref(), Some("AIN392"));
+        write_outputs(&f.infra, "production", &outputs("production", Mode::Live, "https://api.shop.example"));
+        assert_eq!(check_code(&lock, Some(("production", None))), None);
+        // A lock without baseUrlFrom still has its environment checked
+        // against every declared infrastructure project.
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(check_code(&lock, Some(("staging", None))).as_deref(), Some("AIN310"));
+        assert_eq!(check_code(&lock, Some(("production", None))), None);
+        // A frontend with no infrastructure project cannot select one.
+        std::fs::write(f.web.join(MANIFEST), "type = \"frontend\"\ntargets = [\"web\"]\n").unwrap();
+        assert_eq!(check_code(&lock, Some(("production", None))).as_deref(), Some("AIN310"));
     }
 
     #[test]

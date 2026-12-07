@@ -178,6 +178,20 @@ fn target(value: &str) -> Result<UiTarget> {
     }
 }
 
+/// The UI lock a frontend build reads: `--lock`, else the committed lock,
+/// else the development lock when only that exists.
+fn frontend_lock(source: &Source, options: Options<'_>) -> PathBuf {
+    options.lock.map(Path::to_path_buf).unwrap_or_else(|| {
+        let committed = axiom_lib::project_state::ui_lock(&source.root);
+        let development = source.root.join(".axiom/dev/axiom.ui.lock.json");
+        if !committed.is_file() && development.is_file() {
+            development
+        } else {
+            committed
+        }
+    })
+}
+
 fn compile_frontend(
     source: &Source,
     options: Options<'_>,
@@ -210,15 +224,7 @@ fn compile_frontend(
     }
     targets.sort_by_key(|target| target.as_str());
     targets.dedup();
-    let lock = options.lock.map(Path::to_path_buf).unwrap_or_else(|| {
-        let committed = axiom_lib::project_state::ui_lock(&source.root);
-        let development = source.root.join(".axiom/dev/axiom.ui.lock.json");
-        if !committed.is_file() && development.is_file() {
-            development
-        } else {
-            committed
-        }
-    });
+    let lock = frontend_lock(source, options);
     let text = std::fs::read_to_string(&source.path)?;
     let mut irs = Vec::new();
     let mut diagnostics = Vec::new();
@@ -302,6 +308,9 @@ pub fn validate_output(path: &Path) -> Result<()> {
 pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> Result<PathBuf> {
     let source = source(file)?;
     validate_options(source.kind, options)?;
+    if source.kind != Kind::Frontend && super::frontend_wiring::selected().is_some() {
+        bail!("--env and --instance are frontend-only options; this is a {} contract", source.kind.name());
+    }
     if source.kind == Kind::Infrastructure {
         // `<name>.axiom` and `<name>.plan.json` (IF1 DC10), or `--out` and its plan beside it.
         return super::infra::build_source(&source.path, output);
@@ -332,6 +341,9 @@ pub async fn build(file: &Path, output: Option<&Path>, options: Options<'_>) -> 
             super::database::build_artifact(file, Some(&output))?;
         }
         Kind::Frontend => {
+            // --env: the same check `axiom ui build --env` makes, before
+            // anything is compiled (the contract carries no base URL).
+            super::frontend_wiring::check_selected_environment(&frontend_lock(&source, options))?;
             let (contract, diagnostics) = compile_frontend(&source, options)?;
             for diagnostic in diagnostics {
                 eprintln!("{}: {}", diagnostic.code, diagnostic.message);

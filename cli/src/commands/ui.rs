@@ -2357,6 +2357,10 @@ pub async fn handle_build_with_packages(
     package_lock: Option<PathBuf>,
 ) -> Result<()> {
     let target = parse_target(&target)?;
+    // --env/--instance: refuse an environment the frontend's infrastructure
+    // projects do not declare, or whose outputs cannot be wired, before any
+    // compilation or UI Host work.
+    super::frontend_wiring::check_selected_environment(&lock)?;
     prepare_derived_extension_exports(&source, target)?;
     let result = if let Some(package_lock) = package_lock {
         let text = read_ui_source(&source)?;

@@ -1656,6 +1656,12 @@ enum UiAction {
         /// Permit unsigned local contracts and mark the artifact development-only
         #[arg(long)]
         development: bool,
+        /// Infrastructure environment whose public outputs a baseUrlFrom reads (default: the single emulated one)
+        #[arg(long = "env", value_name = "NAME")]
+        infra_environment: Option<String>,
+        /// Environment instance for --env
+        #[arg(long, value_name = "NAME", requires = "infra_environment")]
+        instance: Option<String>,
     },
 }
 
@@ -3281,7 +3287,10 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
                 out,
                 development,
                 package_lock,
+                infra_environment,
+                instance,
             } => {
+                commands::frontend_wiring::set_environment(infra_environment.clone(), instance.clone())?;
                 commands::ui::handle_build_with_packages(
                     source.clone(),
                     lock.clone(),
@@ -3401,6 +3410,8 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
                                 fixtures.clone(),
                                 identities.clone(),
                                 *watch,
+                                connection,
+                                database_policy,
                             )
                             .await
                         }

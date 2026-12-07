@@ -205,15 +205,16 @@ fn b6_link_twice_is_byte_identical_and_owner_only() {
 }
 
 #[test]
-fn b6_reordered_sources_and_lock_give_the_same_deployment() {
+fn b6_reordered_sources_give_the_same_deployment() {
     let shop = Shop::shop_full();
     let first = shop.link(&["--env", "sandbox"]);
     assert!(first.status.success(), "{}", text(&first));
     let a = tree(&shop.generated());
 
     // The same project with its top-level resource declarations reversed
-    // (the plan's resource order) and the backend's package lock rewritten
-    // with its rows reversed.
+    // (the plan's resource order). The backend package lock is not reordered
+    // here: the link step rewrites it, and the projects lock refuses unsorted
+    // rows (AIN302), so neither is an order input.
     let other = Shop::shop_full();
     let source = fixture("infrastructure/imports/valid/shop-full/main.acore");
     let start = source.find("bucket uploads(").unwrap();
@@ -226,24 +227,88 @@ fn b6_reordered_sources_and_lock_give_the_same_deployment() {
     std::fs::write(other.infra().join("main.acore"), &reordered).unwrap();
     let out = other.link(&["--env", "sandbox"]);
     assert!(out.status.success(), "{}", text(&out));
-    let lock = other.backend().join(".axiom/AxiomPackages.lock");
-    let lock_text = std::fs::read_to_string(&lock).unwrap();
-    let mut lines: Vec<&str> = lock_text.lines().collect();
-    lines.reverse();
-    std::fs::write(&lock, lines.join("\n") + "\n").unwrap();
-    let out = other.link(&["--env", "sandbox"]);
-    assert!(out.status.success(), "{}", text(&out));
     let b = tree(&other.generated());
 
     assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    let mut link_files = 0;
     for (name, bytes) in &a {
-        // The temp folders differ, and link.json names the infrastructure
-        // artifact digest, which follows the (reordered) source bytes.
         if name.ends_with("link.json") {
+            // Lead ruling (INT2 F1): link.json records the plan file's
+            // digest, which legitimately follows the plan's source order.
+            // Everything else in it must be the same.
+            let normal = |bytes: &[u8], root: &Path| {
+                let text = String::from_utf8(bytes.to_vec()).unwrap().replace(&root.display().to_string(), "<root>");
+                let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let digest = value["infrastructure"]["planSha256"].take();
+                assert!(digest.is_string(), "{name}: no infrastructure.planSha256");
+                (value, digest)
+            };
+            let (left, left_digest) = normal(bytes, &shop.root);
+            let (right, right_digest) = normal(&b[name], &other.root);
+            assert_eq!(left, right, "{name} differs beyond infrastructure.planSha256");
+            assert_ne!(left_digest, right_digest, "{name}: the reordered plan should have another digest");
+            link_files += 1;
             continue;
         }
+        // deployment.json and secrets.toml are byte-identical.
         assert_eq!(bytes, &b[name], "{name} differs");
     }
+    assert!(link_files > 0);
+    assert!(a.keys().any(|n| n.ends_with("deployment.json")) && a.keys().any(|n| n.ends_with("secrets.toml")));
+}
+
+/// B6 native half (lead ruling INT2 (6)): the playground's
+/// `preview::link_json`, given the same inputs `axiom infra link` read from
+/// disk, returns the same file texts the CLI wrote.
+#[test]
+fn b6_preview_link_json_equals_the_native_link_for_the_shop() {
+    let shop = Shop::shop_full();
+    let out = shop.link(&["--env", "sandbox"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let read = |p: PathBuf| std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let json = |p: PathBuf| serde_json::from_slice::<serde_json::Value>(&read(p)).unwrap();
+    let contracts = shop.infra().join(".axiom/contracts");
+    let package = read(contracts.join("infra.axiom"));
+    let contract = axiom_lib::infrastructure::contract::contract_from_package_value(&serde_json::from_slice(&package).unwrap()).unwrap();
+    let backend_plan = json(shop.backend().join(".axiom/contracts/backend.server.json"));
+    let lock = json(shop.backend().join(".axiom/AxiomPackages.lock"));
+    let request = serde_json::json!({
+        "format": acore::infrastructure::preview::LINK_REQUEST_FORMAT,
+        "infrastructurePlan": json(contracts.join("infra.plan.json")),
+        "contract": contract,
+        "artifactSha256": axiom_lib::infrastructure::Sha256Digest::of(&package).to_hex(),
+        "environment": "sandbox",
+        "workload": "workload.api",
+        "backend": {
+            "alias": "backend",
+            "contractSha256": backend_plan["contractSha256"],
+            "plan": backend_plan,
+            "contract": json(shop.backend().join(".axiom/contracts/backend.axiom")),
+            "lockEntry": lock["packages"]["infra"],
+        },
+        // The sibling directory relative to the backend, as the CLI passes it;
+        // the shop-full backend uses no storage, so no database contract.
+        "siblings": [{"alias": "database", "directory": "../database"}],
+        "target": "development",
+        "approval": "auto",
+    });
+    let reply: serde_json::Value =
+        serde_json::from_str(&acore::infrastructure::preview::link_json(&request.to_string())).unwrap();
+    assert_eq!(reply["ok"], true, "{reply:#}");
+    let dir = shop.generated().join("sandbox/api");
+    let mut compared = 0;
+    for (field, file) in [
+        ("deployment", "deployment.json"),
+        ("delivery", "delivery.json"),
+        ("secrets", "secrets.toml"),
+        ("outputs", "outputs.json"),
+        ("record", "link.json"),
+    ] {
+        let on_disk = std::fs::read_to_string(dir.join(file)).ok();
+        assert_eq!(reply[field].as_str(), on_disk.as_deref(), "{file}");
+        compared += on_disk.is_some() as usize;
+    }
+    assert!(compared >= 3, "deployment.json, secrets.toml and link.json at least");
 }
 
 #[test]
@@ -528,4 +593,147 @@ fn run_env_alias_names_the_environment() {
     let out = axiom(&shop.backend(), &["run", "main.acore", "--env", "production", "--port", "1"], &[]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("AIN112"), "{}", text(&out));
+}
+
+// ----------------------------------------------- frontend --env (B12, D2)
+
+/// The public `uploadsBucket` output of the built shop-full plan, written
+/// as `outputs.json` for `environment`, applied from the built plan.
+fn write_shop_outputs(infra: &Path, environment: &str, mode: axiom_lib::infrastructure::Mode, value: &str) {
+    use axiom_lib::infrastructure::outputs::{OutputValue, Outputs, StateSerialRef};
+    use axiom_lib::infrastructure::{Dec, OutputType, Plan, TypedValue, OUTPUTS_FORMAT};
+    let mut plan = Plan::from_canonical_bytes(&std::fs::read(infra.join(".axiom/contracts/infra.plan.json")).unwrap()).unwrap();
+    plan.normalize();
+    let outputs = Outputs {
+        format: OUTPUTS_FORMAT.into(),
+        namespace: plan.namespace.clone(),
+        environment: environment.into(),
+        instance: None,
+        mode,
+        plan_sha256: plan.sha256().unwrap(),
+        state: StateSerialRef { lineage: "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b".into(), serial: Dec(1) },
+        outputs: vec![OutputValue { name: "uploadsBucket".into(), ty: OutputType::String, value: TypedValue::String(value.into()) }],
+        attributes: vec![],
+    };
+    let dir = infra.join(".axiom/infrastructure").join(environment);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("outputs.json"), outputs.to_canonical_bytes().unwrap()).unwrap();
+}
+
+/// `web/`: a frontend whose contract `shop` takes its base URL from
+/// `infra.uploadsBucket`, with a development UI lock that says so.
+fn shop_frontend(shop: &Shop) -> PathBuf {
+    let web = shop.root.join("web");
+    std::fs::create_dir_all(web.join(".axiom")).unwrap();
+    std::fs::write(
+        web.join("AxiomDeps.toml"),
+        "type = \"frontend\"\ntargets = [\"web\"]\n\n[contracts.shop]\nartifact = \"../backend/.axiom/contracts/backend.axiom\"\nbaseUrlFrom = \"infra.uploadsBucket\"\n\n[infrastructure.infra]\nproject = \"../infra\"\n",
+    )
+    .unwrap();
+    std::fs::write(web.join("main.acore"), "module shop.web\n").unwrap();
+    let lock = serde_json::json!({
+        "format": axiom_lib::ui_contract::UI_LOCK_FORMAT,
+        "contracts": {"shop": {
+            "artifact": "../backend/.axiom/contracts/backend.axiom",
+            "artifactSha256": "0".repeat(64),
+            "projectId": "shop.backend",
+            "projectVersion": "1.0.0",
+            "minRuntimeVersion": 1,
+            "baseUrlFrom": "infra.uploadsBucket",
+            "audience": "public",
+            "operations": [],
+        }},
+    });
+    std::fs::write(web.join(".axiom/axiom.ui.lock.json"), serde_json::to_vec(&lock).unwrap()).unwrap();
+    web
+}
+
+#[test]
+fn b12_frontend_build_env_reaches_the_wiring() {
+    use axiom_lib::infrastructure::Mode;
+    let shop = Shop::shop_full();
+    let built = axiom(&shop.infra(), &["build", "main.acore"], &[]);
+    assert!(built.status.success(), "{}", text(&built));
+    write_shop_outputs(&shop.infra(), "sandbox", Mode::Emulated, "http://127.0.0.1:8787");
+    write_shop_outputs(&shop.infra(), "production", Mode::Live, "http://uploads.shop.example");
+    let web = shop_frontend(&shop);
+    let lock = ".axiom/axiom.ui.lock.json";
+    // `ui build` refuses the helper's non-loopback cloud URL before anything else.
+    let cloud = [("AXIOM_CLOUD_URL", "http://127.0.0.1:9")];
+    let refused = |args: &[&str], code: &str| {
+        let out = axiom(&web, args, &cloud);
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(code), "{args:?} wants {code}: {}", text(&out));
+        assert!(!web.join(".axiom/contracts").exists(), "{args:?} wrote a contract");
+        assert!(!web.join("dist").exists(), "{args:?} wrote an application");
+    };
+    // `axiom build` and `axiom ui build` make the same check before anything else.
+    for build in [&["build", "main.acore", "--lock", lock][..], &["ui", "build", "main.acore", "--target", "web"][..]] {
+        let with = |extra: &[&'static str]| [build, extra].concat();
+        refused(&with(&["--env", "staging"]), "AIN310");
+        refused(&with(&["--env", "production"]), "AIN392");
+        refused(&with(&["--env", "production", "--instance", "pr7"]), "AIN311");
+        // The emulated environment's http://127.0.0.1 URL passes the wiring;
+        // the build then fails for its own reasons (no real UI source here).
+        let out = axiom(&web, &with(&["--env", "sandbox"]), &cloud);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("AIN310") && !err.contains("AIN392") && !err.contains("AIN311"), "{build:?}: {}", text(&out));
+    }
+    // --instance needs --env (clap), and non-frontend builds refuse --env.
+    let out = axiom(&web, &["ui", "build", "main.acore", "--instance", "pr7"], &cloud);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let out = axiom(&shop.infra(), &["build", "main.acore", "--env", "sandbox"], &[]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("frontend-only"), "{}", text(&out));
+}
+
+// --------------------------------- axiom run --env keeps database flags
+
+fn shop_db() -> Shop {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/infrastructure/shop-db");
+    for project in ["infra", "backend", "database"] {
+        std::fs::create_dir_all(root.join(project)).unwrap();
+        for entry in std::fs::read_dir(source.join(project)).unwrap() {
+            let p = entry.unwrap().path();
+            std::fs::copy(&p, root.join(project).join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    Shop { _dir: dir, root }
+}
+
+#[test]
+fn run_env_passes_database_flags_to_the_development_database() {
+    let shop = shop_db();
+    assert!(axiom(&shop.infra(), &["build", "main.acore"], &[]).status.success());
+    let app = [
+        ("APP_PAYMENTS_ORIGIN", "http://127.0.0.1:9"),
+        ("APP_PAYMENTS_ALLOW_LOOPBACK", "true"),
+        ("APP_PAYMENTS_IDEMPOTENCY_SUPPORTED", "false"),
+        ("APP_PAYMENT_VALUE", "not-a-secret"),
+        ("PGPASSWORD", "not-a-secret"),
+    ];
+    let run = |extra: &[&str]| {
+        let mut args = vec!["run", "main.acore", "--env", "sandbox", "--port", "1"];
+        args.extend_from_slice(extra);
+        axiom(&shop.backend(), &args, &app)
+    };
+    // Without --database-url (and no DATABASE_URL) there is no database.
+    let without = run(&["--non-interactive"]);
+    assert!(!without.status.success(), "{}", text(&without));
+    assert!(String::from_utf8_lossy(&without.stderr).contains("supply --database-url"), "{}", text(&without));
+    // --database-url and the policy flags reach the development database:
+    // the run now fails connecting to the named (closed) port.
+    let with = run(&[
+        "--database-url",
+        "postgres://nobody@127.0.0.1:9/none",
+        "--non-interactive",
+        "--allow-security-changes",
+        "--allow-data-dependent",
+    ]);
+    assert!(!with.status.success(), "{}", text(&with));
+    let err = String::from_utf8_lossy(&with.stderr);
+    assert!(err.contains("PostgreSQL connection failed") && !err.contains("supply --database-url"), "{}", text(&with));
+    // The connection URL (which may hold a password) is never printed.
+    assert!(!err.contains("nobody@"), "{}", text(&with));
 }

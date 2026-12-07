@@ -373,6 +373,17 @@ pub fn environment_dir(infra_root: &Path, environment: &str, instance: Option<&s
     dir
 }
 
+/// The outputs document of an environment folder (`outputs.json`), `None`
+/// when there is none. A document that does not decode is `AIN311`. Shared
+/// by the link step and frontend builds.
+pub fn read_outputs(env_dir: &Path) -> Result<Option<Outputs>> {
+    let path = env_dir.join("outputs.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(Outputs::from_canonical_bytes(&bytes).map_err(|e| anyhow!("AIN311: {}: {e}", path.display()))?)),
+        Err(_) => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Link
 
@@ -442,10 +453,7 @@ pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
         .collect();
     let env_dir = environment_dir(&job.infra.root, job.environment, job.instance);
     let dir = env_dir.join(workload_dir_name(&job.workload));
-    let outputs = match std::fs::read(env_dir.join("outputs.json")) {
-        Ok(bytes) => Some(Outputs::from_canonical_bytes(&bytes).map_err(|e| anyhow!("AIN311: {}: {e}", env_dir.join("outputs.json").display()))?),
-        Err(_) => None,
-    };
+    let outputs = read_outputs(&env_dir)?;
     let previous = std::fs::read(dir.join("link.json")).ok().and_then(|b| LinkRecord::from_canonical_bytes(&b).ok());
     let contract_sha256 = Sha256Digest::parse(&job.backend.plan.contract_sha256)
         .ok_or_else(|| anyhow!("the backend plan's contractSha256 is not a digest"))?;

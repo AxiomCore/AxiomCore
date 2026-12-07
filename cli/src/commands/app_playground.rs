@@ -44,6 +44,7 @@ fn prepare(
                         signature: None,
                         public_key: None,
                         base_url: base_url.into(),
+                        base_url_from: None,
                         audience: contract.audience.clone(),
                         operations: contract.operations.iter().map(|o| o.name.clone()).collect(),
                     },

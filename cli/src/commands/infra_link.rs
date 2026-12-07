@@ -212,6 +212,27 @@ pub fn refresh_lock(import: &BackendImport) -> Result<()> {
     Ok(())
 }
 
+/// `--dry-run` writes nothing, so the backend compiles against the package
+/// and lock already on disk: both must match the project as compiled now.
+fn require_current_lock(import: &BackendImport, infra: &InfraProject) -> Result<()> {
+    let expected = infra.artifact_sha256.to_hex();
+    let current = read_package_lock(&import.backend_root.join(PACKAGE_LOCK))
+        .ok()
+        .and_then(|l| l.packages.get(&import.package_alias).cloned())
+        .and_then(|entry| {
+            let bytes = std::fs::read(import.backend_root.join(&entry.artifact)).ok()?;
+            (entry.artifact_sha256 == expected && Sha256Digest::of(&bytes).to_hex() == expected).then_some(())
+        });
+    if current.is_none() {
+        return Err(failed(format!(
+            "AIN302: --dry-run links what is already built, and the infrastructure package or the lock entry `{}` of {} is missing or older than the project; run `axiom infra link` once without --dry-run",
+            import.package_alias,
+            import.backend_root.display()
+        )));
+    }
+    Ok(())
+}
+
 /// `[projects.<alias>]` entries of `kind`, with absolute directories.
 /// A sibling whose own manifest `type` differs from `kind` is `AIN303`.
 fn projects_of_kind(infra: &InfraProject, kind: &str) -> Result<Vec<(String, PathBuf)>> {
@@ -823,7 +844,9 @@ pub async fn infra_link(
             anyhow!("AIN301: backend `{alias}` ({}) does not import this infrastructure project as a package", dir.display())
         })?;
         let out = dry_run.then(|| staging.path().join(alias).join("backend.axiom"));
-        if !dry_run {
+        if dry_run {
+            require_current_lock(&import, &infra)?;
+        } else {
             refresh_lock(&import)?;
         }
         built.insert(alias.clone(), build_backend(dir, &import, out.as_deref()).await?);

@@ -1,0 +1,455 @@
+//! IF2 unit CLILINK: the link step on disk (design contract §2.3, B6 native,
+//! B9 server-deployment part, B10 refusal part, B17).
+//!
+//! Synthetic projects are made from the acore fixtures
+//! `tests/fixtures/infrastructure/imports/valid/shop-full` (infrastructure,
+//! with workload `api`) and `tests/fixtures/backend_infrastructure/valid/shop`
+//! (a backend whose `files` and `orders` come from the infrastructure
+//! package). Nothing here needs a database or the network: every refusal
+//! under test happens before a database is touched.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BACKEND_MANIFEST: &str = "type = \"backend\"\ntargets = [\"server\"]\n\n[packages.infra]\nartifact = \"../infra/.axiom/contracts/infra.axiom\"\nname = \"shop.infra\"\nkind = \"infrastructure\"\nversion = \"1.0.0\"\n";
+
+/// The shop-full workload binds `files`, `orders`, `sessions` and `avatars`
+/// to infrastructure resources; `bind` takes hand-written resources that fit
+/// the interface (one operation each is enough).
+const SHOP_FULL_BACKEND: &str = r#"project(id: "shop.backend", version: "1.0.0")
+use infrastructure Infra from "infra"
+
+model ObjectDelete { key: String ifVersion: String? }
+model ItemKey { pk: String sk: String? }
+model ItemDelete { key: Models.ItemKey ifVersion: String? }
+model Order { orderId: String }
+model OrderSend { body: Models.Order attributes: Map<String, String>? deduplicationId: String? }
+model OrderSent { messageId: String }
+model Ack { ok: Bool }
+
+resource files(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
+}
+resource avatars(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
+}
+resource sessions(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ItemDelete, output: Void, effect: EffectKind.delete)
+}
+resource orders(lifetime: ProviderLifetime.application) {
+  operation send(input: Models.OrderSend, output: Models.OrderSent, effect: EffectKind.publish)
+}
+
+action place(kind: ActionKind.command, input: Models.Order, output: Models.Ack) {
+  managed {
+    let sent = await Resources.orders.send(input: {body: {orderId: Input.orderId}})
+    await Resources.files.delete(input: {key: sent.messageId})
+    await Resources.avatars.delete(input: {key: sent.messageId})
+    await Resources.sessions.delete(input: {key: {pk: sent.messageId}})
+    return {ok: true}
+  }
+}
+"#;
+
+fn acore_fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acore/tests/fixtures")
+}
+
+fn fixture(path: &str) -> String {
+    let p = acore_fixtures().join(path);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn axiom(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    // Outside the project folders, so trees under test never include it.
+    let home = dir.parent().unwrap().join(".home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom-cli"));
+    cmd.current_dir(dir)
+        .args(args)
+        .env("CI", "true")
+        .env("HOME", &home)
+        .env("NO_COLOR", "1")
+        .env("AXIOM_TELEMETRY", "0")
+        .env("AXIOM_NO_UPDATE_CHECK", "1")
+        .env("AXIOM_CLOUD_URL", "http://invalid.invalid")
+        .env_remove("DATABASE_URL");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!("status: {}\nstdout:\n{}\nstderr:\n{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+struct Shop {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Shop {
+    fn infra(&self) -> PathBuf {
+        self.root.join("infra")
+    }
+    fn backend(&self) -> PathBuf {
+        self.root.join("backend")
+    }
+    fn generated(&self) -> PathBuf {
+        self.infra().join(".axiom/infrastructure")
+    }
+
+    /// `infra/` from an infrastructure source, `backend/` from a backend
+    /// source, `database/` as an empty database project.
+    fn new(infra_source: &str, backend_source: &str) -> Shop {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let infra = root.join("infra");
+        let backend = root.join("backend");
+        let database = root.join("database");
+        for d in [&infra, &backend, &database] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(infra.join("AxiomDeps.toml"), fixture("infrastructure/imports/valid/shop-full/AxiomDeps.toml")).unwrap();
+        std::fs::write(infra.join("main.acore"), infra_source).unwrap();
+        std::fs::write(backend.join("AxiomDeps.toml"), BACKEND_MANIFEST).unwrap();
+        std::fs::write(backend.join("main.acore"), backend_source).unwrap();
+        std::fs::write(database.join("AxiomDeps.toml"), "type = \"database\"\ntargets = [\"server\"]\n").unwrap();
+        Shop { _dir: dir, root }
+    }
+
+    fn shop_full() -> Shop {
+        Shop::new(&fixture("infrastructure/imports/valid/shop-full/main.acore"), SHOP_FULL_BACKEND)
+    }
+
+    /// shop-full without its workload, and the backend fixture whose
+    /// resources come from the package (`files` from `Buckets.uploads`).
+    fn bucket_variant() -> Shop {
+        let infra = fixture("infrastructure/imports/valid/shop-full/main.acore");
+        let start = infra.find("workload api(").unwrap();
+        let end = start + infra[start..].find("\n}\n").unwrap() + 3;
+        let infra = format!("{}{}", &infra[..start], &infra[end..]);
+        // The fixture's actions are native, which the development host
+        // cannot run (AIN361); the same calls as a managed action.
+        let backend = fixture("backend_infrastructure/valid/shop/main.acore");
+        let backend = format!(
+            "{}{}",
+            &backend[..backend.find("action attach(").unwrap()],
+            "action attach(kind: ActionKind.command, input: Models.Attach, output: Models.FileRef) {\n  errors(Failures.forbidden, Failures.invalidKey, Failures.preconditionFailed, Failures.throttled, Failures.tooLarge, Failures.unavailable)\n  managed {\n    let stored = await Resources.files.put(input: {key: Input.key, body: Input.body})\n    await Resources.orders.send(input: {body: {orderId: Input.orderId, file: stored.key}})\n    return {key: stored.key}\n  }\n}\n"
+        );
+        Shop::new(&infra, &backend)
+    }
+
+    fn link(&self, args: &[&str]) -> Output {
+        let mut all = vec!["infra", "link"];
+        all.extend_from_slice(args);
+        axiom(&self.infra(), &all, &[])
+    }
+}
+
+/// Every file under `dir`, relative path → bytes.
+fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    if !dir.exists() {
+        return out;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.insert(p.strip_prefix(dir).unwrap().display().to_string(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+// --------------------------------------------------------------------- B6
+
+#[test]
+fn b6_link_twice_is_byte_identical_and_owner_only() {
+    let shop = Shop::shop_full();
+    let first = shop.link(&["--env", "sandbox"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let a = tree(&shop.generated());
+    let dir = shop.generated().join("sandbox/api");
+    for name in ["deployment.json", "link.json"] {
+        assert!(a.contains_key(&format!("sandbox/api/{name}")), "{name} missing: {:?}", a.keys().collect::<Vec<_>>());
+    }
+    // Owner-only files and folders.
+    for name in a.keys() {
+        assert_eq!(mode(&shop.generated().join(name)), 0o600, "{name}");
+    }
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&shop.generated().join("sandbox")), 0o700);
+
+    let second = shop.link(&["--env", "sandbox"]);
+    assert!(second.status.success(), "{}", text(&second));
+    assert_eq!(a, tree(&shop.generated()), "second link differs");
+    assert!(!String::from_utf8_lossy(&second.stderr).contains("AIN384"), "{}", text(&second));
+
+    // Default environment (the single emulated one) and an explicit workload give the same bytes.
+    let third = shop.link(&["--workload", "api"]);
+    assert!(third.status.success(), "{}", text(&third));
+    assert_eq!(a, tree(&shop.generated()));
+}
+
+#[test]
+fn b6_reordered_sources_and_lock_give_the_same_deployment() {
+    let shop = Shop::shop_full();
+    let first = shop.link(&["--env", "sandbox"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let a = tree(&shop.generated());
+
+    // The same project with its top-level resource declarations reversed
+    // (the plan's resource order) and the backend's package lock rewritten
+    // with its rows reversed.
+    let other = Shop::shop_full();
+    let source = fixture("infrastructure/imports/valid/shop-full/main.acore");
+    let start = source.find("bucket uploads(").unwrap();
+    let end = source.find("kind UploadPipeline").unwrap();
+    let blocks: Vec<&str> = source[start..end].split("\n\n").filter(|b| !b.trim().is_empty()).collect();
+    let mut reversed = blocks.clone();
+    reversed.reverse();
+    let reordered = format!("{}{}\n\n{}", &source[..start], reversed.join("\n\n").trim_end(), &source[end..]);
+    assert_ne!(reordered, source);
+    std::fs::write(other.infra().join("main.acore"), &reordered).unwrap();
+    let out = other.link(&["--env", "sandbox"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let lock = other.backend().join(".axiom/AxiomPackages.lock");
+    let lock_text = std::fs::read_to_string(&lock).unwrap();
+    let mut lines: Vec<&str> = lock_text.lines().collect();
+    lines.reverse();
+    std::fs::write(&lock, lines.join("\n") + "\n").unwrap();
+    let out = other.link(&["--env", "sandbox"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let b = tree(&other.generated());
+
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    for (name, bytes) in &a {
+        // The temp folders differ, and link.json names the infrastructure
+        // artifact digest, which follows the (reordered) source bytes.
+        if name.ends_with("link.json") {
+            continue;
+        }
+        assert_eq!(bytes, &b[name], "{name} differs");
+    }
+}
+
+#[test]
+fn dry_run_and_failures_write_nothing() {
+    let shop = Shop::shop_full();
+    // Nothing built yet: a dry run cannot compile the backend against a
+    // package it may not write.
+    let fresh = shop.link(&["--env", "sandbox", "--dry-run"]);
+    assert!(!fresh.status.success());
+    assert!(String::from_utf8_lossy(&fresh.stderr).contains("AIN302"), "{}", text(&fresh));
+    assert!(!shop.infra().join(".axiom").exists());
+    assert!(!shop.backend().join(".axiom").exists());
+
+    // After a link, a dry run (also of the live environment) changes nothing.
+    assert!(shop.link(&[]).status.success());
+    let before = (tree(&shop.infra()), tree(&shop.backend()));
+    for env in ["sandbox", "production"] {
+        let dry = shop.link(&["--env", env, "--dry-run"]);
+        assert!(dry.status.success(), "{}", text(&dry));
+        assert!(String::from_utf8_lossy(&dry.stdout).contains("dry run"), "{}", text(&dry));
+        assert_eq!((tree(&shop.infra()), tree(&shop.backend())), before, "--dry-run --env {env} wrote");
+    }
+    std::fs::remove_dir_all(shop.generated()).unwrap();
+
+    let unknown = shop.link(&["--workload", "nope"]);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("AIN306"), "{}", text(&unknown));
+    assert!(tree(&shop.generated()).is_empty());
+
+    let live = shop.link(&["--env", "production"]);
+    assert!(!live.status.success());
+    assert!(String::from_utf8_lossy(&live.stderr).contains("AIN112"), "{}", text(&live));
+    assert!(tree(&shop.generated()).is_empty());
+
+    let undeclared = shop.link(&["--env", "staging"]);
+    assert!(!undeclared.status.success());
+    assert!(String::from_utf8_lossy(&undeclared.stderr).contains("AIN310"), "{}", text(&undeclared));
+    assert!(tree(&shop.generated()).is_empty());
+}
+
+#[test]
+fn hand_edit_of_a_generated_file_is_ain384_and_regenerated() {
+    let shop = Shop::shop_full();
+    assert!(shop.link(&[]).status.success());
+    let deployment = shop.generated().join("sandbox/api/deployment.json");
+    let original = std::fs::read(&deployment).unwrap();
+    std::fs::write(&deployment, b"{}\n").unwrap();
+    let out = shop.link(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN384"), "{}", text(&out));
+    assert_eq!(std::fs::read(&deployment).unwrap(), original);
+}
+
+#[test]
+fn json_output_lists_the_files() {
+    let shop = Shop::shop_full();
+    let out = shop.link(&["--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["dryRun"], false);
+    assert_eq!(v["links"][0]["environment"], "sandbox");
+    assert!(v["links"][0]["files"].as_array().unwrap().iter().any(|f| f.as_str().unwrap().ends_with("sandbox/api/deployment.json")));
+}
+
+// ------------------------------------------------------------------ lock
+
+#[test]
+fn infra_lock_pins_built_siblings_owner_only() {
+    let shop = Shop::shop_full();
+    // Nothing built yet: the backend has no artifact.
+    let out = axiom(&shop.infra(), &["infra", "lock"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN302"), "{}", text(&out));
+    assert!(!shop.infra().join(".axiom/AxiomProjects.lock").exists());
+
+    // The link builds the backend; the database project is still unbuilt.
+    assert!(shop.link(&[]).status.success());
+    let out = axiom(&shop.infra(), &["infra", "lock"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("database"), "{}", text(&out));
+}
+
+#[test]
+fn infra_lock_writes_the_backend_row() {
+    // An infrastructure project with only the backend sibling.
+    let shop = Shop::shop_full();
+    std::fs::write(
+        shop.infra().join("AxiomDeps.toml"),
+        "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[projects.backend]\npath = \"../backend\"\nkind = \"backend\"\n",
+    )
+    .unwrap();
+    let source = fixture("infrastructure/imports/valid/shop-full/main.acore")
+        .replace("sqlDatabase main(project: \"database\", engine: SqlEngine.postgres17)\n", "")
+        .replace("  override sqlDatabase SqlDatabases.main(size: SqlSize.small, highAvailability: true)\n", "");
+    std::fs::write(shop.infra().join("main.acore"), source).unwrap();
+    let linked = shop.link(&[]);
+    assert!(linked.status.success(), "{}", text(&linked));
+    let out = axiom(&shop.infra(), &["infra", "lock", "--json"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let lock = shop.infra().join(".axiom/AxiomProjects.lock");
+    assert_eq!(mode(&lock), 0o600);
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&lock).unwrap()).unwrap();
+    assert_eq!(v["projects"][0]["alias"], "backend");
+    assert_eq!(v["projects"][0]["artifact"], "../backend/.axiom/contracts/backend.axiom");
+    let again = std::fs::read(&lock).unwrap();
+    assert!(axiom(&shop.infra(), &["infra", "lock"], &[]).status.success());
+    assert_eq!(std::fs::read(&lock).unwrap(), again, "lock is not deterministic");
+}
+
+// ---------------------------------------------------- server deployment
+
+#[test]
+fn b17_hosted_deployment_of_the_bucket_variant_is_ain372_and_writes_nothing() {
+    let shop = Shop::bucket_variant();
+    // Build the infrastructure package and the backend through the
+    // development link, then remove its files.
+    let dev = shop.link(&[]);
+    assert!(dev.status.success(), "{}", text(&dev));
+    std::fs::remove_dir_all(shop.generated()).unwrap();
+
+    let out = axiom(
+        &shop.backend(),
+        &["server", "deployment", ".axiom/contracts/backend.axiom", ".axiom/contracts/backend.server.json", "--target", "hosted"],
+        &[],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("AIN372") && err.contains("files"), "{}", text(&out));
+    assert!(tree(&shop.generated()).is_empty(), "{:?}", tree(&shop.generated()).keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn server_deployment_of_an_infra_backend_links_and_refuses_output() {
+    let shop = Shop::bucket_variant();
+    assert!(shop.link(&[]).status.success());
+    let linked = tree(&shop.generated());
+
+    let refused = axiom(
+        &shop.backend(),
+        &["server", "deployment", ".axiom/contracts/backend.axiom", ".axiom/contracts/backend.server.json", "--output", "d.json"],
+        &[],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("drop --output"), "{}", text(&refused));
+    assert!(!shop.backend().join("d.json").exists());
+
+    std::fs::remove_dir_all(shop.generated()).unwrap();
+    let out = axiom(
+        &shop.backend(),
+        &["server", "deployment", ".axiom/contracts/backend.axiom", ".axiom/contracts/backend.server.json", "--environment", "sandbox"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("sandbox/_dev/deployment.json"), "{}", text(&out));
+    assert_eq!(tree(&shop.generated()), linked, "server deployment differs from infra link");
+}
+
+#[test]
+fn b9_server_deployment_without_infrastructure_keeps_the_hand_written_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().join("plain");
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("AxiomDeps.toml"), "type = \"backend\"\ntargets = [\"server\"]\n").unwrap();
+    std::fs::write(
+        root.join("main.acore"),
+        "project(id: \"plain.backend\", version: \"1.0.0\")\nmodel Greeting { text: String }\naction hello(kind: ActionKind.query, input: Models.Greeting, output: Models.Greeting) {\n  managed {\n    return Input\n  }\n}\nendpoint hello(method: POST, path: \"/hello\") {\n  request { body(\"text\", type: String) }\n  handle(action: Actions.hello, input: {text: Input.body.text})\n  response(type: Models.Greeting)\n}\n",
+    )
+    .unwrap();
+    let built = axiom(root, &["build", "main.acore", "--out", "backend.axiom"], &[]);
+    assert!(built.status.success(), "{}", text(&built));
+    let missing = axiom(root, &["server", "deployment", "backend.axiom", "backend.server.json"], &[]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--output"), "{}", text(&missing));
+    let out = axiom(root, &["server", "deployment", "backend.axiom", "backend.server.json", "--output", "deployment.json"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("deployment.json")).unwrap()).unwrap();
+    assert!(v["planSha256"].is_string(), "{v}");
+    assert!(!root.join(".axiom/infrastructure").exists());
+}
+
+// ------------------------------------------------------------ axiom run
+
+#[test]
+fn b10_run_refuses_a_bucket_the_development_host_cannot_serve_before_start() {
+    let shop = Shop::bucket_variant();
+    // DATABASE_URL points nowhere: the refusal must come before any database work.
+    let out = axiom(
+        &shop.backend(),
+        &["run", "main.acore", "--port", "1"],
+        &[("DATABASE_URL", "postgres://nobody@invalid.invalid/none")],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("AIN362"), "{}", text(&out));
+    assert!(err.contains("files") && err.contains("awsS3"), "{}", text(&out));
+    assert!(!err.contains("invalid.invalid"), "{}", text(&out));
+    assert!(tree(&shop.generated()).is_empty());
+}
+
+#[test]
+fn run_env_alias_names_the_environment() {
+    let shop = Shop::bucket_variant();
+    let out = axiom(&shop.backend(), &["run", "main.acore", "--env", "staging", "--port", "1"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN310"), "{}", text(&out));
+    let out = axiom(&shop.backend(), &["run", "main.acore", "--env", "production", "--port", "1"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN112"), "{}", text(&out));
+}

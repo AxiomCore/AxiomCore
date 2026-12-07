@@ -790,7 +790,10 @@ pub fn handle(action: &ServerAction) -> Result<()> {
             );
         }
         if output.is_none() {
-            anyhow::bail!("the following required arguments were not provided:\n  --output <OUTPUT>");
+            // `--output` became optional for the link path; the hand-written
+            // path keeps clap's refusal, text and exit status unchanged (B9).
+            eprint!("error: the following required arguments were not provided:\n  --output <OUTPUT>\n\nUsage: axiom server deployment --output <OUTPUT> <CONTRACT> <PLAN>\n\nFor more information, try '--help'.\n");
+            std::process::exit(2);
         }
     }
     let (contract, plan) = match action {

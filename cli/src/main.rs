@@ -412,7 +412,7 @@ enum Commands {
         /// Backend/frontend .acore source or a packaged .axiomapp
         source: PathBuf,
         /// Explicit protected secret profile for backend execution
-        #[arg(long)]
+        #[arg(long, alias = "env")]
         environment: Option<String>,
         /// Advanced UI lock override; normal development locks are prepared automatically
         #[arg(long)]

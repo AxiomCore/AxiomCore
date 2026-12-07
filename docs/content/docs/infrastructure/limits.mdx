@@ -43,7 +43,9 @@ refuses each one with `AIN112`.
   environment.
 - Linking a live environment, provisioning a workload, and workload runtimes
   other than containers.
-- Reading a frontend's configuration from infrastructure outputs.
+- Reading a frontend's public configuration, other than a contract's base URL,
+  from infrastructure outputs (`[configuration.<name>]`). A base URL can be
+  read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
 - Reading existing Terraform or OpenTofu configuration.
 - Schedulers, bucket notifications, networks, ingress, hostnames, certificates,
   registries, identity providers, sites, alerts and notifications.

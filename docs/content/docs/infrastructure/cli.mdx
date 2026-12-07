@@ -335,7 +335,9 @@ The command:
 2. For each workload's backend, which must import this project as a package,
    rewrites the backend's package lock entry when the package changed, then
    builds the backend from its `main.acore`.
-3. Links every selected workload, then writes all files together. Nothing is
+3. Checks the projects lock, when the project has one (see
+   [The projects lock](#the-projects-lock)).
+4. Links every selected workload, then writes all files together. Nothing is
    written when any link fails.
 
 With no workload declared, it links the development workload `_dev` of the
@@ -385,6 +387,30 @@ Link of workload.api for production (dry run, nothing written):
 The authority request lists the operations the workload's backend calls, as
 `<resource>.<operation>`. Each binding shows the provider that serves it.
 
+### The projects lock
+
+When the infrastructure project has `.axiom/AxiomProjects.lock` (written by
+[`axiom infra lock`](#axiom-infra-lock)), `axiom infra link` checks it, with
+and without `--dry-run`:
+
+- Before building, the lock must be a valid projects lock that lists exactly
+  the manifest's `backend` and `database` projects, with the same kinds, each
+  artifact under its project's `path`.
+- After building, each sibling's artifact (the backend as just built, and each
+  database project's built artifact) must match its row: the artifact, the
+  contract and, for a backend, the server plan.
+
+Any mismatch is `AIN302` and nothing is written. The message names the
+project and what differs:
+
+```text title="Output (excerpt)"
+AIN302: projects.backend: project `backend` changed (artifact digest differs); run `axiom infra lock`
+```
+
+After you edit a backend or database project, run `axiom infra lock` again.
+A project without the lock links as before: a development link builds the
+siblings from source, so the lock is not needed for it.
+
 ### Failures
 
 | Situation | Message |
@@ -393,6 +419,7 @@ The authority request lists the operations the workload's backend calls, as
 | `--workload` names no workload | `AIN306: `web` is not a workload of shop.infra (declared: workload.api)` |
 | A workload's backend does not import this project | `AIN301` |
 | The project, a backend or a database project does not compile, or a `[projects]` path is not a project of that kind | `AIN303` |
+| `.axiom/AxiomProjects.lock` does not match the manifest or the built siblings | `AIN302`, naming the project and what differs |
 | A link-step check fails | Each diagnostic as `error[<code>]: <subject>: <message>`, then `infrastructure link failed: <n> errors (<codes>)` |
 
 The link-step codes are listed under
@@ -450,8 +477,8 @@ the backend and database projects); a missing artifact is refused:
 Error: AIN302: project `database` has no built artifact /work/shop/infra/../database/.axiom/contracts/database.axiom; build it first
 ```
 
-`axiom infra link` does not read this lock: it builds the siblings itself.
-With `--json`, the command prints `lock`, `sha256` and `projects` (the row
+`axiom infra link` checks this lock when it exists; see
+[The projects lock](#the-projects-lock). With `--json`, the command prints `lock`, `sha256` and `projects` (the row
 count).
 
 ## axiom check and axiom build

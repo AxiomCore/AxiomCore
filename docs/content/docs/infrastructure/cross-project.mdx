@@ -70,7 +70,8 @@ The project still builds; only the kind stays local.
 
 `output(public: true)` marks an output as safe to give to frontends. The
 contract records which outputs are public. It does not change the value or
-who can read the plan.
+who can read the plan. A frontend can read a public `String` output as a
+contract's base URL; see [Frontend wiring](/infrastructure/frontend-wiring).
 
 ## The consumer
 
@@ -184,7 +185,7 @@ For example, adding `environment preview(mode: EnvironmentMode.emulated)` to
 the service, which the platform does not declare:
 
 ```text title="Output"
-main.acore:9:13: error[AIN227]: Platform has no environment preview (and no instance or `importing` mapping covers it)
+main.acore:9:13: error[AIN227]: Platform has no environment preview (and no instance covers it)
   note: main.acore:3:20: imported here
 axiom infra: infrastructure check failed: 1 error (AIN227), 0 warnings
 ```

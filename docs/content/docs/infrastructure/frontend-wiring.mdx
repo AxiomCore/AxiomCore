@@ -1,0 +1,211 @@
+---
+title: Frontend wiring
+description: Give a frontend its backend URL from an infrastructure project's public output with baseUrlFrom, for the environment you build.
+pageType: guide
+---
+
+A frontend imports a backend contract under `[contracts.<n>]` and calls it at
+`baseUrl`. With `baseUrlFrom`, the URL comes from an infrastructure project
+instead: the frontend names an output the project declares with
+`public: true`, and each build reads that output's value for one environment.
+The frontend never sees the infrastructure plan, its secrets or any output
+that is not public.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+`baseUrlFrom` and `[infrastructure.<alias>]` are Experimental and are not in
+any released Axiom CLI yet. Choosing the environment with `--env` on
+`axiom build`, and on `axiom run` for a frontend, arrives with the same CLI
+change. Messages can change between releases.
+</StatusNote>
+
+```mermaid title="Where a wired base URL comes from"
+flowchart LR
+  M[frontend AxiomDeps.toml] --> B[frontend build]
+  C[infrastructure public contract] --> B
+  O[outputs.json of the environment] --> B
+  B --> R[runtime configuration: baseUrl and provenance]
+  L[axiom.ui.lock.json keeps the baseUrlFrom text] --> B
+```
+
+The build reads the output's name, type and `public` flag from the
+infrastructure project's public contract, and its value from the outputs of
+the selected environment. The lock records only the reference text, so it is
+the same for every environment.
+
+<Callout type="warn" title="Outputs are not written yet">
+Outputs come from applying an environment, which is not available yet. No
+command writes `outputs.json` in this release, so a build that wires
+`baseUrlFrom` stops with `AIN311`. Keep a literal `baseUrl` for local
+development until applying an environment is available.
+</Callout>
+
+## Declare a public output
+
+In the infrastructure project, declare the URL as a `String` output with
+`public: true`:
+
+```acore title="Acore excerpt: infra/main.acore"
+output apiUrl(value: Parameters.apiUrl, public: true)
+```
+
+Only declared outputs reach a frontend. A resource attribute such as
+`Buckets.uploads.url` cannot be named directly; publish it through an
+`output` first. See [`output`](/infrastructure/declarations#output) and
+[Public outputs](/infrastructure/cross-project#public-outputs).
+
+## Point the frontend at it
+
+In the frontend manifest, name the infrastructure project under
+`[infrastructure.<alias>]` and replace `baseUrl` with
+`baseUrlFrom = "<alias>.<output>"`:
+
+```toml title="web/AxiomDeps.toml"
+type = "frontend"
+targets = ["web"]
+
+[contracts.shop]
+artifact = "../backend/.axiom/contracts/backend.axiom"
+baseUrlFrom = "infra.apiUrl"
+audience = "web"
+operations = ["create_task", "list_tasks"]
+
+[infrastructure.infra]
+project = "../infra"
+```
+
+| Field | Rule |
+| --- | --- |
+| `[infrastructure.<alias>]` | Frontend manifests only (`type = "frontend"`). The alias matches `[a-z][a-z0-9-]{0,62}`. Backends import infrastructure as a package instead; see [Use infrastructure in a backend](/infrastructure/backend-import). |
+| `project` | The only key. A relative, portable path to the infrastructure project's folder, as for `[projects.<alias>] path`. Its `AxiomDeps.toml` must say `type = "infrastructure"` (`AIN303`, checked when building). |
+| `baseUrlFrom` | `<alias>.<output>`, where `<alias>` is an `[infrastructure]` table of this manifest and `<output>` is a lowerCamel output name. Frontend manifests only. Declare exactly one of `baseUrl` and `baseUrlFrom`. |
+
+`[infrastructure.<alias>]` is not a package import: no code is generated from
+it, and the frontend reads nothing from the project except its public
+contract and outputs.
+
+`[configuration.<name>] from` in a frontend manifest, for public
+configuration other than a base URL, is `AIN112`: it is available in a later
+release.
+
+The manifest is checked when it is read. A resource attribute fails at once:
+
+```text title="Output"
+AIN393: contracts.shop.baseUrlFrom: Only declared outputs may reach a frontend; `infra.Buckets.uploads.url` is a resource attribute
+```
+
+An undeclared alias names the table to add:
+
+```text title="Output"
+contracts.shop.baseUrlFrom names `platform`, which is not declared; add [infrastructure.platform] project = "<infrastructure project directory>"
+```
+
+## Resolve the lock
+
+`axiom contract resolve` writes the lock as usual. The entry keeps the
+`baseUrlFrom` text and has no `baseUrl`:
+
+```json title="Excerpt: web/.axiom/axiom.ui.lock.json"
+{
+  "baseUrlFrom": "infra.apiUrl"
+}
+```
+
+The lock never holds a resolved URL, so building for another environment does
+not change it. An Axiom CLI that predates `baseUrlFrom` refuses the entry
+(`missing field baseUrl`) instead of building against no URL.
+
+## Build for an environment
+
+Build the infrastructure project first (`axiom infra build`): the frontend
+build reads its built contract from `.axiom/contracts`. Then build or run the
+frontend:
+
+```bash title="Terminal: web/"
+axiom build main.acore
+axiom build main.acore --env sandbox
+```
+
+Without `--env`, the build uses the infrastructure project's single emulated
+environment, as `axiom run` does for a backend. A project with no emulated
+environment, or with several, is `AIN310`; name one with `--env`. An `--env`
+that the project does not declare is `AIN310` too. `axiom run` on a frontend
+takes the same `--env` (also spelled `--environment`). `--instance` needs
+`--env`; no environment has instances yet.
+
+The build reads each referenced infrastructure project once and checks every
+`baseUrlFrom` in this order, so the error names the first rule broken:
+
+1. The name is a declared output of the project, not a resource attribute
+   (`AIN393`).
+2. The output is declared `public: true` (`AIN391`). This needs the public
+   contract only.
+3. The output's type is `String` (`AIN392`).
+4. The environment has outputs, they are for this project and environment,
+   they were applied from the plan that is built now, and they hold the
+   output (`AIN311`).
+5. The value is a valid base URL for the environment (`AIN392`).
+
+A valid base URL:
+
+| Value | Allowed |
+| --- | --- |
+| `https://api.shop.example` or `https://api.shop.example/v1` | Yes. A path is allowed. |
+| `http://127.0.0.1:8080`, `http://localhost:8080` or `http://[::1]:8080` | Only for an emulated environment. |
+| `http://` on any other host | No. |
+| A URL with a user name or password | No. |
+| A URL with a query or a fragment | No. |
+| Another scheme, or a value that is not an absolute URL with a host | No. |
+
+A build failure names the contract and the reference:
+
+```text title="Output"
+AIN391: contracts.shop.baseUrlFrom = "infra.internalUrl": Output `internalUrl` is not public; add `public: true`
+```
+
+```text title="Output"
+AIN311: contracts.shop.baseUrlFrom = "infra.apiUrl": Outputs for sandbox are missing; applying an environment is not available yet, so bind the resource to values you supply
+```
+
+## What the frontend receives
+
+The runtime configuration of the built frontend holds the resolved `baseUrl`
+for the contract, as for a literal `baseUrl`, and a `baseUrlFrom` object that
+records where it came from:
+
+```json title="Excerpt: runtime configuration of one contract"
+{
+  "baseUrl": "https://api.shop.example",
+  "baseUrlFrom": {
+    "alias": "infra",
+    "environment": "production",
+    "output": "apiUrl",
+    "outputsSha256": "<64 hexadecimal characters>"
+  }
+}
+```
+
+`outputsSha256` is the digest of the outputs the value was read from, so a
+rebuild against other outputs shows. `instance` appears only for an
+environment instance. A contract with a literal `baseUrl` has no
+`baseUrlFrom` object.
+
+## Errors
+
+| Code | When |
+| --- | --- |
+| `AIN112` | `[configuration.<name>]` in a frontend manifest. |
+| `AIN303` | The `project` folder is not an infrastructure project, or it has no built infrastructure contract in `.axiom/contracts` (run `axiom infra build` there), or it has several. |
+| `AIN310` | `--env` names an environment the project does not declare, or there is no `--env` and the project has no emulated environment or several. |
+| `AIN311` | The environment has no outputs, or they belong to another project, are for another environment or mode, were applied from another plan, or lack the output. |
+| `AIN391` | The output is not declared `public: true`. |
+| `AIN392` | The reference is not `<alias>.<output>`, the output is not a `String`, or its value is not a valid base URL for the environment. |
+| `AIN393` | The reference names a resource attribute, or no declared output. |
+
+Full messages are listed under
+[Error codes](/reference/error-codes#frontend-wiring).
+
+## Related
+
+- [Public outputs](/infrastructure/cross-project#public-outputs)
+- [Link and run](/infrastructure/link)
+- [Acore UI project files](/frontend/acore-ui#project-files)

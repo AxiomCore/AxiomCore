@@ -85,7 +85,9 @@ Write the lock with `axiom packages resolve`. See
 Backend manifests can declare infrastructure packages too; see
 [Use infrastructure in a backend](/infrastructure/backend-import). In frontend
 and database manifests, a `[packages.<alias>]` entry with
-`kind = "infrastructure"` is `AIN112`.
+`kind = "infrastructure"` is `AIN112`. A frontend reads an infrastructure
+project's public outputs through `[infrastructure.<alias>] project` instead;
+see [Frontend wiring](/infrastructure/frontend-wiring).
 
 ## Keys an infrastructure manifest refuses
 

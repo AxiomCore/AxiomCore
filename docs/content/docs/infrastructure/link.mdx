@@ -142,7 +142,7 @@ Files are written under the infrastructure project:
 infra/.axiom/infrastructure/<environment>/<workload>/
   deployment.json
   link.json
-  secrets.toml      when the backend has secret x(from:)
+  secrets.toml      when the backend imports a secret or uses configuration
   delivery.json     when the backend plan has delivery
   outputs.json      when the environment has outputs
 ```
@@ -177,7 +177,20 @@ link step names them after the backend resource and the key:
 | --- | --- |
 | `INFRA_<RESOURCE>_<KEY>` | The environment's outputs, for example `INFRA_FILES_BUCKET` from the bucket's `name`. |
 | `APP_<RESOURCE>_<KEY>` | You. Set it in the environment before you run the backend. |
+| `APP_<RESOURCE>_AUTHORIZATION` | You, for an `httpClient` resource that declares no secret: the whole `Authorization` header value, or an empty value for a service that needs no authentication. |
 | `APP_<SECRET>_VALUE` | You, for a secret imported with `secret x(from:)` in development. |
+
+An `httpClient` resource that declares a secret takes its credential from the
+secret and has no `AUTHORIZATION` value. On the `hosted` target, an
+`httpClient` resource with no secret gets an empty credential written into
+`deployment.json` instead of a name, so it calls the service without an
+`Authorization` header and you set nothing for it.
+
+<Callout type="warn" title="Hosted servers need a runtime update for the empty credential">
+The Axiom server that runs hosted backends does not yet accept the empty
+credential: a hosted deployment with an `httpClient` resource and no secret
+does not start until the server runtime is updated.
+</Callout>
 
 A name that would collide with another, or that the hosted naming rule refuses,
 is escaped, and the link prints the warning `AXINFRA_LINK_NAME_ESCAPED`.
@@ -185,7 +198,13 @@ is escaped, and the link prints the warning `AXINFRA_LINK_NAME_ESCAPED`.
 ### Secrets
 
 For each `secret x(from:)`, `secrets.toml` names the environment variable that
-holds the value. The file never contains a value.
+holds the value. Its `configuration` section lists every configuration name
+the generated `deployment.json` refers to (`INFRA_`, `APP_` and the names
+`axiom run` chooses, such as the development database binding and the
+development API key registry), each read from the environment variable of the
+same name. The file never contains a value.
+
+For the backend in [Run a backend with `axiom run`](#run-a-backend-with-axiom-run):
 
 ```toml title="infra/.axiom/infrastructure/sandbox/_dev/secrets.toml"
 format = "axiom-secret-bindings/v1"
@@ -194,12 +213,37 @@ format = "axiom-secret-bindings/v1"
 source = "environment"
 key = "APP_PAYMENT_VALUE"
 
-[environments.sandbox.configuration]
+[environments.sandbox.configuration.APP_PAYMENTS_ALLOW_LOOPBACK]
+source = "environment"
+key = "APP_PAYMENTS_ALLOW_LOOPBACK"
+
+[environments.sandbox.configuration.APP_PAYMENTS_IDEMPOTENCY_SUPPORTED]
+source = "environment"
+key = "APP_PAYMENTS_IDEMPOTENCY_SUPPORTED"
+
+[environments.sandbox.configuration.APP_PAYMENTS_ORIGIN]
+source = "environment"
+key = "APP_PAYMENTS_ORIGIN"
+
+[environments.sandbox.configuration.AXIOM_DATABASE_BINDING_TASKS]
+source = "environment"
+key = "AXIOM_DATABASE_BINDING_TASKS"
+
+[environments.sandbox.configuration.AXIOM_DATABASE_DEV_IDENTITIES]
+source = "environment"
+key = "AXIOM_DATABASE_DEV_IDENTITIES"
 
 [environments.sandbox.sandboxes]
 ```
 
-A backend secret declared without `from:` keeps its own binding, as before.
+A server started with this file as its secrets profile
+(`axiom server run --secrets`) reads configuration only through that
+section, so the listing is what lets it find each value.
+
+`secrets.toml` is written when the backend imports a secret or the deployment
+refers to any configuration name. A backend secret declared without `from:`
+is not listed in it: it keeps its own binding in the backend's
+`AxiomSecrets.toml`.
 
 ### Outputs
 
@@ -352,7 +396,7 @@ resource gets.
 | --- | --- | --- |
 | `development` | `axiom run` | Storage resources use the development database. A `cache` bound to a backend resource is `AIN362`. |
 | `local-postgres` | `axiom server run` with a local PostgreSQL database | Storage resources use `postgres`. |
-| `hosted` | Axiom hosting | Bucket, queue, topic, collection and cache bindings are `AIN372`. Imported secrets and `credential` values are `AIN343`. Configuration names must fit the hosted limits (`AIN382`). |
+| `hosted` | Axiom hosting | Bucket, queue, topic, collection and cache bindings are `AIN372`. Imported secrets, and a `credential` field in a resource's own configuration, are `AIN343`. An `httpClient` resource with no secret gets an empty credential (see [Configuration names](#configuration-names)). Configuration names must fit the hosted limits (`AIN382`). |
 
 A Google Cloud collection has no emulator, so binding one in an emulated
 environment is `AIN362` on every target.

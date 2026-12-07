@@ -266,6 +266,14 @@ enum Commands {
         /// Frontend [auth.environments.<name>] baked into the runtime configuration (default development)
         #[arg(long, value_name = "NAME")]
         auth_environment: Option<String>,
+
+        /// Infrastructure environment whose public outputs a frontend's baseUrlFrom reads (default: the single emulated one)
+        #[arg(long = "env", value_name = "NAME")]
+        infra_environment: Option<String>,
+
+        /// Environment instance for --env
+        #[arg(long, value_name = "NAME", requires = "infra_environment")]
+        instance: Option<String>,
     },
     /// Inspect an application workspace, contract snapshot, or packaged application
     Inspect {
@@ -3398,8 +3406,10 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
                         }
                     }
                     commands::run::AcoreSourceKind::Frontend => {
-                        if environment.is_some()
-                            || mode.is_some()
+                        // --env selects the infrastructure environment a
+                        // baseUrlFrom reads (default: the single emulated one).
+                        commands::frontend_wiring::set_environment(environment.clone(), None)?;
+                        if mode.is_some()
                             || variant.is_some()
                             || deployment.is_some()
                             || bindings.is_some()
@@ -3544,8 +3554,11 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
             project,
             version,
             auth_environment,
+            infra_environment,
+            instance,
         } => {
             commands::ui::set_auth_environment(auth_environment.clone())?;
+            commands::frontend_wiring::set_environment(infra_environment.clone(), instance.clone())?;
             let output = commands::contract_build::build(
                 Path::new(file),
                 out.as_deref(),

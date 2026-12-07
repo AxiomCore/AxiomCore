@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use axiom_build::core::extension_source::SourceBuildOptions;
 use axiom_build::core::typescript_source::build_source_extension;
 use axiom_extension_host::HostProfile;
-use axiom_lib::ui_contract::{read_lock, verify_locked_artifact_bytes, UiOperationKind};
+use axiom_lib::ui_contract::{verify_locked_artifact_bytes, UiOperationKind};
 use axiom_lib::{extension_workflow::load_verified_extension_target, package::PackageTarget};
 #[cfg(test)]
 use axiom_ui::compile_ui_source;
@@ -3554,7 +3554,9 @@ fn build_verified_runtime_config_value(
         .map(|import| auth_runtime_config(import, lock_path, auth_environment()))
         .transpose()?;
     if ir.imports.iter().any(|import| !axiom_ui::auth_contract::is_builtin(import)) {
-        let lock = read_lock(lock_path)?;
+        // `baseUrlFrom` entries are wired here, per selected environment
+        // (part 50 §7.3); the lock itself keeps the reference text.
+        let (lock, wiring) = super::frontend_wiring::read_lock_for_build(lock_path)?;
         let root = lock_path.parent().unwrap_or_else(|| Path::new("."));
         for import in ir.imports.iter().filter(|import| !axiom_ui::auth_contract::is_builtin(import)) {
             let locked = lock.contracts.get(&import.alias).with_context(|| {
@@ -3611,7 +3613,7 @@ fn build_verified_runtime_config_value(
                 "requestProjection": operation.request_projection,
                 "invalidates": operation.invalidates,
             })).collect::<Vec<_>>();
-            contracts.push(serde_json::json!({
+            let mut contract = serde_json::json!({
                 "localName": import.local_name,
                 "namespace": import.alias,
                 "minRuntimeVersion": locked.min_runtime_version,
@@ -3622,7 +3624,13 @@ fn build_verified_runtime_config_value(
                 "verified": verified,
                 "expectedSha256": locked.artifact_sha256,
                 "operations": operations,
-            }));
+            });
+            // Provenance of a wired base URL: {alias, environment, instance?,
+            // output, outputsSha256}. Absent for a literal baseUrl.
+            if let Some(provenance) = wiring.get(&import.alias) {
+                contract["baseUrlFrom"] = serde_json::to_value(provenance)?;
+            }
+            contracts.push(contract);
         }
     }
     // The virtual compiler output has no artifact bytes or authority lock.

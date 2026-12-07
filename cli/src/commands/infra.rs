@@ -88,6 +88,35 @@ pub enum InfraAction {
         #[arg(long, value_enum, default_value_t = GraphFormat::Text)]
         format: GraphFormat,
     },
+    /// Generate a workload's deployment files for one environment.
+    ///
+    /// Builds the project and its backend, then writes deployment.json,
+    /// link.json and, when they apply, delivery.json, secrets.toml and
+    /// outputs.json under .axiom/infrastructure/<env>/<workload>/ (owner-only;
+    /// nothing is written when the link fails). Without --workload, every
+    /// declared workload is linked; with none declared, the development
+    /// workload `_dev` of the single backend project. Only emulated
+    /// environments are written; a live one takes --dry-run.
+    Link {
+        /// Environment to link (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// Environment instance.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
+        /// Workload to link (`api` or `workload.api`; `_dev` for the development workload).
+        #[arg(long, value_name = "NAME")]
+        workload: Option<String>,
+        /// Print the derivation and write nothing (no builds are written either).
+        #[arg(long)]
+        dry_run: bool,
+        /// Where the backend runs.
+        #[arg(long, value_enum, default_value_t = super::infra_link::LinkTarget::Development)]
+        target: super::infra_link::LinkTarget,
+    },
+    /// Pin the backend and database projects' current artifacts in
+    /// .axiom/AxiomProjects.lock (owner-only). Builds nothing.
+    Lock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -107,7 +136,22 @@ fn failed(message: impl Into<String>) -> anyhow::Error {
 }
 
 pub async fn handle(args: &InfraArgs) -> Result<()> {
-    let result = execute(args);
+    let result = match &args.action {
+        InfraAction::Link { env, instance, workload, dry_run, target } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_link::infra_link(
+                &start,
+                env.as_deref(),
+                instance.as_deref(),
+                workload.as_deref(),
+                *dry_run,
+                *target,
+                args.json,
+            )
+            .await
+        }
+        _ => execute(args),
+    };
     if result.as_ref().err().is_some_and(|e| e.is::<ClosedPipe>()) {
         // The reader went away (`| head`): stop quietly with the status a
         // shell reports for SIGPIPE (128 + 13), no message, no panic.
@@ -171,6 +215,8 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
             let plan = compiled_plan(&compiled)?;
             out(format_args!("{}\n", graph(plan, format)))
         }
+        InfraAction::Link { .. } => bail!("internal: `infra link` runs through `handle`"),
+        InfraAction::Lock => super::infra_link::infra_lock(&start, args.json),
     }
 }
 
@@ -436,6 +482,11 @@ fn create_private_dir(dir: &Path) -> Result<()> {
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// [`write_private_pair`] for the link step's files (`infra_link.rs`).
+pub(super) fn write_private_files(files: &[(&Path, &Vec<u8>)]) -> Result<()> {
+    write_private_pair(files)
 }
 
 /// Stage every file next to its target (owner read/write only), then rename

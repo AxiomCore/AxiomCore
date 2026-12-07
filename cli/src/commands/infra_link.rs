@@ -1,0 +1,909 @@
+//! The link step on disk (IF2 design contract §2.3, DC2-5 to DC2-9; part 50
+//! §3 and §5): `axiom infra link`, `axiom infra lock`, and the link that
+//! `axiom run` and `axiom server deployment` perform for a backend that
+//! imports an infrastructure package.
+//!
+//! The link itself is axiom-lib's pure `infrastructure::link::link`; this
+//! module finds the projects, runs the development builds, reads the inputs
+//! and writes the outputs. Every generated file is owner read/write only,
+//! its folders owner-only, and a link that fails writes nothing.
+//!
+//! Development build order: the infrastructure project first (the backend's
+//! compiler reads its contract package and lock entry), then the backend
+//! (`backend::build_to`), then the link. Database projects are compiled in
+//! memory from the schema sources the backend's storage mappings name, for
+//! `AIN305`; their artifacts are not written here.
+use super::infra::{self, Compiled};
+use anyhow::{anyhow, bail, Context, Result};
+use axiom_lib::backend::{Deployment, ServerPlan};
+use axiom_lib::contract::AxiomFile;
+use axiom_lib::database::DatabaseContractIR;
+use axiom_lib::deps_manifest::{parse_axiom_deps_v2, AxiomDepsManifestV2, INFRASTRUCTURE_CONTRACT_TYPE};
+use axiom_lib::infrastructure::link::record::{ConfigurationSource, Generated, TargetClass};
+use axiom_lib::infrastructure::link::{
+    self, Approval, BackendInput, LinkDiagnostic, LinkOutput, LinkRecord, LinkSeverity, SiblingInput, WorkloadSelector,
+    IMPLICIT_DEV_WORKLOAD,
+};
+use axiom_lib::infrastructure::outputs::Outputs;
+use axiom_lib::infrastructure::projects_lock::{LockedProject, LockedProjectKind, ProjectsLock};
+use axiom_lib::infrastructure::{InfrastructureContractIR, Mode, Plan, Sha256Digest, TypedValue, PROJECTS_LOCK_FORMAT};
+use axiom_lib::package::PackageKind;
+use axiom_lib::package_resolver::{read_package_lock, resolve_package_manifest, write_package_lock, LockedPackage};
+use clap::ValueEnum;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+const MANIFEST: &str = "AxiomDeps.toml";
+const PACKAGE_LOCK: &str = ".axiom/AxiomPackages.lock";
+const PROJECTS_LOCK: &str = ".axiom/AxiomProjects.lock";
+const BACKEND_ARTIFACT: &str = ".axiom/contracts/backend.axiom";
+const DATABASE_ARTIFACT: &str = ".axiom/contracts/database.axiom";
+const BACKEND_ENTRY: &str = "main.acore";
+
+/// The providers the development host (`axiom run`) constructs
+/// (`axiom-runtime/server/src/providers.rs`, `ProviderSet::new_inner`). An
+/// adapter provider outside this set (`awsS3`, `awsSqs`, …) is refused before
+/// start with `AIN362` (DC2-7).
+pub const DEVELOPMENT_HOST_PROVIDERS: &[&str] =
+    &["database", "httpClient", "jsonSnapshot", "libsql", "localUpload", "memoryCache", "postgres", "publicConfiguration"];
+
+/// `--target` of `axiom infra link` and `axiom server deployment`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum LinkTarget {
+    /// `axiom run` against an emulated environment.
+    Development,
+    /// `axiom server run` with a local PostgreSQL database.
+    LocalPostgres,
+    /// Hosted on Axiom.
+    Hosted,
+}
+
+impl From<LinkTarget> for TargetClass {
+    fn from(t: LinkTarget) -> Self {
+        match t {
+            LinkTarget::Development => TargetClass::Development,
+            LinkTarget::LocalPostgres => TargetClass::LocalPostgres,
+            LinkTarget::Hosted => TargetClass::Hosted,
+        }
+    }
+}
+
+fn failed(message: impl Into<String>) -> anyhow::Error {
+    super::auth::Exit { code: 1, message: message.into() }.into()
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+
+/// The infrastructure project, compiled.
+pub struct InfraProject {
+    pub root: PathBuf,
+    pub manifest: AxiomDepsManifestV2,
+    pub plan: Plan,
+    pub contract: InfrastructureContractIR,
+    pub artifact_sha256: Sha256Digest,
+}
+
+fn read_manifest(dir: &Path) -> Result<AxiomDepsManifestV2> {
+    let path = dir.join(MANIFEST);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("Read {}", path.display()))?;
+    parse_axiom_deps_v2(&text).with_context(|| format!("{} is not a valid manifest", path.display()))
+}
+
+/// Compile the infrastructure project at `root`. With `write`, its contract
+/// package and plan are written (`axiom infra build`), as the development
+/// sibling build of part 50 §5.3; otherwise nothing is written.
+pub fn load_infra(root: &Path, write: bool) -> Result<InfraProject> {
+    let compiled: Compiled = infra::compile_at(root, None)?;
+    let (Some(plan), Some(contract), Some(package), 0) = (
+        compiled.output.plan.clone(),
+        compiled.output.contract.clone(),
+        compiled.output.package_bytes.clone(),
+        compiled.errors(),
+    ) else {
+        eprint!("{}", infra::render_diagnostics(&compiled.output.diagnostics, &compiled.input));
+        return Err(failed(format!("AIN303: the infrastructure project {} does not compile", root.display())));
+    };
+    if write {
+        infra::build(&compiled, None, None)?;
+    }
+    Ok(InfraProject {
+        manifest: read_manifest(&compiled.root)?,
+        root: compiled.root,
+        plan,
+        contract,
+        artifact_sha256: Sha256Digest::of(&package),
+    })
+}
+
+/// A backend's import of an infrastructure package.
+#[derive(Clone, Debug)]
+pub struct BackendImport {
+    /// The backend project folder.
+    pub backend_root: PathBuf,
+    /// `[packages.<alias>]` alias in the backend manifest.
+    pub package_alias: String,
+    /// The infrastructure project folder the artifact lies in.
+    pub infra_root: PathBuf,
+}
+
+/// The nearest folder at or above `start` holding `AxiomDeps.toml`.
+pub fn owning_root(start: &Path) -> Option<PathBuf> {
+    let start = std::path::absolute(start).ok()?;
+    let dir = if start.is_dir() { start.as_path() } else { start.parent()? };
+    dir.ancestors().find(|d| d.join(MANIFEST).is_file()).map(Path::to_path_buf)
+}
+
+/// The infrastructure package the backend at `backend_root` imports, if any.
+/// More than one is refused: a workload links one infrastructure project.
+pub fn backend_import(backend_root: &Path) -> Result<Option<BackendImport>> {
+    let Ok(text) = std::fs::read_to_string(backend_root.join(MANIFEST)) else {
+        return Ok(None);
+    };
+    let Ok(manifest) = parse_axiom_deps_v2(&text) else {
+        // Unreadable manifests keep their existing error on the normal path.
+        return Ok(None);
+    };
+    if manifest.contract_type.as_deref() != Some("backend") {
+        return Ok(None);
+    }
+    let imports: Vec<_> = manifest.packages.iter().filter(|(_, p)| p.kind == PackageKind::Infrastructure).collect();
+    let (alias, package) = match imports.as_slice() {
+        [] => return Ok(None),
+        [one] => *one,
+        many => bail!(
+            "AIN301: the backend imports {} infrastructure packages ({}); a backend links one infrastructure project",
+            many.len(),
+            many.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let artifact = backend_root.join(&package.artifact);
+    let infra_root = std::path::absolute(&artifact)?
+        .ancestors()
+        .skip(1)
+        .find(|d| {
+            d.join(MANIFEST).is_file()
+                && read_manifest(d).is_ok_and(|m| m.contract_type.as_deref() == Some(INFRASTRUCTURE_CONTRACT_TYPE))
+        })
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            anyhow!(
+                "AIN301: the artifact of infrastructure package `{alias}` ({}) is not inside an infrastructure project",
+                package.artifact.display()
+            )
+        })?;
+    Ok(Some(BackendImport {
+        backend_root: backend_root.to_path_buf(),
+        package_alias: alias.clone(),
+        infra_root: infra_root.canonicalize()?,
+    }))
+}
+
+/// Development sibling path (part 50 §5.3): after the infrastructure project
+/// was rebuilt, rewrite the backend's lock entry for it when it changed,
+/// and say so. Other lock entries are kept as they are.
+pub fn refresh_lock(import: &BackendImport) -> Result<()> {
+    let lock_path = import.backend_root.join(PACKAGE_LOCK);
+    let resolved = resolve_package_manifest(&import.backend_root.join(MANIFEST))?;
+    let Some(entry) = resolved.packages.get(&import.package_alias) else {
+        bail!("AIN301: package `{}` did not resolve", import.package_alias);
+    };
+    let lock = match read_package_lock(&lock_path) {
+        Ok(mut existing) => {
+            if existing.packages.get(&import.package_alias) == Some(entry) {
+                return Ok(());
+            }
+            existing.packages.insert(import.package_alias.clone(), entry.clone());
+            existing
+        }
+        Err(_) => resolved.clone(),
+    };
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_package_lock(&lock_path, &lock)?;
+    eprintln!(
+        "Updated {}: package `{}` → artifact sha256 {}",
+        lock_path.display(),
+        import.package_alias,
+        entry.artifact_sha256
+    );
+    Ok(())
+}
+
+/// `[projects.<alias>]` entries of `kind`, with absolute directories.
+/// A sibling whose own manifest `type` differs from `kind` is `AIN303`.
+fn projects_of_kind(infra: &InfraProject, kind: &str) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    for (alias, project) in &infra.manifest.projects {
+        if project.kind != kind {
+            continue;
+        }
+        let dir = infra.root.join(&project.path);
+        let dir = dir
+            .canonicalize()
+            .map_err(|_| anyhow!("AIN303: project `{alias}` ({}) does not exist", project.path))?;
+        let found = read_manifest(&dir).ok().and_then(|m| m.contract_type);
+        if found.as_deref() != Some(kind) {
+            bail!(
+                "AIN303: {} is not a {kind} project (its AxiomDeps.toml says type = {})",
+                project.path,
+                found.map(|t| format!("\"{t}\"")).unwrap_or_else(|| "nothing".into())
+            );
+        }
+        out.push((alias.clone(), dir));
+    }
+    Ok(out)
+}
+
+/// The `[projects.<alias>]` alias of the backend at `backend_root`.
+pub fn backend_alias(infra: &InfraProject, backend_root: &Path) -> Result<String> {
+    let backend_root = backend_root.canonicalize()?;
+    projects_of_kind(infra, "backend")?
+        .into_iter()
+        .find(|(_, dir)| *dir == backend_root)
+        .map(|(alias, _)| alias)
+        .ok_or_else(|| {
+            anyhow!(
+                "AIN306: {} has no [projects.<alias>] entry with kind = \"backend\" for {}; add one to its AxiomDeps.toml",
+                infra.root.display(),
+                backend_root.display()
+            )
+        })
+}
+
+/// A built backend.
+pub struct BackendBuilt {
+    pub root: PathBuf,
+    /// Folder the storage `schema` paths are relative to (the entry's folder).
+    pub source_dir: PathBuf,
+    pub contract: AxiomFile,
+    pub plan: ServerPlan,
+    pub lock_entry: Option<LockedPackage>,
+}
+
+/// Read a built backend (`backend.axiom` and `backend.server.json`) and its
+/// lock entry for the infrastructure package.
+pub fn read_backend(root: &Path, source_dir: &Path, contract: &Path, plan: &Path, import: Option<&BackendImport>) -> Result<BackendBuilt> {
+    let contract: AxiomFile = axiom_server::serve::read_json(contract, 16_777_216)?;
+    let plan: ServerPlan = axiom_server::serve::read_json(plan, 16_777_216)?;
+    let lock_entry = match import {
+        Some(import) => read_package_lock(&root.join(PACKAGE_LOCK))
+            .ok()
+            .and_then(|l| l.packages.get(&import.package_alias).cloned()),
+        None => None,
+    };
+    Ok(BackendBuilt { root: root.to_path_buf(), source_dir: source_dir.to_path_buf(), contract, plan, lock_entry })
+}
+
+/// Build the backend at `root` from `main.acore` into `out` (or its
+/// `.axiom/contracts`), then read it. Without an entry, the backend's
+/// existing artifacts are used.
+async fn build_backend(root: &Path, import: &BackendImport, out: Option<&Path>) -> Result<BackendBuilt> {
+    let entry = root.join(BACKEND_ENTRY);
+    let artifact = out.map(Path::to_path_buf).unwrap_or_else(|| root.join(BACKEND_ARTIFACT));
+    if entry.is_file() {
+        super::backend::build_to(&entry, "default", None, None, &artifact)
+            .await
+            .map_err(|e| anyhow!("AIN303: the backend {} does not build: {e:#}", root.display()))?;
+    } else if !artifact.is_file() {
+        bail!(
+            "AIN303: the backend {} has no {BACKEND_ENTRY} and no built contract; build it with `axiom build <entry>`",
+            root.display()
+        );
+    }
+    read_backend(root, root, &artifact, &artifact.with_extension("server.json"), Some(import))
+}
+
+// ---------------------------------------------------------------------------
+// Selection
+
+/// The environment to link: the one named, else the single emulated one.
+pub fn select_environment(plan: &Plan, named: Option<&str>, flag: &str) -> Result<String> {
+    let emulated: Vec<&str> =
+        plan.environments.iter().filter(|e| e.mode == Mode::Emulated).map(|e| e.name.as_str()).collect();
+    match named {
+        Some(name) => {
+            if plan.environments.iter().any(|e| e.name == name) {
+                Ok(name.to_owned())
+            } else {
+                let all: Vec<&str> = plan.environments.iter().map(|e| e.name.as_str()).collect();
+                bail!("AIN310: environment `{name}` is not declared in {} (declared: {})", plan.namespace, all.join(", "))
+            }
+        }
+        None => match emulated.as_slice() {
+            [one] => Ok((*one).to_owned()),
+            [] => bail!(
+                "AIN310: {} declares no emulated environment; declare `environment sandbox(mode: EnvironmentMode.emulated)`",
+                plan.namespace
+            ),
+            many => bail!("AIN310: {} declares several emulated environments ({}); choose one with {flag}", plan.namespace, many.join(", ")),
+        },
+    }
+}
+
+fn is_emulated(plan: &Plan, environment: &str) -> bool {
+    plan.environments.iter().any(|e| e.name == environment && e.mode == Mode::Emulated)
+}
+
+/// The workload `axiom run` links for `alias`: the declared one that runs it,
+/// else the implicit development workload (DC2-9).
+pub fn run_workload<'a>(plan: &'a Plan, alias: &'a str) -> WorkloadSelector<'a> {
+    match plan.workloads.iter().find(|w| w.backend == alias) {
+        Some(w) => WorkloadSelector::Declared(&w.id),
+        None => WorkloadSelector::ImplicitDev { backend_alias: alias },
+    }
+}
+
+fn workload_dir_name(selector: &WorkloadSelector<'_>) -> String {
+    match selector {
+        WorkloadSelector::Declared(id) => id.strip_prefix("workload.").unwrap_or(id).to_owned(),
+        WorkloadSelector::ImplicitDev { .. } => IMPLICIT_DEV_WORKLOAD.to_owned(),
+    }
+}
+
+/// `<infra>/.axiom/infrastructure/<env>[/<instance>]`.
+pub fn environment_dir(infra_root: &Path, environment: &str, instance: Option<&str>) -> PathBuf {
+    let mut dir = infra_root.join(".axiom/infrastructure").join(environment);
+    if let Some(i) = instance {
+        dir.push(i);
+    }
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// Link
+
+/// Relative path from `from` to `to` (both absolute, canonical).
+fn relative(from: &Path, to: &Path) -> String {
+    let a: Vec<_> = from.components().collect();
+    let b: Vec<_> = to.components().collect();
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = std::iter::repeat_n("..".to_owned(), a.len() - common).collect();
+    parts.extend(b[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// One link to perform.
+pub struct LinkJob<'a> {
+    pub infra: &'a InfraProject,
+    pub backend: &'a BackendBuilt,
+    pub alias: &'a str,
+    pub environment: &'a str,
+    pub instance: Option<&'a str>,
+    pub workload: WorkloadSelector<'a>,
+    pub target: TargetClass,
+    /// Plan mode (`--dry-run` on a live environment): no deployment.
+    pub plan_mode: bool,
+}
+
+/// The result of a successful link, not yet written.
+pub struct Linked {
+    pub dir: PathBuf,
+    pub output: LinkOutput,
+    /// `AIN384` and name-escape warnings.
+    pub warnings: Vec<LinkDiagnostic>,
+    /// `(file name, bytes)`, `link.json` last.
+    pub files: Vec<(&'static str, Vec<u8>)>,
+}
+
+fn sibling_contracts(infra: &InfraProject, backend: &BackendBuilt) -> Result<Vec<(String, String, Option<DatabaseContractIR>)>> {
+    let mut out = Vec::new();
+    for (alias, dir) in projects_of_kind(infra, "database")? {
+        let directory = relative(&backend.source_dir.canonicalize()?, &dir);
+        let mut contract = None;
+        for storage in backend.plan.storage.values() {
+            let schema = backend.source_dir.join(&storage.schema);
+            let Ok(real) = schema.canonicalize() else { continue };
+            if real.starts_with(&dir) {
+                let loaded = super::database_dev::load(&real)
+                    .map_err(|e| anyhow!("AIN303: the database project `{alias}` does not compile: {e:#}"))?;
+                contract = Some(loaded.compiled.contract);
+                break;
+            }
+        }
+        out.push((alias, directory, contract));
+    }
+    Ok(out)
+}
+
+/// Run the link step for `job`. Errors are printed and fail; nothing is written.
+pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
+    let siblings_owned = sibling_contracts(job.infra, job.backend)?;
+    let siblings: Vec<SiblingInput<'_>> = siblings_owned
+        .iter()
+        .map(|(alias, directory, contract)| SiblingInput { alias, directory, contract: contract.as_ref() })
+        .collect();
+    let env_dir = environment_dir(&job.infra.root, job.environment, job.instance);
+    let dir = env_dir.join(workload_dir_name(&job.workload));
+    let outputs = match std::fs::read(env_dir.join("outputs.json")) {
+        Ok(bytes) => Some(Outputs::from_canonical_bytes(&bytes).map_err(|e| anyhow!("AIN311: {}: {e}", env_dir.join("outputs.json").display()))?),
+        Err(_) => None,
+    };
+    let previous = std::fs::read(dir.join("link.json")).ok().and_then(|b| LinkRecord::from_canonical_bytes(&b).ok());
+    let contract_sha256 = Sha256Digest::parse(&job.backend.plan.contract_sha256)
+        .ok_or_else(|| anyhow!("the backend plan's contractSha256 is not a digest"))?;
+    let input = link::LinkInput {
+        infrastructure: &job.infra.plan,
+        contract: &job.infra.contract,
+        artifact_sha256: job.infra.artifact_sha256,
+        environment: job.environment,
+        instance: job.instance,
+        workload: job.workload,
+        backend: BackendInput {
+            alias: job.alias,
+            plan: &job.backend.plan,
+            contract: &job.backend.contract,
+            contract_sha256,
+            lock_entry: job.backend.lock_entry.as_ref(),
+        },
+        siblings: &siblings,
+        outputs: outputs.as_ref(),
+        target: job.target,
+        approval: if job.plan_mode { Approval::PlanMode } else { Approval::Auto },
+        previous: previous.as_ref(),
+    };
+    let output = match link::link(&input) {
+        Ok(output) => output,
+        Err(errors) => {
+            print_diagnostics(&errors);
+            let mut codes: Vec<&str> = errors.iter().map(|e| e.code).collect();
+            codes.dedup();
+            return Err(failed(format!(
+                "infrastructure link failed: {} error{} ({})",
+                errors.len(),
+                if errors.len() == 1 { "" } else { "s" },
+                codes.join(", ")
+            )));
+        }
+    };
+    let mut warnings = output.warnings.clone();
+    if let Some(previous) = &previous {
+        warnings.extend(link::hand_edits(previous, &on_disk(&dir)));
+    }
+    let mut files = Vec::new();
+    if let Some(d) = &output.deployment {
+        files.push(("deployment.json", link::deployment_bytes(d)));
+    }
+    if let Some(d) = &output.delivery {
+        files.push(("delivery.json", link::delivery_bytes(d)));
+    }
+    if let Some(s) = &output.secrets {
+        files.push(("secrets.toml", link::secrets_bytes(s)));
+    }
+    if let Some(o) = &output.outputs {
+        files.push(("outputs.json", o.to_canonical_bytes()?));
+    }
+    files.push(("link.json", output.record.to_canonical_bytes()?));
+    Ok(Linked { dir, output, warnings, files })
+}
+
+/// Digests of the generated files present in `dir`.
+fn on_disk(dir: &Path) -> Generated {
+    let digest = |name: &str| std::fs::read(dir.join(name)).ok().map(|b| Sha256Digest::of(&b));
+    Generated {
+        deployment_sha256: digest("deployment.json"),
+        delivery_sha256: digest("delivery.json"),
+        secrets_sha256: digest("secrets.toml"),
+    }
+}
+
+/// Write every link's files (owner-only, staged then renamed, `link.json`
+/// of each workload last), then remove optional files a link no longer
+/// produces. A failed rename puts back what was already replaced.
+pub fn write_links(links: &[Linked]) -> Result<()> {
+    let paths: Vec<(PathBuf, &Vec<u8>)> =
+        links.iter().flat_map(|l| l.files.iter().map(|(name, bytes)| (l.dir.join(name), bytes))).collect();
+    let refs: Vec<(&Path, &Vec<u8>)> = paths.iter().map(|(p, b)| (p.as_path(), *b)).collect();
+    infra::write_private_files(&refs)?;
+    for l in links {
+        for name in ["delivery.json", "secrets.toml", "outputs.json"] {
+            let path = l.dir.join(name);
+            if !l.files.iter().any(|(n, _)| *n == name) && path.is_file() {
+                std::fs::remove_file(&path).with_context(|| format!("Remove stale {}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn print_diagnostics(diagnostics: &[LinkDiagnostic]) {
+    for d in diagnostics {
+        let severity = if d.severity == LinkSeverity::Error { "error" } else { "warning" };
+        match &d.subject {
+            Some(s) => eprintln!("{severity}[{}]: {s}: {}", d.code, d.message),
+            None => eprintln!("{severity}[{}]: {}", d.code, d.message),
+        }
+    }
+}
+
+fn diagnostics_json(diagnostics: &[LinkDiagnostic]) -> Value {
+    diagnostics
+        .iter()
+        .map(|d| json!({"code": d.code, "severity": if d.severity == LinkSeverity::Error { "error" } else { "warning" }, "subject": d.subject, "message": d.message}))
+        .collect()
+}
+
+/// `APP_*` names the link lists that the process environment does not set.
+pub fn unset_app_values(output: &LinkOutput) -> Vec<String> {
+    output.missing_app_values.iter().filter(|n| std::env::var_os(n).is_none()).cloned().collect()
+}
+
+// ---------------------------------------------------------------------------
+// axiom run (DC2-7, DC2-9)
+
+/// A development session for a backend that imports infrastructure:
+/// the infrastructure project built, the lock refreshed, the environment
+/// and workload chosen.
+pub struct DevSession {
+    pub import: BackendImport,
+    pub infra: InfraProject,
+    pub alias: String,
+    pub environment: String,
+}
+
+impl DevSession {
+    /// `named`: the environment named on the command line.
+    pub fn prepare(import: BackendImport, named: Option<&str>) -> Result<Self> {
+        let infra = load_infra(&import.infra_root, true)?;
+        let environment = select_environment(&infra.plan, named, "--environment")?;
+        if !is_emulated(&infra.plan, &environment) {
+            bail!(
+                "AIN112: `axiom run` links emulated environments only; `{environment}` is live, and linking a live environment is available in a later release"
+            );
+        }
+        let alias = backend_alias(&infra, &import.backend_root)?;
+        refresh_lock(&import)?;
+        Ok(Self { import, infra, alias, environment })
+    }
+
+    fn job<'a>(&'a self, backend: &'a BackendBuilt) -> LinkJob<'a> {
+        LinkJob {
+            infra: &self.infra,
+            backend,
+            alias: &self.alias,
+            environment: &self.environment,
+            instance: None,
+            workload: run_workload(&self.infra.plan, &self.alias),
+            target: TargetClass::Development,
+            plan_mode: false,
+        }
+    }
+
+    /// Link without writing and refuse what cannot start, before any
+    /// database is touched: link errors, an adapter the development host
+    /// lacks (`AIN362`, DC2-7), values the developer has not set, and
+    /// `INFRA_` values without outputs (`AIN311`, DC2-6).
+    pub fn check(&self, backend: &BackendBuilt) -> Result<()> {
+        let linked = link_job(&self.job(backend))?;
+        if let Some(deployment) = &linked.output.deployment {
+            check_providers(deployment)?;
+        }
+        self.values(&linked).map(drop)
+    }
+
+    /// Link with the plan the server runs, write the files, and set the
+    /// `INFRA_` values from the workload's `outputs.json`. Returns the
+    /// workload directory.
+    pub fn link(&self, backend: &BackendBuilt) -> Result<PathBuf> {
+        let linked = link_job(&self.job(backend))?;
+        let deployment = linked.output.deployment.as_ref().ok_or_else(|| anyhow!("the link wrote no deployment"))?;
+        check_providers(deployment)?;
+        let values = self.values(&linked)?;
+        print_diagnostics(&linked.warnings);
+        write_links(std::slice::from_ref(&linked))?;
+        for (name, value) in values {
+            std::env::set_var(name, value);
+        }
+        eprintln!(
+            "Linked {} for {} (workload {}): {}",
+            self.alias,
+            self.environment,
+            workload_dir_name(&self.job(backend).workload),
+            linked.dir.join("deployment.json").display()
+        );
+        Ok(linked.dir)
+    }
+
+    fn values(&self, linked: &Linked) -> Result<Vec<(String, String)>> {
+        let missing = unset_app_values(&linked.output);
+        if !missing.is_empty() {
+            return Err(failed(format!(
+                "Set these values in the environment before `axiom run` (the link names them in {}): {}",
+                linked.dir.join("link.json").display(),
+                missing.join(", ")
+            )));
+        }
+        let mut values = Vec::new();
+        let mut absent = BTreeSet::new();
+        for c in &linked.output.record.configuration {
+            let ConfigurationSource::Attribute(source) = &c.source else { continue };
+            let name = c.reference.strip_prefix("env:").unwrap_or(&c.reference).to_owned();
+            match linked.output.outputs.as_ref().and_then(|o| o.attribute(&source.resource, &source.attribute)) {
+                Some(value) => values.push((name, scalar(value))),
+                None => {
+                    absent.insert(format!("{} ({}.{})", c.resource, source.resource, source.attribute));
+                }
+            }
+        }
+        if !absent.is_empty() {
+            return Err(failed(format!(
+                "AIN311: no outputs for {} provide {}; run `axiom infra apply` for {}",
+                self.environment,
+                absent.into_iter().collect::<Vec<_>>().join(", "),
+                self.environment
+            )));
+        }
+        Ok(values)
+    }
+}
+
+fn scalar(value: &TypedValue) -> String {
+    match value {
+        TypedValue::String(s) | TypedValue::Int(s) | TypedValue::Enum(s) => s.clone(),
+        TypedValue::Bool(b) => b.to_string(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// DC2-7: every binding's provider must be one this host constructs.
+pub fn check_providers(deployment: &Deployment) -> Result<()> {
+    let missing: Vec<(&String, &String)> = deployment
+        .bindings
+        .iter()
+        .filter(|(_, b)| !DEVELOPMENT_HOST_PROVIDERS.contains(&b.provider.as_str()))
+        .map(|(name, b)| (name, &b.provider))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    for (name, provider) in &missing {
+        eprintln!("error[AIN362]: {name}: `{name}` needs the {provider} adapter, which this Axiom server does not include yet");
+    }
+    Err(failed(format!(
+        "AIN362: the backend cannot start: {}",
+        missing.iter().map(|(n, p)| format!("`{n}` needs the {p} adapter")).collect::<Vec<_>>().join(", ")
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// axiom server deployment (delegation)
+
+/// Options of `axiom server deployment` for a backend that imports infrastructure.
+pub struct ServerDeployment<'a> {
+    pub contract: &'a Path,
+    pub plan: &'a Path,
+    pub environment: Option<&'a str>,
+    pub target: LinkTarget,
+    pub json: bool,
+}
+
+/// If the backend that owns `contract` imports an infrastructure package,
+/// the import; otherwise `None` (the hand-written scaffold path).
+pub fn server_import(contract: &Path) -> Result<Option<BackendImport>> {
+    let Some(parent) = contract.parent() else { return Ok(None) };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    match owning_root(parent) {
+        Some(root) => backend_import(&root.canonicalize()?),
+        None => Ok(None),
+    }
+}
+
+/// `axiom server deployment` on a backend that imports infrastructure: link
+/// the backend as built (no builds) for the environment and write the
+/// workload's files. Prints where they were written.
+pub fn server_deployment(import: BackendImport, options: &ServerDeployment<'_>) -> Result<()> {
+    let infra = load_infra(&import.infra_root, false)?;
+    let environment = select_environment(&infra.plan, options.environment, "--environment")?;
+    if !is_emulated(&infra.plan, &environment) {
+        bail!("AIN112: `{environment}` is a live environment; linking a live environment is available in a later release");
+    }
+    let alias = backend_alias(&infra, &import.backend_root)?;
+    let backend = read_backend(&import.backend_root, &import.backend_root, options.contract, options.plan, Some(&import))?;
+    let job = LinkJob {
+        infra: &infra,
+        backend: &backend,
+        alias: &alias,
+        environment: &environment,
+        instance: None,
+        workload: run_workload(&infra.plan, &alias),
+        target: options.target.into(),
+        plan_mode: false,
+    };
+    let linked = link_job(&job)?;
+    write_links(std::slice::from_ref(&linked))?;
+    report(&[linked], options.json, false)
+}
+
+fn report(links: &[Linked], as_json: bool, dry_run: bool) -> Result<()> {
+    if as_json {
+        let items: Vec<Value> = links
+            .iter()
+            .map(|l| {
+                json!({
+                    "directory": l.dir,
+                    "environment": l.output.record.environment,
+                    "workload": l.output.record.workload,
+                    "files": if dry_run { Vec::new() } else { l.files.iter().map(|(n, _)| l.dir.join(n)).collect::<Vec<_>>() },
+                    "missingAppValues": unset_app_values(&l.output),
+                    "warnings": diagnostics_json(&l.warnings),
+                    "record": serde_json::to_value(&l.output.record).unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        println!("{}", json!({"dryRun": dry_run, "links": items}));
+        return Ok(());
+    }
+    for l in links {
+        print_diagnostics(&l.warnings);
+        let r = &l.output.record;
+        if dry_run {
+            println!("Link of {} for {} (dry run, nothing written):", r.workload, r.environment);
+            println!("  authority request: {}", r.authority_request.grants.iter().cloned().collect::<Vec<_>>().join(", "));
+            for b in &r.bindings {
+                println!("  {} → {}", b.resource, b.provider);
+            }
+        } else {
+            println!("Linked {} for {}:", r.workload, r.environment);
+            for (name, _) in &l.files {
+                println!("  {}", l.dir.join(name).display());
+            }
+        }
+        let missing = unset_app_values(&l.output);
+        if !missing.is_empty() {
+            println!("Values to supply in the environment: {}", missing.join(", "));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// axiom infra link / lock
+
+/// `axiom infra link`.
+pub async fn infra_link(
+    start: &Path,
+    environment: Option<&str>,
+    instance: Option<&str>,
+    workload: Option<&str>,
+    dry_run: bool,
+    target: LinkTarget,
+    as_json: bool,
+) -> Result<()> {
+    let root = owning_root(start).ok_or_else(|| anyhow!("AIN303: no AxiomDeps.toml at or above {}", start.display()))?;
+    let infra = load_infra(&root, !dry_run)?;
+    let environment = select_environment(&infra.plan, environment, "--env")?;
+    let emulated = is_emulated(&infra.plan, &environment);
+    if !emulated && !dry_run {
+        bail!("AIN112: `{environment}` is a live environment; linking a live environment is available in a later release (use --dry-run to see the derivation)");
+    }
+    // Workloads: the one named, else every declared one, else the implicit
+    // development workload of the single backend project.
+    let backends = projects_of_kind(&infra, "backend")?;
+    let mut selected: Vec<(String, Option<String>)> = Vec::new(); // (backend alias, declared id)
+    match workload {
+        Some(w) if w == IMPLICIT_DEV_WORKLOAD => match backends.as_slice() {
+            [(alias, _)] => selected.push((alias.clone(), None)),
+            _ => bail!("AIN306: the development workload `_dev` needs exactly one [projects.<alias>] backend; found {}", backends.len()),
+        },
+        Some(w) => {
+            let id = if w.starts_with("workload.") { w.to_owned() } else { format!("workload.{w}") };
+            let Some(found) = infra.plan.workloads.iter().find(|x| x.id == id) else {
+                let all: Vec<&str> = infra.plan.workloads.iter().map(|x| x.id.as_str()).collect();
+                bail!("AIN306: `{w}` is not a workload of {} (declared: {})", infra.plan.namespace, if all.is_empty() { "none".into() } else { all.join(", ") });
+            };
+            selected.push((found.backend.clone(), Some(found.id.clone())));
+        }
+        None if !infra.plan.workloads.is_empty() => {
+            for w in &infra.plan.workloads {
+                selected.push((w.backend.clone(), Some(w.id.clone())));
+            }
+        }
+        None => match backends.as_slice() {
+            [(alias, _)] if emulated => selected.push((alias.clone(), None)),
+            _ => bail!("AIN306: {} declares no workload; name one with --workload, or use `axiom run` in the backend", infra.plan.namespace),
+        },
+    }
+    // Development builds, one per backend.
+    let staging = tempfile::tempdir()?;
+    let mut built: BTreeMap<String, BackendBuilt> = BTreeMap::new();
+    for (alias, _) in &selected {
+        if built.contains_key(alias) {
+            continue;
+        }
+        let Some((_, dir)) = backends.iter().find(|(a, _)| a == alias) else {
+            bail!("AIN306: workload backend `{alias}` is not a [projects.<alias>] entry with kind = \"backend\"");
+        };
+        let import = backend_import(dir)?.filter(|i| i.infra_root == infra.root).ok_or_else(|| {
+            anyhow!("AIN301: backend `{alias}` ({}) does not import this infrastructure project as a package", dir.display())
+        })?;
+        let out = dry_run.then(|| staging.path().join(alias).join("backend.axiom"));
+        if !dry_run {
+            refresh_lock(&import)?;
+        }
+        built.insert(alias.clone(), build_backend(dir, &import, out.as_deref()).await?);
+    }
+    let mut links = Vec::new();
+    for (alias, declared) in &selected {
+        let job = LinkJob {
+            infra: &infra,
+            backend: &built[alias],
+            alias,
+            environment: &environment,
+            instance,
+            workload: match declared {
+                Some(id) => WorkloadSelector::Declared(id),
+                None => WorkloadSelector::ImplicitDev { backend_alias: alias },
+            },
+            target: target.into(),
+            plan_mode: dry_run && !emulated,
+        };
+        links.push(link_job(&job)?);
+    }
+    if !dry_run {
+        write_links(&links)?;
+    }
+    report(&links, as_json, dry_run)
+}
+
+/// `axiom infra lock`: pin every backend and database sibling's current
+/// artifact in `.axiom/AxiomProjects.lock`. Nothing is built.
+pub fn infra_lock(start: &Path, as_json: bool) -> Result<()> {
+    let root = owning_root(start).ok_or_else(|| anyhow!("AIN303: no AxiomDeps.toml at or above {}", start.display()))?;
+    let manifest = read_manifest(&root)?;
+    if manifest.contract_type.as_deref() != Some(INFRASTRUCTURE_CONTRACT_TYPE) {
+        bail!("{} is not an infrastructure project", root.display());
+    }
+    let mut projects = Vec::new();
+    for (alias, reference) in &manifest.projects {
+        let Some(kind) = LockedProjectKind::from_manifest(&reference.kind) else { continue };
+        let dir = root.join(&reference.path);
+        let found = read_manifest(&dir).ok().and_then(|m| m.contract_type);
+        if found.as_deref() != Some(reference.kind.as_str()) {
+            bail!("AIN303: {} is not a {} project", reference.path, reference.kind);
+        }
+        let relative_artifact = match kind {
+            LockedProjectKind::Backend => BACKEND_ARTIFACT,
+            LockedProjectKind::Database => DATABASE_ARTIFACT,
+        };
+        let artifact = dir.join(relative_artifact);
+        let bytes = std::fs::read(&artifact).map_err(|_| {
+            anyhow!("AIN302: project `{alias}` has no built artifact {}; build it first", artifact.display())
+        })?;
+        let (contract_sha256, server_plan_sha256) = match kind {
+            LockedProjectKind::Backend => {
+                let plan: ServerPlan = axiom_server::serve::read_json(&artifact.with_extension("server.json"), 16_777_216)?;
+                let contract = Sha256Digest::parse(&plan.contract_sha256).ok_or_else(|| anyhow!("invalid backend plan"))?;
+                (contract, Some(Sha256Digest::parse(&plan.sha256()?).ok_or_else(|| anyhow!("invalid backend plan"))?))
+            }
+            LockedProjectKind::Database => {
+                let loaded = super::database_dev::load(&artifact)?;
+                (Sha256Digest::parse(&loaded.compiled.contract.sha256()?).ok_or_else(|| anyhow!("invalid database contract"))?, None)
+            }
+        };
+        projects.push(LockedProject {
+            alias: alias.clone(),
+            kind,
+            artifact: format!("{}/{relative_artifact}", reference.path.trim_end_matches('/')),
+            artifact_sha256: Sha256Digest::of(&bytes),
+            contract_sha256,
+            server_plan_sha256,
+        });
+    }
+    projects.sort_by(|a, b| a.alias.cmp(&b.alias));
+    let lock = ProjectsLock { format: PROJECTS_LOCK_FORMAT.into(), projects };
+    let bytes = lock.to_canonical_bytes()?;
+    let path = root.join(PROJECTS_LOCK);
+    infra::write_private_files(&[(path.as_path(), &bytes)])?;
+    if as_json {
+        println!("{}", json!({"lock": path, "sha256": Sha256Digest::of(&bytes).to_hex(), "projects": lock.projects.len()}));
+    } else {
+        println!("Wrote {} ({} project{})", path.display(), lock.projects.len(), if lock.projects.len() == 1 { "" } else { "s" });
+    }
+    Ok(())
+}

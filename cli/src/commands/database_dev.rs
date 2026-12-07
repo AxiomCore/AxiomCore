@@ -1346,13 +1346,45 @@ pub async fn run_backend(
     port: u16,
     debug: bool,
 ) -> Result<()> {
+    run_backend_with(source, args, policy, variant, host, port, debug, None).await
+}
+/// [`run_backend`]; a backend that imports an infrastructure package runs
+/// from the link step's generated deployment instead (IF2 DC2-7, DC2-9):
+/// `environment` names the infrastructure environment (default: the single
+/// emulated one), the workload is the declared one that runs this backend or
+/// the implicit `_dev`, `env:INFRA_*` values come from the workload's
+/// `outputs.json` and `APP_*` values from the developer's environment. The
+/// link is checked before any database is touched.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_backend_with(
+    source: &Path,
+    args: &ConnectionArgs,
+    policy: &Policy,
+    variant: Option<&str>,
+    host: &str,
+    port: u16,
+    debug: bool,
+    environment: Option<&str>,
+) -> Result<()> {
     use axiom_lib::backend::*;
     let source = source.canonicalize()?;
     let root = owning_root(&source);
+    let session = match super::infra_link::backend_import(&root)? {
+        Some(import) => Some(super::infra_link::DevSession::prepare(import, environment)?),
+        None => None,
+    };
     let output = root.join(".axiom/contracts/backend.axiom");
     super::backend::build_to(&source, variant.unwrap_or("default"), None, None, &output).await?;
     let plan_path = output.with_extension("server.json");
     let mut plan: ServerPlan = serde_json::from_slice(&std::fs::read(&plan_path)?)?;
+    let source_dir = source.parent().unwrap_or(&root).to_path_buf();
+    if let Some(session) = &session {
+        let mut backend = super::infra_link::read_backend(&root, &source_dir, &output, &plan_path, Some(&session.import))?;
+        if plan.storage.values().any(|s| s.resource.is_some()) {
+            backend.plan.required_capabilities.insert(Capability::DatabasePersistence);
+        }
+        session.check(&backend)?;
+    }
     let mut endpoint_args = args.clone();
     endpoint_args.host = None;
     endpoint_args.port = None;
@@ -1434,11 +1466,13 @@ pub async fn run_backend(
             grants.insert(format!("{resource}.{operation}"));
         }
     }
-    if bindings.len() != plan.resources.len() {
+    if session.is_none() && bindings.len() != plan.resources.len() {
         bail!("automatic database development only binds declared storage resources; other providers need explicit deployment configuration");
     }
-    plan.required_capabilities
-        .insert(Capability::DatabasePersistence);
+    if session.is_none() || !plan.persistence.is_empty() {
+        plan.required_capabilities
+            .insert(Capability::DatabasePersistence);
+    }
     private_write(&plan_path, &serde_json::to_vec(&plan)?)?;
     let token_path = root.join(".axiom/database/development.key");
     let token = if token_path.exists() {
@@ -1469,6 +1503,47 @@ pub async fn run_backend(
         )]))?,
     )?;
     std::env::set_var("AXIOM_DATABASE_DEV_IDENTITIES", &registry);
+    if let Some(session) = &session {
+        // The plan the server runs (persistence and its capability added
+        // above) is the one the deployment pins (`planSha256`).
+        let mut backend = super::infra_link::read_backend(&root, &source_dir, &output, &plan_path, Some(&session.import))?;
+        backend.plan = plan.clone();
+        let dir = session.link(&backend)?;
+        let delivery = dir.join("delivery.json");
+        let secrets = match std::fs::read_to_string(dir.join("secrets.toml")) {
+            Ok(text) => {
+                let document = axiom_lib::secrets::SecretBindings::parse(&text)?;
+                let bindings = document
+                    .environments
+                    .get(&session.environment)
+                    .context("the generated secret bindings name another environment")?;
+                Some(std::sync::Arc::new(axiom_server::secret_runtime::RuntimeSecrets::from_bindings(
+                    &root, bindings, None,
+                )?))
+            }
+            Err(_) => None,
+        };
+        println!("Development API key: {token}");
+        println!("Backend: http://{host}:{port}");
+        let server = super::serve::load_host_with_resolver(
+            &output,
+            &plan_path,
+            &dir.join("deployment.json"),
+            None,
+            delivery.is_file().then_some(delivery.as_path()),
+            secrets,
+        )?;
+        let cancellation = axiom_server::invocation::InvocationCancellation::default();
+        let token = cancellation.clone();
+        tokio::spawn(async move {
+            axiom_server::development::shutdown_signal().await;
+            token.cancel();
+        });
+        axiom_server::development::real_session(server, format!("{host}:{port}").parse()?, debug)
+            .run(cancellation)
+            .await?;
+        return Ok(());
+    }
     let deployment = Deployment {
         format: DEPLOYMENT_FORMAT.into(),
         plan_sha256: plan.sha256()?,

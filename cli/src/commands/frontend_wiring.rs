@@ -177,7 +177,7 @@ fn load_project(root: &Path, selected: Option<(String, Option<String>)>) -> Resu
         plan.normalize();
         let digest = plan.sha256().map_err(|e| anyhow!("AIN303: {}: {e}", plan_path.display()))?;
         if outputs.environment == environment && outputs.instance == instance && outputs.plan_sha256 != digest {
-            bail!("AIN311: Outputs for {environment} are stale: they were applied from another plan; run `axiom infra apply`");
+            bail!("AIN311: Outputs for {environment} are stale: they were applied from another plan; applying an environment is not available yet, so bind the resource to values you supply");
         }
     }
     Ok(Project { contract, outputs, environment, instance })

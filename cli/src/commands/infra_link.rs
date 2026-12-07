@@ -25,7 +25,7 @@ use axiom_lib::infrastructure::link::{
     IMPLICIT_DEV_WORKLOAD,
 };
 use axiom_lib::infrastructure::outputs::Outputs;
-use axiom_lib::infrastructure::projects_lock::{LockedProject, LockedProjectKind, ProjectsLock};
+use axiom_lib::infrastructure::projects_lock::{LockedProject, LockedProjectKind, ProjectDigests, ProjectsLock};
 use axiom_lib::infrastructure::{InfrastructureContractIR, Mode, Plan, Sha256Digest, TypedValue, PROJECTS_LOCK_FORMAT};
 use axiom_lib::package::PackageKind;
 use axiom_lib::package_resolver::{read_package_lock, resolve_package_manifest, write_package_lock, LockedPackage};
@@ -662,10 +662,9 @@ impl DevSession {
         }
         if !absent.is_empty() {
             return Err(failed(format!(
-                "AIN311: no outputs for {} provide {}; run `axiom infra apply` for {}",
+                "AIN311: no outputs for {} provide {}; applying an environment is not available yet, so bind the resource to values you supply",
                 self.environment,
-                absent.into_iter().collect::<Vec<_>>().join(", "),
-                self.environment
+                absent.into_iter().collect::<Vec<_>>().join(", ")
             )));
         }
         Ok(values)
@@ -811,6 +810,10 @@ pub async fn infra_link(
     if !emulated && !dry_run {
         bail!("AIN112: `{environment}` is a live environment; linking a live environment is available in a later release (use --dry-run to see the derivation)");
     }
+    // The projects lock is optional here (a development link builds the
+    // siblings from source); when it exists, the link refuses siblings that
+    // differ from it (`AIN302`, part 50 §5.2).
+    let projects_lock = read_projects_lock(&infra)?;
     // Workloads: the one named, else every declared one, else the implicit
     // development workload of the single backend project.
     let backends = projects_of_kind(&infra, "backend")?;
@@ -859,6 +862,14 @@ pub async fn infra_link(
         }
         built.insert(alias.clone(), build_backend(dir, &import, out.as_deref()).await?);
     }
+    if let Some(lock) = &projects_lock {
+        let artifacts: BTreeMap<String, PathBuf> = if dry_run {
+            built.keys().map(|alias| (alias.clone(), staging.path().join(alias).join("backend.axiom"))).collect()
+        } else {
+            BTreeMap::new()
+        };
+        check_projects_lock(&infra, lock, &artifacts)?;
+    }
     let mut links = Vec::new();
     for (alias, declared) in &selected {
         let job = LinkJob {
@@ -882,6 +893,72 @@ pub async fn infra_link(
     report(&links, as_json, dry_run)
 }
 
+/// The projects-lock row of sibling `alias` (folder `dir`, manifest path
+/// `path`) from its built artifact. `artifact` overrides where the bytes
+/// are read (a `--dry-run` build into a staging folder); the row keeps the
+/// project's own artifact path.
+fn locked_project(dir: &Path, alias: &str, path: &str, kind: LockedProjectKind, artifact: Option<&Path>) -> Result<LockedProject> {
+    let relative_artifact = match kind {
+        LockedProjectKind::Backend => BACKEND_ARTIFACT,
+        LockedProjectKind::Database => DATABASE_ARTIFACT,
+    };
+    let artifact = artifact.map(Path::to_path_buf).unwrap_or_else(|| dir.join(relative_artifact));
+    let bytes = std::fs::read(&artifact)
+        .map_err(|_| anyhow!("AIN302: project `{alias}` has no built artifact {}; build it first", artifact.display()))?;
+    let (contract_sha256, server_plan_sha256) = match kind {
+        LockedProjectKind::Backend => {
+            let plan: ServerPlan = axiom_server::serve::read_json(&artifact.with_extension("server.json"), 16_777_216)?;
+            let contract = Sha256Digest::parse(&plan.contract_sha256).ok_or_else(|| anyhow!("invalid backend plan"))?;
+            (contract, Some(Sha256Digest::parse(&plan.sha256()?).ok_or_else(|| anyhow!("invalid backend plan"))?))
+        }
+        LockedProjectKind::Database => {
+            let loaded = super::database_dev::load(&artifact)?;
+            (Sha256Digest::parse(&loaded.compiled.contract.sha256()?).ok_or_else(|| anyhow!("invalid database contract"))?, None)
+        }
+    };
+    Ok(LockedProject {
+        alias: alias.to_owned(),
+        kind,
+        artifact: format!("{}/{relative_artifact}", path.trim_end_matches('/')),
+        artifact_sha256: Sha256Digest::of(&bytes),
+        contract_sha256,
+        server_plan_sha256,
+    })
+}
+
+/// The projects lock of the infrastructure project, if it has one. A lock
+/// that exists must be valid and must list exactly the manifest's backend and
+/// database projects (`check_against`), else `AIN302`.
+fn read_projects_lock(infra: &InfraProject) -> Result<Option<ProjectsLock>> {
+    let path = infra.root.join(PROJECTS_LOCK);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!("Read {}: {e}", path.display())),
+    };
+    let lock = ProjectsLock::from_canonical_bytes(&bytes)
+        .map_err(|e| failed(format!("AIN302: {} is not a valid projects lock ({}); run `axiom infra lock`", path.display(), e.message)))?;
+    lock.check_against(&infra.manifest.projects).map_err(|e| failed(e.to_string()))?;
+    Ok(Some(lock))
+}
+
+/// Part 50 §5.2: every backend and database sibling's artifact (the backend
+/// as just built) must equal its projects-lock row, else `AIN302`.
+fn check_projects_lock(infra: &InfraProject, lock: &ProjectsLock, built: &BTreeMap<String, PathBuf>) -> Result<()> {
+    for (alias, reference) in &infra.manifest.projects {
+        let Some(kind) = LockedProjectKind::from_manifest(&reference.kind) else { continue };
+        let dir = infra.root.join(&reference.path);
+        let found = locked_project(&dir, alias, &reference.path, kind, built.get(alias).map(PathBuf::as_path))?;
+        let digests = ProjectDigests {
+            artifact_sha256: found.artifact_sha256,
+            contract_sha256: found.contract_sha256,
+            server_plan_sha256: found.server_plan_sha256,
+        };
+        lock.check_project(alias, &digests).map_err(|e| failed(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// `axiom infra lock`: pin every backend and database sibling's current
 /// artifact in `.axiom/AxiomProjects.lock`. Nothing is built.
 pub fn infra_lock(start: &Path, as_json: bool) -> Result<()> {
@@ -898,33 +975,7 @@ pub fn infra_lock(start: &Path, as_json: bool) -> Result<()> {
         if found.as_deref() != Some(reference.kind.as_str()) {
             bail!("AIN303: {} is not a {} project", reference.path, reference.kind);
         }
-        let relative_artifact = match kind {
-            LockedProjectKind::Backend => BACKEND_ARTIFACT,
-            LockedProjectKind::Database => DATABASE_ARTIFACT,
-        };
-        let artifact = dir.join(relative_artifact);
-        let bytes = std::fs::read(&artifact).map_err(|_| {
-            anyhow!("AIN302: project `{alias}` has no built artifact {}; build it first", artifact.display())
-        })?;
-        let (contract_sha256, server_plan_sha256) = match kind {
-            LockedProjectKind::Backend => {
-                let plan: ServerPlan = axiom_server::serve::read_json(&artifact.with_extension("server.json"), 16_777_216)?;
-                let contract = Sha256Digest::parse(&plan.contract_sha256).ok_or_else(|| anyhow!("invalid backend plan"))?;
-                (contract, Some(Sha256Digest::parse(&plan.sha256()?).ok_or_else(|| anyhow!("invalid backend plan"))?))
-            }
-            LockedProjectKind::Database => {
-                let loaded = super::database_dev::load(&artifact)?;
-                (Sha256Digest::parse(&loaded.compiled.contract.sha256()?).ok_or_else(|| anyhow!("invalid database contract"))?, None)
-            }
-        };
-        projects.push(LockedProject {
-            alias: alias.clone(),
-            kind,
-            artifact: format!("{}/{relative_artifact}", reference.path.trim_end_matches('/')),
-            artifact_sha256: Sha256Digest::of(&bytes),
-            contract_sha256,
-            server_plan_sha256,
-        });
+        projects.push(locked_project(&dir, alias, &reference.path, kind, None)?);
     }
     projects.sort_by(|a, b| a.alias.cmp(&b.alias));
     let lock = ProjectsLock { format: PROJECTS_LOCK_FORMAT.into(), projects };

@@ -1513,32 +1513,15 @@ pub async fn run_backend_with(
         let secrets = match std::fs::read_to_string(dir.join("secrets.toml")) {
             Ok(text) => {
                 let document = axiom_lib::secrets::SecretBindings::parse(&text)?;
-                let mut bindings = document
+                // The generated profile lists every configuration reference
+                // of the deployment as an environment source (the server
+                // resolves them through the profile only).
+                let bindings = document
                     .environments
                     .get(&session.environment)
-                    .context("the generated secret bindings name another environment")?
-                    .clone();
-                // With a secrets profile, the server resolves every
-                // configuration reference through the profile only. The
-                // generated profile lists secrets; the deployment's other
-                // references (APP_*, INFRA_*, the development database
-                // bindings and API-key registry, all set or checked above)
-                // are read from this process's environment.
-                let deployment: Deployment = serde_json::from_slice(&std::fs::read(dir.join("deployment.json"))?)?;
-                let requirements = target_requirements(&backend.contract, &plan, Some(&deployment), None)?;
-                for reference in &requirements.configuration_references {
-                    let key = match axiom_lib::secrets::RuntimeReference::parse(reference) {
-                        Ok(axiom_lib::secrets::RuntimeReference::Configuration(key))
-                        | Ok(axiom_lib::secrets::RuntimeReference::Environment(key)) => key.to_owned(),
-                        _ => continue,
-                    };
-                    bindings
-                        .configuration
-                        .entry(key.clone())
-                        .or_insert(axiom_lib::secrets::SecretSource::Environment { key });
-                }
+                    .context("the generated secret bindings name another environment")?;
                 Some(std::sync::Arc::new(axiom_server::secret_runtime::RuntimeSecrets::from_bindings(
-                    &root, &bindings, None,
+                    &root, bindings, None,
                 )?))
             }
             Err(_) => None,

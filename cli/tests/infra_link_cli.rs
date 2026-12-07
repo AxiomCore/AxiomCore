@@ -326,19 +326,27 @@ fn infra_lock_pins_built_siblings_owner_only() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("database"), "{}", text(&out));
 }
 
+impl Shop {
+    /// shop-full with only the backend sibling (no database project).
+    fn backend_only() -> Shop {
+        let shop = Shop::shop_full();
+        std::fs::write(
+            shop.infra().join("AxiomDeps.toml"),
+            "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[projects.backend]\npath = \"../backend\"\nkind = \"backend\"\n",
+        )
+        .unwrap();
+        let source = fixture("infrastructure/imports/valid/shop-full/main.acore")
+            .replace("sqlDatabase main(project: \"database\", engine: SqlEngine.postgres17)\n", "")
+            .replace("  override sqlDatabase SqlDatabases.main(size: SqlSize.small, highAvailability: true)\n", "");
+        std::fs::write(shop.infra().join("main.acore"), source).unwrap();
+        shop
+    }
+}
+
 #[test]
 fn infra_lock_writes_the_backend_row() {
     // An infrastructure project with only the backend sibling.
-    let shop = Shop::shop_full();
-    std::fs::write(
-        shop.infra().join("AxiomDeps.toml"),
-        "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[projects.backend]\npath = \"../backend\"\nkind = \"backend\"\n",
-    )
-    .unwrap();
-    let source = fixture("infrastructure/imports/valid/shop-full/main.acore")
-        .replace("sqlDatabase main(project: \"database\", engine: SqlEngine.postgres17)\n", "")
-        .replace("  override sqlDatabase SqlDatabases.main(size: SqlSize.small, highAvailability: true)\n", "");
-    std::fs::write(shop.infra().join("main.acore"), source).unwrap();
+    let shop = Shop::backend_only();
     let linked = shop.link(&[]);
     assert!(linked.status.success(), "{}", text(&linked));
     let out = axiom(&shop.infra(), &["infra", "lock", "--json"], &[]);
@@ -351,6 +359,74 @@ fn infra_lock_writes_the_backend_row() {
     let again = std::fs::read(&lock).unwrap();
     assert!(axiom(&shop.infra(), &["infra", "lock"], &[]).status.success());
     assert_eq!(std::fs::read(&lock).unwrap(), again, "lock is not deterministic");
+}
+
+#[test]
+fn link_without_a_projects_lock_builds_from_source() {
+    // Part 50 §5.2: a development link builds the siblings from source, so
+    // a missing projects lock is not an error.
+    let shop = Shop::backend_only();
+    assert!(!shop.infra().join(".axiom/AxiomProjects.lock").exists());
+    let out = shop.link(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = shop.link(&["--dry-run"]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
+fn link_refuses_siblings_that_differ_from_the_projects_lock() {
+    let shop = Shop::backend_only();
+    assert!(shop.link(&[]).status.success());
+    assert!(axiom(&shop.infra(), &["infra", "lock"], &[]).status.success());
+    // Unchanged siblings: the link and its dry run pass the lock.
+    let out = shop.link(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = shop.link(&["--dry-run"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let linked = tree(&shop.generated());
+
+    // The backend changes after the lock: AIN302, and no link file changes.
+    let main = shop.backend().join("main.acore");
+    let source = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(&main, source.replace("model Ack { ok: Bool }", "model Ack { ok: Bool }\nmodel Note { text: String }")).unwrap();
+    for args in [&[][..], &["--dry-run"][..]] {
+        let out = shop.link(args);
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("AIN302") && err.contains("project `backend` changed") && err.contains("axiom infra lock"), "{args:?}: {}", text(&out));
+    }
+    assert_eq!(tree(&shop.generated()), linked, "a refused link wrote files");
+
+    // Locking again accepts the new backend.
+    assert!(axiom(&shop.infra(), &["infra", "lock"], &[]).status.success());
+    let out = shop.link(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
+fn link_refuses_a_projects_lock_that_does_not_match_the_manifest() {
+    let shop = Shop::backend_only();
+    assert!(shop.link(&[]).status.success());
+    assert!(axiom(&shop.infra(), &["infra", "lock"], &[]).status.success());
+    let lock = shop.infra().join(".axiom/AxiomProjects.lock");
+    // A row for a project the manifest no longer declares.
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&lock).unwrap()).unwrap();
+    let mut extra = v["projects"][0].clone();
+    extra["alias"] = "zzz".into();
+    extra["artifact"] = "../zzz/.axiom/contracts/backend.axiom".into();
+    v["projects"].as_array_mut().unwrap().push(extra);
+    // Compact, sorted keys: still canonical (JCS) bytes.
+    std::fs::write(&lock, serde_json::to_vec(&v).unwrap()).unwrap();
+    let out = shop.link(&[]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("AIN302") && err.contains("zzz"), "{}", text(&out));
+
+    // Bytes that are not a projects lock.
+    std::fs::write(&lock, b"{}").unwrap();
+    let out = shop.link(&[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN302"), "{}", text(&out));
 }
 
 // ---------------------------------------------------- server deployment

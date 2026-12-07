@@ -218,7 +218,9 @@ See [Database contracts](/database/contracts) and
 ## Infrastructure diagnostics (`AIN`)
 
 The infrastructure compiler (`axiom infra check`, `axiom infra build`), the
-infrastructure package reader and the editor print these codes. All are
+infrastructure package reader, the backend compiler for infrastructure imports,
+the link step (`axiom infra link`, `axiom run`, `axiom server deployment`) and
+the editor print these codes. All are
 errors except where the severity column says otherwise. Every independent
 error in a project is reported in one run. Text in `{braces}` is replaced with
 the actual name or value. See [Infrastructure](/infrastructure).
@@ -243,7 +245,7 @@ codes are stable.
 | `AIN111` | `{keyword}` is not allowed in `{context}` | error | Move the declaration, for example out of an environment or kind body. |
 | `AIN112` | `{keyword, argument or member}` is available in a later release | error | Remove it. See [Limits and availability](/infrastructure/limits#recognised-but-not-available-yet). |
 | `AIN113` | Missing declaration name: `{keyword}` needs a name, as in `{keyword} example(...)`; or Unexpected declaration name `{name}`: `{keyword}` takes no name | error | Add or remove the name after the keyword. |
-| `AIN114` | Duplicate declaration `{name}` (first declared at `{location}`), or Duplicate setting `{setting}` (first declared at line `{line}`) | error | Rename or remove one. |
+| `AIN114` | Duplicate declaration `{name}` (first declared at `{location}`), or Duplicate setting `{setting}` (first declared at line `{line}`). Also a second `workload` with one name, a second `bind(resource:)` for one name in a workload, and a second `use infrastructure` with one alias. | error | Rename or remove one. |
 | `AIN115` | `project` is missing, duplicated or malformed, or `module` is duplicated: `{detail}` | error | Declare one `project(id:, version:)` in the entry file and at most one `module` per file. |
 | `AIN120` | Positional argument; write `name: value` | error | Name the argument. |
 | `AIN121` | Unknown argument `{arg}` on `{keyword}`; did you mean `{suggestion}`? | error | Use the suggested argument. |
@@ -281,7 +283,7 @@ codes are stable.
 | `AIN184` | Invalid kind parameter `{name}`: `{reason}` (reserved name, type or default) | error | See [parameter types](/infrastructure/composite-kinds#parameter-types). |
 | `AIN185` | Unknown kind `{Kind}`; did you mean `{suggestion}`? | error | Define the kind in this project. |
 | `AIN186` | `Args` used outside a kind body, or `Args.{x}` names no parameter of `{Kind}` | error | Use `Args` only inside a body, with a declared parameter. |
-| `AIN187` | Kind hygiene: project reference `{ref}` or `options:` inside the body of `{Kind}`; pass it as a parameter or use an override (also: Unresolved reference `{ref}` (the body of `{Kind}` declares no `{name}` there)) | error | Pass the value as a parameter, or override the inner resource. |
+| `AIN187` | Kind hygiene: project reference `{ref}` or `options:` inside the body of `{Kind}`; pass it as a parameter or use an override (also: Unresolved reference `{ref}` (the body of `{Kind}` declares no `{name}` there); imported kind `{Kind}` inside a kind body). As a warning: kind `{Kind}` is not shared in the contract, because its body holds a URL or instantiates a kind that is not shared. | error, or warning when a kind is not shared | Pass the value as a parameter, or override the inner resource. A kind that is not shared still works in its own project. See [Shared kinds](/infrastructure/cross-project#shared-kinds). |
 
 ### Providers and environments
 
@@ -306,7 +308,7 @@ codes are stable.
 | `AIN245` | Explicit name `{name}` is invalid for `{provider resource}`, collides with another environment in the same account, or is refused for this provider (Cloud KMS keys) | error | Remove `name:` or include `Environment.name` in it. |
 | `AIN281` | Data-bearing `{kind}` `{resource}` has effective `removal: destroy` in protected environment `{env}` | warning | Use `retain` or `protect` if the data matters. |
 | `AIN282` | Queue `{q}` in `{env}`: `deadLetter.retention` `{d}` must be at least the queue's `retention` `{r}` and at most 14d | error | Raise `deadLetter.retention` or lower the queue's `retention`. |
-| `AIN305` | `sqlDatabase(project: "{alias}")`: unknown alias, or alias is not kind database | error | Declare `[projects.{alias}]` with `kind = "database"`. |
+| `AIN305` | `sqlDatabase(project: "{alias}")`: unknown alias, or alias is not kind database. At link time: engine family differs from the database contract (`{engine}` vs `{engine}`) | error | Declare `[projects.{alias}]` with `kind = "database"`, and use an engine of the database project's family. |
 
 ### Values and outputs
 
@@ -317,6 +319,80 @@ codes are stable.
 | `AIN262` | Interpolation placeholder `{p}` must be a reference with an attribute | error | Write `{Buckets.uploads.name}`, not `{Buckets.uploads}`. |
 | `AIN263` | Dependency cycle: `{cycle}` | error | Remove one reference from the cycle. |
 | `AIN264` | Secret reference or sensitive attribute `{ref}` used as a value or output | error | Secrets never become values. Remove the reference. |
+
+### Workloads and cross-project imports
+
+These come from `axiom infra check` and `axiom infra build`. See
+[Cross-project imports](/infrastructure/cross-project) and
+[Link and run](/infrastructure/link).
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN227` | `{Alias}` has no environment `{env}` (and no instance or `importing` mapping covers it) | error | Declare the same environments in both projects, or stop reading the import's resources. |
+| `AIN265` | Cross-project resource `{ref}` used in a mutating position (`override`), or (`bind(to:)`); bind it through the backend's own `use infrastructure` import | error | An imported resource is read-only. Override or bind a resource this project owns. |
+| `AIN301` | `{package}` is not an infrastructure package in AxiomDeps.toml (a path is not accepted)`{detail}`: declare it under [packages]; its kind is not `infrastructure`; it is already imported under another alias; there is no .axiom/AxiomPackages.lock; it has no entry in the package lock; the locked package file is not readable; the package does not match its lock entry | error | Declare the package with `kind = "infrastructure"`, build the imported project, then run `axiom packages resolve`. |
+| `AIN306` | `workload(backend: "{alias}")`: unknown alias; declare [projects.`{alias}`] with kind = "backend" in AxiomDeps.toml, or alias is not kind backend (it is `{kind}`) | error | Point `backend:` at a `[projects]` entry with `kind = "backend"`. |
+
+### Backend imports
+
+The backend compiler (`axiom check`, `axiom build`, `axiom run`) prints these
+for `use infrastructure`, `resource x(from:)` and `secret x(from:)`. See
+[Use infrastructure in a backend](/infrastructure/backend-import).
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN301` | `{alias}` is not an infrastructure package in AxiomDeps.toml (a path is not accepted)`{detail}`, also when the lock is missing or stale or the artifact is outside an infrastructure project's `.axiom/contracts/`. When running, also: the backend imports `{n}` infrastructure packages; a backend links one infrastructure project | error | Declare `[packages.<alias>]` with `kind = "infrastructure"`, import it by that alias, and run `axiom packages resolve`. |
+| `AIN304` | `{Alias}.{Namespace}` exports no `{kind}` `{name}`; did you mean `{suggestion}`? | error | Name a resource the imported project declares, as `Alias.<Namespace>.<name>`. |
+| `AIN320` | The operations of an infrastructure resource come from its interface; `{resource}` must not have a block | error | Remove the block. |
+| `AIN321` | `{kind}` `{resource}` needs `{argument}`: Models.`<T>` (missing, extra, or not a model) | error | Queues and topics need `payload: Models.<T>`, collections need `item: Models.<T>`; other kinds take none. |
+| `AIN322` | `{kind}` has no standard interface; use the storage mapping (SQL database), or use `secret x(from:)` (secret) | error | Bind a SQL database through `storage`; import a secret with `secret x(from:)`. |
+| `AIN323` | `{interface}` has no operation `{operation}` (`{operations}`) | error | Call one of the listed operations. |
+| `AIN326` | Interface failure `{code}` collides with a backend failure of a different declaration | error | Rename the backend failure or give it the interface failure's declaration. |
+| `AIN327` | Collection item model `{model}` lacks field `{field}` or has the wrong type (`{type}`) | error | Add the field: `String` for `key` and `sort`, `DateTime` for `expiry`. |
+| `AIN329` | Imported resource `{resource}` is never used | warning, editor only | Call the resource from an action, or remove it. The CLI drops it silently. |
+| `AIN330` | Integration `{integration}` needs the provider-neutral integration change; bind a separate hand-written resource | error | Use a hand-written resource for `multipart` or `serverCache`. |
+| `AIN340` | `secret {secret}(from:)` names `{reference}`, which is not a secret | error | Name an export under `Alias.Secrets`. |
+| `AIN341` | `{export}` has purpose `{purpose}`; this declaration says `{declared}` | error | Remove `purpose:` to take the export's purpose, or make it match. |
+
+A second `use infrastructure` with one alias in a backend is `AXB006`, and so
+is any argument other than `payload:` or `item:` on a `from:` resource.
+
+### Link step
+
+`axiom infra link`, `axiom run` and `axiom server deployment` print these for a
+backend that imports infrastructure. A link with any error writes nothing. The
+text form is `error[{code}]: {subject}: {message}`. See
+[Link and run](/infrastructure/link).
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN112` | `{environment}` is a live environment; linking a live environment is available in a later release | error | Link an emulated environment, or add `--dry-run` to `axiom infra link`. |
+| `AIN302` | The infrastructure contract is not locked for backend `{alias}`, or changed since backend `{alias}` locked it; The infrastructure plan was built from another contract. Also: `--dry-run` links what is already built, and the package or lock entry is missing or older than the project; and (`axiom infra lock`) project `{alias}` has no built artifact | error | Run `axiom infra link` or `axiom run` once (they refresh the lock), or `axiom packages resolve` in the backend. For `axiom infra lock`, build the sibling first. |
+| `AIN303` | The infrastructure project, the backend or a database project does not compile; `{path}` is not a `{kind}` project; project `{alias}` does not exist; the backend has no main.acore and no built contract; no AxiomDeps.toml at or above `{dir}` | error | Fix the named project, or the `[projects]` path. |
+| `AIN304` | `{namespace}` exports no `{kind}` `{name}`; rebuild the backend against the current infrastructure contract | error | Rebuild the backend. |
+| `AIN305` | `sqlDatabase(project: "{alias}")`: engine family differs from the database contract | error | Use the database project's engine family. |
+| `AIN306` | `{workload}` is not a workload of `{namespace}`; `{workload}` runs backend `{a}`, not `{b}`; the development workload needs exactly one backend; `{namespace}` declares no workload; the backend has no [projects.`<alias>`] entry with kind = "backend"; `{env}` is a live environment; declare a workload for backend `{alias}` | error | Declare the workload or the `[projects]` entry, or name the workload with `--workload`. |
+| `AIN310` | Environment `{env}` is not declared (declared: `{list}`); declares no emulated environment; declares several emulated environments; has no instances | error | Name a declared environment with `--env`, or declare one emulated environment. |
+| `AIN311` | No outputs for `{env}` provide `{values}`; outputs are stale or for another environment | error | Outputs come from applying an environment, which is not available yet. Bind the resource to values you supply instead. |
+| `AIN312` | Output attribute `{resource}.{attribute}` needed by adapter `{binding}` is absent | error | The environment's outputs lack a value an adapter needs. |
+| `AIN324` | `{name}` does not fit `{target}`: `{kind}` has no standard interface; it is already an interface resource; it declares its own configuration; `{name}.{op}` does not fit: no such operation, effect, input type, output type or failure differs | error | Make the backend resource's operations match the interface, or declare it with `from:`. |
+| `AIN325` | `bind(resource: "{name}")` names no backend resource; the resource is imported with from: and cannot also be bound; `bind(to:)` names `{to}`, which is not in the plan; the resource has no storage mapping, so the development database cannot serve it; the resource has no binding and no default provider | error | Fix the `bind`, or add one for the resource. |
+| `AIN328` | `{interface}` is not implemented by `{export}` | error | Rebuild both projects. |
+| `AIN330` | Integration `{integration}` on `{name}` needs the provider-neutral integration change; bind a separate hand-written resource | error | As for the backend code above. |
+| `AIN333` | Grant on `{target}` needs a resource-side policy on a resource owned by another project; bind a resource this project owns | error | Bind a resource this project owns. |
+| `AIN340`, `AIN341` | As for the backend codes above, checked again against the contract the backend is linked with | error | Rebuild the backend. |
+| `AIN343` | Secret source for `{name}` is not allowed on host hosted; or a `credential` configuration value is not allowed on host hosted | error | Hosted targets cannot read an imported secret yet. |
+| `AIN350` | `{env}` is a live environment: its authority needs an approved change set | error | Link an emulated environment. |
+| `AIN360` | Workload `{id}`: runtime `{runtime}` is available in a later release | error | Use `WorkloadRuntime.container`. |
+| `AIN361` | Workload `{workload}`: the host cannot honour `{requirement}` | error | Remove the capability or binding the target cannot run. |
+| `AIN362` | Binding `{name}` → `{kind}` `{id}` on `{provider}`: there is no adapter, a cache needs an emulator this development host does not run, or a GCP collection has no emulator. When starting: `{name}` needs the `{provider}` adapter, which this Axiom server does not include yet | error | The development host serves storage and `app` bindings only. Remove the call or use a hand-written resource. |
+| `AIN372` | Hosted backend uses `{name}` (`{kind}` `{id}`), which needs egress the hosted platform does not allow yet | error | Use the `development` or `local-postgres` target. |
+| `AIN382` | `{n}` configuration values (`{bytes}` bytes of names) exceed the hosted limit | error | Bind fewer values for the hosted target. |
+| `AIN384` | Generated file `{file}` was edited by hand; the edit was discarded | warning | Do not edit generated files. |
+| `AIN385` | The backend plan has guards but no authentication source is available for `{workload}` in `{env}` | error | Sign an issuer in the backend contract. |
+| `AIN386` | Policy `{policy}` (or the admission of action `{action}`) needs coordination and no coordination store is bound to `{workload}` | error | A shared coordination store is not available yet. |
+| `AXINFRA_LINK_NAME_ESCAPED` | The configuration name for `{resource}` key `{key}` is `{name}` | warning | No action needed: the escaped name is used. |
+| `AXINFRA_LINK_INTERNAL` | Internal: the inputs are inconsistent | error | Rebuild both projects. Report it if it stays. |
 
 ## Other diagnostic code families
 

@@ -23,12 +23,13 @@ targets = ["server"]
 | --- | --- | --- |
 | `type` | yes | Must be `"infrastructure"`. A missing manifest or another type is `AIN104` for the infrastructure compiler. |
 | `targets` | yes | Must be exactly `["server"]`. |
-| `[projects.<alias>]` | no | Sibling projects that resources refer to. See below. |
+| `[projects.<alias>]` | no | Sibling projects that resources and workloads refer to. See below. |
+| `[packages.<alias>]` | no | Infrastructure packages this project imports. See below. |
 
 ## The `projects` table
 
 A `sqlDatabase` resource names the database project it provisions by an alias
-declared here.
+declared here, and a `workload` names the backend project it runs.
 
 ```toml title="infra/AxiomDeps.toml"
 type = "infrastructure"
@@ -49,13 +50,42 @@ sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
 | `path` | A relative, portable, normal directory path. Absolute paths, drive letters and characters such as `\`, `:`, `*`, `?` and `"` are refused. |
 | `kind` | One of `backend`, `database` or `frontend`. |
 
-The table is checked for its shape only. The compiler does not open the
-sibling project, so a `path` that does not exist is not reported yet. A
-`sqlDatabase(project:)` alias that is not declared, or whose `kind` is not
-`database`, is `AIN305`.
+The compiler checks the table for its shape only and does not open the sibling
+project. A `sqlDatabase(project:)` alias that is not declared, or whose `kind`
+is not `database`, is `AIN305`. A `workload(backend:)` alias that is not
+declared, or whose `kind` is not `backend`, is `AIN306`. The link step opens
+the siblings: a `path` that does not exist, or whose manifest has another
+`type`, is `AIN303` there.
 
 The `projects` table is allowed only in an infrastructure manifest. In any
 other manifest type it is `AIN131`.
+
+## The `packages` table
+
+An infrastructure project can import another infrastructure project's contract
+package:
+
+```toml title="service/AxiomDeps.toml"
+[packages.platform]
+artifact = "../platform/.axiom/contracts/platform.axiom"
+name = "acme.platform"
+kind = "infrastructure"
+version = "1.0.0"
+```
+
+| Rule | Code |
+| --- | --- |
+| `kind` is `"infrastructure"`. Other package kinds are refused. | `AIN131` |
+| The alias is not also a `[projects]` alias. | `AIN131` |
+| The artifact is a `.axiom` file in the `.axiom/contracts/` folder of an infrastructure project, and matches the package lock. | `AIN301` |
+
+Write the lock with `axiom packages resolve`. See
+[Cross-project imports](/infrastructure/cross-project).
+
+Backend manifests can declare infrastructure packages too; see
+[Use infrastructure in a backend](/infrastructure/backend-import). In frontend
+and database manifests, a `[packages.<alias>]` entry with
+`kind = "infrastructure"` is `AIN112`.
 
 ## Keys an infrastructure manifest refuses
 
@@ -67,11 +97,6 @@ Each of these is `AIN131` with the key named in the message:
 | `contracts`, `audiences`, `extensions` | These belong to application projects. |
 | dependency environments, dependency registries, dependency policy | Infrastructure projects do not resolve application dependencies. |
 | `[auth]` | Authentication is configured in the backend. |
-
-Any `[packages.<alias>]` entry is refused with `AIN112`: infrastructure
-packages cannot be consumed yet. A `[packages.<alias>]` entry with
-`kind = "infrastructure"` is also refused with `AIN112` in backend, frontend
-and database manifests.
 
 ## Entry file and imports
 

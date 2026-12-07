@@ -8,7 +8,9 @@ This page lists every declaration an infrastructure project can use today,
 with its arguments, defaults, ranges and the diagnostics it can raise.
 Environments and overrides have their own page:
 [Environments and overrides](/infrastructure/environments). Composite kinds are
-on [Composite kinds](/infrastructure/composite-kinds).
+on [Composite kinds](/infrastructure/composite-kinds). Workloads and `bind` are
+on [Link and run](/infrastructure/link), and `use infrastructure` on
+[Cross-project imports](/infrastructure/cross-project).
 
 <StatusNote status="experimental" title="Experimental">
 The declarations on this page are Experimental. The compiler checks and builds
@@ -103,6 +105,8 @@ An interpolation whose placeholders are all known, such as
 | `project(id: "shop.infra", version: "1.0.0")` | entry file, once | Missing, repeated or malformed is `AIN115`. `id` is the package name. |
 | `module shop.infra` | any file, at most once | Optional. |
 | `import "path.acore"` | any file | See [Manifest](/infrastructure/manifest#entry-file-and-imports). |
+| `use infrastructure Alias from "alias"` | any file, top level | Imports an infrastructure package declared in the manifest. See [Cross-project imports](/infrastructure/cross-project). |
+| `workload name(...) { bind(...) }` | top level | See [Declare a workload](/infrastructure/link#declare-a-workload). |
 
 ## `provider`
 
@@ -316,10 +320,9 @@ output region(value: Parameters.region)
 
 | Argument | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `value` | an attribute, a known `String`, `Int32` or `Bool`, a `Parameters.x`, or an interpolation | yes | A resource reference without an attribute is `AIN261`; a secret reference is `AIN264`. |
+| `value` | an attribute, a known `String`, `Int32` or `Bool`, a `Parameters.x`, an imported `Alias.Outputs.x`, or an interpolation | yes | A resource reference without an attribute is `AIN261`; a secret reference is `AIN264`. |
 | `description` | `String`, at most 512 bytes | no | |
-
-`public:` is refused with `AIN112`.
+| `public` | `Bool` | no | `true` marks the output as safe to give to frontends. The contract records it. See [Public outputs](/infrastructure/cross-project#public-outputs). |
 
 ## Enumerations
 
@@ -341,6 +344,8 @@ nearest member suggested.
 | `Gcp.Storage.StorageClass` | `standard`, `nearline`, `coldline`, `archive` |
 | `Gcp.CloudSql.Edition` | `enterprise`, `enterprisePlus` |
 | `Gcp.Kms.Protection` | `software`, `hsm` |
+| `WorkloadRuntime` | `container` (`function` and `worker` are `AIN112`) |
+| `Ingress` | `none`, `internal`, `public` |
 
 Other `ProviderKind` members are recognised and refused with `AIN112`.
 
@@ -368,4 +373,5 @@ For an exact instance type, set provider options on the database:
 
 - [Environments and overrides](/infrastructure/environments)
 - [Composite kinds](/infrastructure/composite-kinds)
+- [Link and run](/infrastructure/link)
 - [Error codes](/reference/error-codes#infrastructure-diagnostics-ain)

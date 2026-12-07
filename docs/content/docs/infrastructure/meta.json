@@ -6,6 +6,9 @@
     "declarations",
     "composite-kinds",
     "environments",
+    "cross-project",
+    "backend-import",
+    "link",
     "cli",
     "limits"
   ]

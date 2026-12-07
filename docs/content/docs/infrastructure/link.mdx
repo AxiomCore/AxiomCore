@@ -1,0 +1,370 @@
+---
+title: Link and run
+description: Declare workloads and bindings, generate a backend's deployment files for an emulated environment with the link step, and run the backend with axiom run.
+pageType: guide
+---
+
+The link step joins three things: an infrastructure project, a backend that
+imports it, and one environment. It decides which infrastructure resource
+serves each backend resource, then writes the files a backend host needs:
+`deployment.json`, `link.json` and, when they apply, `secrets.toml`,
+`delivery.json` and `outputs.json`. `axiom infra link` runs it on its own;
+`axiom run` and `axiom server deployment` run it for a backend that imports
+infrastructure.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Workloads, `bind` and the link step are Experimental and are not in any
+released Axiom CLI yet. Only emulated environments are linked. Generated file
+contents and messages can change between releases.
+</StatusNote>
+
+```mermaid title="Inputs and outputs of the link step"
+flowchart LR
+  I[infrastructure plan and contract] --> L[link step]
+  B[backend contract and server plan] --> L
+  K[backend package lock entry] --> L
+  D[database projects] --> L
+  L --> P[deployment.json]
+  L --> R[link.json]
+  L --> S[secrets.toml]
+  L --> Q[delivery.json]
+  L --> O[outputs.json]
+```
+
+The step reads the infrastructure plan and contract, the backend's built
+contract and server plan, the backend's lock entry for the infrastructure
+package and the database projects named in `[projects]`. It writes the files
+on the right for one workload in one environment. The last three are written
+only when they apply.
+
+## Declare a workload
+
+A `workload` says which backend project runs in this infrastructure and which
+of its resources are bound to which infrastructure resources. Declare it at the
+top level of the infrastructure project:
+
+```acore title="Acore excerpt: infra/main.acore"
+workload api(backend: "backend", runtime: WorkloadRuntime.container, ingress: Ingress.public) {
+  bind(resource: "files", to: Buckets.uploads)
+  bind(resource: "orders", to: Queues.orders)
+  bind(resource: "sessions", to: Collections.sessions)
+  bind(resource: "avatars", to: UploadPipelines.avatars.files)
+}
+```
+
+The `backend:` alias must be a `[projects.<alias>]` entry with
+`kind = "backend"`:
+
+```toml title="infra/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+
+[projects.database]
+path = "../database"
+kind = "database"
+
+[projects.backend]
+path = "../backend"
+kind = "backend"
+```
+
+| Argument | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `backend` | `[projects]` alias | required | Unknown, or not `kind = "backend"`, is `AIN306`. |
+| `runtime` | `WorkloadRuntime` | required | Only `WorkloadRuntime.container`. `function` and `worker` are `AIN112`. |
+| `memory` | `Size` | `512Mi` | `128Mi` to `32Gi` (`AIN125`). |
+| `instances` | `scale(min:, max:)` | | `min` 0 to 100, `max` 1 to 1000, and `min` at most `max` (`AIN125`). `min: 0` on an `aws` provider is `AIN201`. |
+| `ingress` | `Ingress` | `Ingress.internal` | `none`, `internal` or `public`. |
+
+`memory`, `instances` and `ingress` are checked but not used yet: nothing is
+provisioned for a workload. Other arguments (`labels`, `name`, `network`, `on`,
+`options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention`) are
+`AIN112`, and so is a `workload` inside a composite-kind body. Two workloads
+with one name are `AIN114`. A workload is never part of the public contract.
+
+## Bind backend resources
+
+`bind(resource:, to:)` inside a workload binds the backend resource named
+`resource` to an infrastructure resource of this project.
+
+| Argument | Rule |
+| --- | --- |
+| `resource` | The name of a backend `resource`, as a string. Two binds for one name in a workload are `AIN114`. |
+| `to` | A managed resource of this project, such as `Buckets.uploads` or `UploadPipelines.avatars.files`. A resource imported from another project is `AIN265`. |
+
+The backend resource is a hand-written `resource` whose operations fit the
+target's standard interface. One operation is enough:
+
+```acore title="Acore excerpt: backend/main.acore"
+model ObjectDelete { key: String ifVersion: String? }
+
+resource files(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
+}
+```
+
+The link step checks the fit. A resource name the backend does not declare, or
+one declared with `from:`, is `AIN325`. A target with no standard interface, a
+resource that declares its own configuration, or an operation whose name,
+effect, input, output or failures do not match the interface is `AIN324`.
+
+To use the interface operations without writing them, declare the resource
+with `from:` in the backend instead. See
+[Use infrastructure in a backend](/infrastructure/backend-import).
+
+## How each backend resource is bound
+
+The link step gives every backend resource exactly one binding. It never writes
+a placeholder: a resource it cannot bind fails the link.
+
+| Backend resource | Binding (`via` in `link.json`) |
+| --- | --- |
+| Declared with `resource x(from: ...)` | The exported resource (`from`). |
+| Named by a `bind` in the workload | The `to:` resource (`bind`). |
+| Used by a `storage` mapping | The `sqlDatabase(project:)` whose `[projects]` directory holds the mapping's `schema` file (`storage`). A `bind` to a `sqlDatabase` overrides the match. |
+| Any other resource | Its integration provider, or `jsonSnapshot`, with values you supply (`app`). A resource with an interface and no binding is `AIN325`. |
+
+A storage binding also checks the engine: a `sqlDatabase` whose engine family
+differs from the database project's contract is `AIN305`.
+
+## The development workload
+
+If no workload names the backend, the link uses a development workload called
+`_dev`. It binds `from:` resources and storage resources only, never `bind`,
+and exists only in emulated environments. It is not written into the plan.
+Declare a workload when you need `bind`.
+
+## Generated files
+
+Files are written under the infrastructure project:
+
+```text title="Generated layout"
+infra/.axiom/infrastructure/<environment>/<workload>/
+  deployment.json
+  link.json
+  secrets.toml      when the backend has secret x(from:)
+  delivery.json     when the backend plan has delivery
+  outputs.json      when the environment has outputs
+```
+
+`<workload>` is the workload name (`api`) or `_dev`.
+
+| File | Contents |
+| --- | --- |
+| `deployment.json` | The backend deployment (`axiom-server-deployment/v1`): one binding per backend resource, the operations granted, the capabilities and authentication. It holds references to configuration values, never the values. |
+| `link.json` | The link record (`axiom-infrastructure-link/v1`): the digests of the inputs, each binding and where it came from, the authority the workload requests and the cloud permissions that authority maps to, each configuration name and its source, the secrets, and the digests of the generated files. |
+| `secrets.toml` | Secret bindings for this environment (`axiom-secret-bindings/v1`). See [Secrets](#secrets). |
+| `delivery.json` | The delivery deployment, when the backend plan declares delivery. |
+| `outputs.json` | The environment's outputs, filtered to what this workload reads. |
+
+Every file is readable by its owner only, and so are its folders. A link that
+fails writes nothing. Linking again with the same inputs writes the same bytes.
+An optional file that a new link no longer produces is removed.
+
+Do not edit generated files. A file edited by hand is replaced on the next link
+with the warning `AIN384`:
+
+```text title="Output"
+warning[AIN384]: deployment.json: Generated file deployment.json was edited by hand; the edit was discarded
+```
+
+### Configuration names
+
+A binding's configuration values are environment variable references. The
+link step names them after the backend resource and the key:
+
+| Name | Value comes from |
+| --- | --- |
+| `INFRA_<RESOURCE>_<KEY>` | The environment's outputs, for example `INFRA_FILES_BUCKET` from the bucket's `name`. |
+| `APP_<RESOURCE>_<KEY>` | You. Set it in the environment before you run the backend. |
+| `APP_<SECRET>_VALUE` | You, for a secret imported with `secret x(from:)` in development. |
+
+A name that would collide with another, or that the hosted naming rule refuses,
+is escaped, and the link prints the warning `AXINFRA_LINK_NAME_ESCAPED`.
+
+### Secrets
+
+For each `secret x(from:)`, `secrets.toml` names the environment variable that
+holds the value. The file never contains a value.
+
+```toml title="infra/.axiom/infrastructure/sandbox/_dev/secrets.toml"
+format = "axiom-secret-bindings/v1"
+
+[environments.sandbox.secrets.payment]
+source = "environment"
+key = "APP_PAYMENT_VALUE"
+
+[environments.sandbox.configuration]
+
+[environments.sandbox.sandboxes]
+```
+
+A backend secret declared without `from:` keeps its own binding, as before.
+
+### Outputs
+
+Outputs are the values an applied environment produces, such as a bucket's
+real name. Creating resources is not available yet, so no command writes
+outputs in this release. A binding whose `INFRA_` values need outputs still
+links; running it is refused with `AIN311`.
+
+## Run a backend with `axiom run`
+
+This example is a backend with a PostgreSQL table and an outbound payment
+client whose key comes from the infrastructure project.
+
+```acore title="infra/main.acore"
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+provider cloud(kind: ProviderKind.aws, default: true)
+
+bucket uploads(access: BucketAccess.private)
+
+secret paymentKey(purpose: SecretPurpose.authenticateHttp)
+
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+```
+
+The backend's `tasks` storage mapping reads `../database/schema.acore`, which
+lies in the `database` project, so `tasks` binds to `SqlDatabases.main`. The
+payment key is imported with `from:`:
+
+```acore title="Acore excerpt: backend/main.acore"
+use infrastructure Infra from "infra"
+
+storage tasks(schema: "../database/schema.acore", resource: Resources.tasks) {
+  select list(table: "app.tasks", fields: {id: "id", title: "title"}, limit: 100)
+}
+
+secret payment(from: Infra.Secrets.paymentKey)
+resource payments(lifetime: ProviderLifetime.application, secrets: [Secrets.payment]) {
+  operation charge(input: Models.ChargeRequest, output: Models.ChargeReply, effect: EffectKind.networkCall)
+}
+```
+
+Run the backend from its folder. The infrastructure project needs no command of
+its own: `axiom run` builds it first.
+
+```bash title="Terminal: backend/"
+axiom run main.acore
+```
+
+`axiom run` links before it touches the database. Without the `APP_` values it
+stops and names them:
+
+```text title="Output"
+axiom run: Set these values in the environment before `axiom run` (the link names them in /work/shop/infra/.axiom/infrastructure/sandbox/_dev/link.json): APP_PAYMENTS_ALLOW_LOOPBACK, APP_PAYMENTS_IDEMPOTENCY_SUPPORTED, APP_PAYMENTS_ORIGIN, APP_PAYMENT_VALUE
+```
+
+Set them, with a disposable PostgreSQL database in `DATABASE_URL`, and run
+again:
+
+```bash title="Terminal: backend/"
+export DATABASE_URL="postgres://localhost:5432/shop_dev"
+export APP_PAYMENTS_ORIGIN="http://127.0.0.1:9000"
+export APP_PAYMENTS_ALLOW_LOOPBACK="true"
+export APP_PAYMENTS_IDEMPOTENCY_SUPPORTED="false"
+export APP_PAYMENT_VALUE="dev-placeholder-key"
+axiom run main.acore --port 8080
+```
+
+```text title="Output"
+Connected to shop · PostgreSQL · postgres
+Migration 1.0.0
+  add Schemas.app
+  add Tables.app.tasks
+Applied migration 1.0.0 · database verified
+Linked backend for sandbox (workload _dev): /work/shop/infra/.axiom/infrastructure/sandbox/_dev/deployment.json
+Development API key: axiom_dev_<32 hexadecimal characters>
+Backend: http://127.0.0.1:8080
+```
+
+The output above is shortened. Send the development API key in an `apikey`
+header, as for any [local backend](/backend/local-development).
+
+What `axiom run` does for a backend that imports infrastructure:
+
+1. Builds the infrastructure project and rewrites the backend's lock entry
+   when the package changed.
+2. Chooses the environment: `--env <name>` (also spelled `--environment`), or
+   the single emulated environment. An unknown name, no emulated environment
+   or several of them is `AIN310`. A live environment is `AIN112`.
+3. Builds the backend and links it with the workload that names this backend,
+   or with `_dev`. The backend folder must be a `[projects.<alias>]` entry with
+   `kind = "backend"` in the infrastructure manifest (`AIN306`).
+4. Refuses to start, before any database work, when a binding needs a
+   provider this development host does not include (`AIN362`), when an `APP_`
+   value is not set, or when an `INFRA_` value has no outputs (`AIN311`).
+5. Applies the database schema, writes the generated files and starts the
+   backend from them.
+
+The development host serves storage resources and resources bound to your own
+values (`app`). It does not include the bucket, queue, topic or collection
+adapters yet, so a backend that calls one is refused before it starts:
+
+```text title="Output"
+error[AIN362]: files: `files` needs the awsS3 adapter, which this Axiom server does not include yet
+axiom run: AIN362: the backend cannot start: `files` needs the awsS3 adapter
+```
+
+`--bindings`, `--delivery`, `--fixtures`, `--identities` and `--watch` do not
+apply to a backend that imports infrastructure: its deployment comes from the
+link step. `axiom run` with `--deployment` uses the deployment you pass instead
+and does not link.
+
+## Generate a deployment with `axiom server deployment`
+
+For a backend that imports infrastructure, `axiom server deployment` links the
+backend as already built, for one environment, and writes the files under the
+infrastructure project. It takes no `--output`:
+
+```bash title="Terminal: backend/"
+axiom server deployment .axiom/contracts/backend.axiom .axiom/contracts/backend.server.json
+```
+
+```text title="Output"
+Linked _dev for sandbox:
+  /work/shop/infra/.axiom/infrastructure/sandbox/_dev/deployment.json
+  /work/shop/infra/.axiom/infrastructure/sandbox/_dev/secrets.toml
+  /work/shop/infra/.axiom/infrastructure/sandbox/_dev/link.json
+Values to supply in the environment: APP_PAYMENTS_ALLOW_LOOPBACK, APP_PAYMENTS_IDEMPOTENCY_SUPPORTED, APP_PAYMENTS_ORIGIN, APP_PAYMENT_VALUE
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--environment <NAME>` | The infrastructure environment. Defaults to the single emulated one. |
+| `--target <TARGET>` | `development` (default), `local-postgres` or `hosted`. See [Targets](#targets). |
+| `--json` | Print one JSON object. |
+
+Passing `--output` is refused with a message that names the folder the files
+go to. A backend that imports no infrastructure keeps the hand-written
+`axiom server deployment` path unchanged.
+
+## Targets
+
+`--target` says where the backend will run. It changes the binding each
+resource gets.
+
+| Target | Runs on | Differences |
+| --- | --- | --- |
+| `development` | `axiom run` | Storage resources use the development database. A `cache` bound to a backend resource is `AIN362`. |
+| `local-postgres` | `axiom server run` with a local PostgreSQL database | Storage resources use `postgres`. |
+| `hosted` | Axiom hosting | Bucket, queue, topic, collection and cache bindings are `AIN372`. Imported secrets and `credential` values are `AIN343`. Configuration names must fit the hosted limits (`AIN382`). |
+
+A Google Cloud collection has no emulator, so binding one in an emulated
+environment is `AIN362` on every target.
+
+## Live environments
+
+Linking a live environment is not available yet. `axiom infra link --env <live>`
+is `AIN112` unless you add `--dry-run`, which prints the derivation and writes
+nothing. See [`axiom infra link`](/infrastructure/cli#axiom-infra-link).
+
+## Related
+
+- [`axiom infra link` and `axiom infra lock`](/infrastructure/cli#axiom-infra-link)
+- [Use infrastructure in a backend](/infrastructure/backend-import)
+- [Error codes](/reference/error-codes#link-step)

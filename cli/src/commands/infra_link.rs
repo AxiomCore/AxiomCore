@@ -700,9 +700,11 @@ impl DevSession {
         }
         if !absent.is_empty() {
             return Err(failed(format!(
-                "AIN311: no outputs for {} provide {}; applying an environment is not available yet, so bind the resource to values you supply",
+                "AIN311: no outputs for {} provide {}; run `axiom infra apply --env {}` in {} to apply the environment",
                 self.environment,
-                absent.into_iter().collect::<Vec<_>>().join(", ")
+                absent.into_iter().collect::<Vec<_>>().join(", "),
+                self.environment,
+                self.import.infra_root.display()
             )));
         }
         Ok(values)

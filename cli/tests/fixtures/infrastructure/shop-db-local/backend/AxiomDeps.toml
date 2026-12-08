@@ -1,0 +1,8 @@
+type = "backend"
+targets = ["server"]
+
+[packages.infra]
+artifact = "../infra/.axiom/contracts/infra.axiom"
+name = "shop.infra"
+kind = "infrastructure"
+version = "1.0.0"

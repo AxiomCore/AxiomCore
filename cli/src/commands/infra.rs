@@ -189,6 +189,15 @@ pub enum InfraAction {
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
     },
+    /// Run the local sandbox of an emulated environment (Experimental).
+    ///
+    /// The sandbox is a local emulator, installed on first use and verified
+    /// against the pins built into this CLI. No Docker and no cloud
+    /// credentials are used.
+    Sandbox {
+        #[command(subcommand)]
+        action: super::infra_sandbox::SandboxAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -233,6 +242,10 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         | InfraAction::Status { .. } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_engine::run(&start, engine_command(&args.action), args.json).await
+        }
+        InfraAction::Sandbox { action } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_sandbox::run(&start, action, args.json).await
         }
         _ => execute(args),
     };
@@ -309,7 +322,8 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Drift { .. }
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
-        | InfraAction::Status { .. } => bail!("internal: the engine commands run through `handle`"),
+        | InfraAction::Status { .. }
+        | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
     }
 }
 
@@ -330,7 +344,8 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Graph { .. }
         | InfraAction::Link { .. }
         | InfraAction::Lock
-        | InfraAction::Import(_) => unreachable!("not an engine command"),
+        | InfraAction::Import(_)
+        | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),
     }
 }
 

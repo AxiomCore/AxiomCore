@@ -1,0 +1,57 @@
+project(id: "shop.backend", version: "1.0.0")
+use infrastructure Infra from "infra"
+
+model Empty {}
+model Access { apiKey: String }
+model NewTask { title: String(minLength: 1, maxLength: 120) }
+model Submission { apiKey: String task: Models.NewTask }
+model Task { id: String title: String(maxLength: 120) }
+model Problem { message: String }
+failure duplicate(payload: Models.Problem, status: 409)
+
+guard signedIn(kind: GuardKind.authenticated)
+
+resource tasks(lifetime: ProviderLifetime.application) {
+  operation list(input: Models.Empty, output: List<Models.Task>, effect: EffectKind.read)
+  operation create(input: Models.NewTask, output: Models.Task, effect: EffectKind.write, errors: [Failures.duplicate])
+}
+
+storage tasks(schema: "../database/schema.acore", resource: Resources.tasks) {
+  select list(table: "app.tasks", fields: {id: "id", title: "title"}, limit: 100)
+  insert create(table: "app.tasks", values: {id: Input.title, title: Input.title},
+    fields: {id: "id", title: "title"}, constraint: "tasks_pkey",
+    failure: Failures.duplicate, message: "That task already exists")
+}
+
+action listTasks(kind: ActionKind.query, input: Models.Access, output: List<Models.Task>) {
+  require(guard: Guards.signedIn)
+  managed {
+    let rows = await Resources.tasks.list(input: {})
+    return rows
+  }
+}
+
+action createTask(kind: ActionKind.command, input: Models.Submission, output: Models.Task) {
+  require(guard: Guards.signedIn)
+  errors(Failures.duplicate)
+  managed {
+    let task = await Resources.tasks.create(input: {title: Input.task.title})
+    return task
+  }
+}
+
+endpoint list_tasks(method: GET, path: "/tasks") {
+  request { header("apiKey", type: String) }
+  handle(action: Actions.listTasks, input: {apiKey: Input.header.apiKey})
+  response(type: List<Models.Task>)
+}
+
+endpoint create_task(method: POST, path: "/tasks") {
+  request {
+    header("apiKey", type: String)
+    body("task", type: Models.NewTask)
+  }
+  handle(action: Actions.createTask, input: {apiKey: Input.header.apiKey, task: Input.body.task})
+  response(type: Models.Task)
+  errors(Failures.duplicate)
+}

@@ -391,7 +391,6 @@ pub(super) async fn view(p: &Project, env: &str, req: &ShowRequest) -> std::resu
 
 /// The Inspector API entry (DC5-10): the same document as `--json`, with no
 /// reveal and no file output.
-#[allow(dead_code)] // called by the Inspector sandbox routes, which land separately
 pub async fn show_document(start: &Path, env: Option<&str>, req: &ShowRequest) -> std::result::Result<ShowDoc, Fail> {
     let p = Project::load(start)?;
     let env = p.environment(env)?;

@@ -198,8 +198,11 @@ pub(super) async fn serve(
             get(api_live_ownership).post(api_publish_ownership),
         )
         .layer(ownership_cors(&origin)?);
+    // IF5 DC5-10: the sandbox page routes (token, loopback Host, own origin).
+    let sandbox = super::inspector_sandbox::router(state.token.clone(), state.origin.clone(), state.workspace.clone())?;
     let router = router
         .merge(ownership)
+        .merge(sandbox)
         // Runtime audit batches can be larger than a question. Keep a hard
         // process boundary while preserving the existing ingestion workflow.
         .layer(DefaultBodyLimit::max(1024 * 1024))
@@ -1492,7 +1495,7 @@ fn authorized(state: &ServerState, headers: &HeaderMap, query: Option<&str>) -> 
     token_matches(&state.token, query) | token_matches(&state.token, header)
 }
 
-fn token_matches(expected: &str, offered: Option<&str>) -> bool {
+pub(super) fn token_matches(expected: &str, offered: Option<&str>) -> bool {
     let Some(offered) = offered else {
         return false;
     };
@@ -1511,7 +1514,7 @@ fn host_allowed(state: &ServerState, headers: &HeaderMap) -> bool {
     )
 }
 
-fn host_header_allowed(origin: &str, host: Option<&str>) -> bool {
+pub(super) fn host_header_allowed(origin: &str, host: Option<&str>) -> bool {
     let Some(port) = origin.rsplit(':').next() else {
         return false;
     };

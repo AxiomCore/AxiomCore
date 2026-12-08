@@ -11,6 +11,9 @@ const S = {
   query: '',
   graph: { root: null, direction: 'downstream', depth: 1, edge: 'all' },
   sourceCache: new Map(),
+  sandbox: null,
+  sandboxError: null,
+  sandboxTimer: null,
 };
 
 const $ = selector => document.querySelector(selector);
@@ -720,6 +723,95 @@ function bindInteractions() {
   });
 }
 
+// Sandbox page (read-only): engine status, fidelity with gaps first,
+// resources with their sandbox class, a detail drawer fed by /show, and the
+// recent events. The page has no write action and never shows a secret value.
+async function loadSandbox() {
+  try { S.sandbox = await api('/api/v1/sandbox'); S.sandboxError = null; } catch (error) { S.sandboxError = error.message; }
+}
+
+function sandboxPoll() {
+  if (S.sandboxTimer) return;
+  S.sandboxTimer = setInterval(async () => {
+    if (S.view !== 'sandbox') { clearInterval(S.sandboxTimer); S.sandboxTimer = null; return; }
+    const before = JSON.stringify([S.sandbox, S.sandboxError]);
+    await loadSandbox();
+    if (S.view === 'sandbox' && JSON.stringify([S.sandbox, S.sandboxError]) !== before) renderSandbox();
+  }, 2000);
+}
+
+function sandboxGaps(env) {
+  const report = env.fidelity || {};
+  const gaps = [];
+  (report.resources || []).forEach(item => {
+    if (item.probe && item.probe !== 'passed') gaps.push(`${item.resource}: probe ${item.probe}${item.reason ? ` (${item.reason})` : ''}`);
+    if (item.class && item.class !== 'emulated') gaps.push(`${item.resource}: ${item.class}${item.note ? ` · ${item.note}` : ''}`);
+  });
+  (report.engines || []).forEach(engine => (engine.notes || []).forEach(note => gaps.push(`${engine.id}: ${typeof note === 'string' ? note : JSON.stringify(note)}`)));
+  ((report.accessChecks || {}).gaps || []).forEach(gap => gaps.push(`access: ${typeof gap === 'string' ? gap : JSON.stringify(gap)}`));
+  return { gaps, notChecked: (report.notChecked || []).map(item => typeof item === 'string' ? item : JSON.stringify(item)) };
+}
+
+function sandboxEnvironment(env) {
+  const { gaps, notChecked } = sandboxGaps(env);
+  const engines = env.engines.length ? env.engines.map(engine => `<div class="card metric"><small>${h(engine.provider)} engine</small><strong>${badge(engine.liveness, engine.liveness === 'running' ? '' : engine.liveness === 'stale' ? 'bad' : 'dim')}</strong><p class="muted">port ${h(engine.port)} · version ${h(engine.version)}${engine.livenessDetail ? ` · ${h(engine.livenessDetail)}` : ''}</p></div>`).join('') : `<div class="card metric"><small>Engine</small><strong>${badge('none recorded', 'dim')}</strong></div>`;
+  const resources = env.resources.length ? `<table class="matrix sandbox-resources"><thead><tr><th>Resource</th><th>Kind</th><th>Class</th><th>Probe</th><th>Physical name</th></tr></thead><tbody>${env.resources.map(item => `<tr tabindex="0" data-sbx-env="${h(env.name)}" data-sbx-resource="${h(item.id)}">
+      <td><b>${h(item.id)}</b></td><td>${h(item.kind)}</td>
+      <td>${badge(item.class || 'unknown', item.class === 'emulated' ? '' : item.class ? 'warn' : 'dim')}</td>
+      <td>${item.probe ? badge(item.probe, item.probe === 'passed' ? '' : item.probe === 'failed' ? 'bad' : 'dim') : '—'}</td>
+      <td class="source">${h(item.physicalName || 'not applied yet')}</td></tr>`).join('')}</tbody></table>` : empty('No resource has been applied to this sandbox yet.');
+  const events = env.events.length ? `<div class="card timeline">${env.events.slice().reverse().map(event => `<div class="event ${h(event.kind)}"><time>${h(event.at)} · ${h(event.actor)}</time><br><b>${h(event.kind)}</b> <span>${h(event.summary)}</span>${event.changeSha256 ? `<p class="muted mono">change ${h(event.changeSha256.slice(0, 16))}…</p>` : ''}</div>`).join('')}</div>` : empty('No sandbox event has been recorded yet.');
+  return `<section class="card card-gap sandbox-env"><div class="row between"><div><span class="eyebrow">Environment</span><h2>${h(env.name)}</h2></div>${badge(env.status, env.status === 'applied' || env.status === 'ready' ? '' : 'dim')}</div>
+    ${env.stateError ? `<div class="card diagnostic"><b>Sandbox state unreadable</b><p>${h(env.stateError)}</p></div>` : ''}
+    <section class="grid">${engines}</section>
+    <h2>Fidelity</h2>${env.fidelity ? `<div class="card sandbox-fidelity">${gaps.length ? `<b>Gaps (${gaps.length})</b><ul class="sandbox-gaps">${gaps.map(gap => `<li>${h(gap)}</li>`).join('')}</ul>` : '<b>No gaps: every resource is emulated and its probe passed.</b>'}${notChecked.length ? `<p class="muted">Not checked here: ${notChecked.map(h).join(', ')}</p>` : ''}</div>` : empty('No fidelity report yet; it is written when the sandbox applies.')}
+    <h2>Resources</h2>${resources}
+    <h2>Recent events</h2>${events}</section>`;
+}
+
+function renderSandbox() {
+  sandboxPoll();
+  const data = S.sandbox;
+  const intro = title('Sandbox', 'The local sandbox of this application\'s infrastructure: engines, fidelity, resources and recent events. Read-only.');
+  if (!data && !S.sandboxError) {
+    $('#main').innerHTML = intro + '<div class="source-state">Loading sandbox…</div>';
+    loadSandbox().then(() => { if (S.view === 'sandbox') renderSandbox(); });
+    return;
+  }
+  if (S.sandboxError && !data) { $('#main').innerHTML = intro + empty(`Sandbox data unavailable: ${S.sandboxError}`); return; }
+  $('#main').innerHTML = intro + (data.environments.length ? data.environments.map(sandboxEnvironment).join('') : empty(data.message || 'No sandbox has been started.'));
+  $$('[data-sbx-resource]').forEach(row => {
+    const open = () => openSandboxResource(row.dataset.sbxEnv, row.dataset.sbxResource);
+    row.onclick = open;
+    row.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } };
+  });
+}
+
+function sandboxDrawer(env, resource, body) {
+  $('#drawer').innerHTML = `<button class="drawer-close" aria-label="Close">×</button><span class="kind">sandbox · ${h(env)}</span><h2>${h(resource)}</h2>${body}`;
+  $('#drawer').classList.add('open');
+  $('#drawer').setAttribute('aria-hidden', 'false');
+  $('#drawer .drawer-close').onclick = closeDrawer;
+}
+
+async function openSandboxResource(env, resource) {
+  S.selected = `sandbox:${env}:${resource}`;
+  const mine = S.selected;
+  sandboxDrawer(env, resource, '<div class="source-state">Reading from the sandbox…</div>');
+  try {
+    const doc = await api(`/api/v1/sandbox/show?env=${encodeURIComponent(env)}&resource=${encodeURIComponent(resource)}&limit=25`);
+    if (S.selected !== mine) return;
+    sandboxDrawer(env, resource, `<div class="kv"><span>Kind</span><b>${h(doc.kind)}</b></div><div class="kv"><span>Provider</span><b>${h(doc.provider)}</b></div><div class="kv"><span>Physical name</span><b>${h(doc.physicalName || '—')}</b></div><div class="kv"><span>View</span><b>${h(doc.view)}</b></div>
+      ${(doc.notes || []).length ? `<div class="card diagnostic"><b>Fidelity notes</b><p>${doc.notes.map(h).join('<br>')}</p></div>` : ''}
+      <h2>${h(doc.items.length)} item${doc.items.length === 1 ? '' : 's'}${doc.truncated || doc.next ? ' (more in the sandbox)' : ''}</h2>
+      ${doc.items.length ? doc.items.map(item => `<pre class="sandbox-item">${h(JSON.stringify(item, null, 2))}</pre>`).join('') : empty('Nothing stored yet.')}`);
+  } catch (error) {
+    if (S.selected !== mine) return;
+    const notRunning = error.message.startsWith('409');
+    sandboxDrawer(env, resource, `<div class="source-state">${notRunning ? 'The sandbox is not running; start it with `axiom infra sandbox up`.' : h(error.message)}</div>`);
+  }
+}
+
 function render() {
   const next = (location.hash || '#overview').slice(1);
   if (next !== S.view) {
@@ -740,6 +832,7 @@ function render() {
     runtime: renderRuntime,
     live: renderLive,
     changes: renderChanges,
+    sandbox: renderSandbox,
     ask: renderAsk,
   }[S.view] || renderOverview;
   renderer();

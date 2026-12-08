@@ -366,7 +366,7 @@ impl Project {
     /// (`[packages.<alias>]` of kind infrastructure): the producer's
     /// `outputs.json` for the same environment. Aliases the plan does not
     /// read are skipped by the engine.
-    fn imports(&self, env: &str) -> std::result::Result<Vec<ImportedOutputs>, Fail> {
+    pub(super) fn imports(&self, env: &str) -> std::result::Result<Vec<ImportedOutputs>, Fail> {
         let mut out = Vec::new();
         for (alias, package) in &self.infra.manifest.packages {
             if package.kind != axiom_lib::package::PackageKind::Infrastructure {
@@ -597,7 +597,7 @@ fn change_human(c: &ChangeSet, sha: &str) -> String {
     s
 }
 
-async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
+pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
@@ -801,7 +801,7 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
 
 /// Write `outputs.json` after a complete apply (removed after a destroy
 /// that left no rows). Returns the path written.
-fn write_outputs(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool) -> std::result::Result<Option<PathBuf>, Fail> {
+pub(super) fn write_outputs(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool) -> std::result::Result<Option<PathBuf>, Fail> {
     let cx = EnvContext::new(p.plan(), env, None)?;
     let store = p.store()?;
     let path = p.env_dir(env).join("outputs.json");
@@ -824,7 +824,7 @@ fn write_outputs(p: &Project, env: &str, target: &Target, imports: &[ImportedOut
 
 /// Write `bytes` to `path` owner-only (folders 0700, file 0600), staged
 /// then renamed so a reader never sees a partial file.
-fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), Fail> {
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), Fail> {
     let io = |e: std::io::Error| Fail::new("AXINFRA_CLI", format!("write {}: {e}", path.display()));
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if !dir.exists() {

@@ -245,11 +245,11 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
         }
         SandboxAction::Down { env } => {
             let (place, _) = Place::find(start, env.as_deref())?;
-            down(&place)
+            down(&place).await
         }
         SandboxAction::Destroy { env } => {
             let (place, project) = Place::find(start, env.as_deref())?;
-            destroy(&place, project.as_ref())
+            destroy(&place, project.as_ref()).await
         }
         SandboxAction::Show { resource, env, limit } => {
             let p = Project::load(start)?;
@@ -396,7 +396,7 @@ async fn gcp_engine(env: &str) -> std::result::Result<Value, Fail> {
     Ok(json!({"provider": "gcp", "engine": "external", "endpoint": endpoint, "running": true}))
 }
 
-async fn up(p: &Project, env: &str) -> Res {
+pub(super) async fn up(p: &Project, env: &str) -> Res {
     let penv = p.emulated(env)?;
     let plan = p.plan();
     // Classes first: a resource the sandbox cannot realise fails before any
@@ -725,30 +725,44 @@ fn stop_and_check(place: &Place, destroy: bool) -> std::result::Result<Stopped, 
     Ok(Stopped { pids, ports, held })
 }
 
-fn down(place: &Place) -> Res {
+/// Stop the local database servers of the environment (data kept), so
+/// `down` and `destroy` leave no process (part 70 §3.9, phased plan §6.6).
+async fn stop_local(place: &Place) -> std::result::Result<Vec<String>, Fail> {
+    let env_key = infra_model::identity::environment_key(&place.env, None);
+    super::infra_local::stop_environment(&place.root, &env_key)
+        .await
+        .map_err(|e| Fail::new("AXINFRA_SANDBOX_IDENTITY", format!("a local database server did not stop: {e}")))
+}
+
+async fn down(place: &Place) -> Res {
     let Stopped { pids, ports, held } = stop_and_check(place, false)?;
+    let local = stop_local(place).await?;
     let env = &place.env;
-    let human = if pids.is_empty() {
+    let mut human = if pids.is_empty() {
         format!("Sandbox `{env}` was not running; data kept")
     } else {
         format!("Sandbox `{env}` stopped; data kept (port {} is kept for the next start)", ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", "))
     };
-    let mut done = Done::ok(json!({"environment": env, "stoppedPids": pids, "ports": ports, "portsHeldByOthers": held}), human);
+    if !local.is_empty() {
+        human.push_str(&format!("\nLocal database server(s) stopped, data kept: {}", local.join(", ")));
+    }
+    let mut done = Done::ok(json!({"environment": env, "stoppedPids": pids, "ports": ports, "portsHeldByOthers": held, "localStopped": local}), human);
     if !held.is_empty() {
         done.human.push_str("\nAnother program now listens on the sandbox port; the next start picks a new one.");
     }
     Ok(done)
 }
 
-fn destroy(place: &Place, project: Option<&Project>) -> Res {
+async fn destroy(place: &Place, project: Option<&Project>) -> Res {
     let env = &place.env;
     let Stopped { pids, .. } = stop_and_check(place, true)?;
+    let local = stop_local(place).await?;
     let retired = match project {
         Some(p) => retire_state(p, env)?,
         None => None,
     };
     Ok(Done::ok(
-        json!({"environment": env, "stoppedPids": pids, "stateRetiredTo": retired}),
+        json!({"environment": env, "stoppedPids": pids, "stateRetiredTo": retired, "localStopped": local}),
         format!(
             "Sandbox `{env}` destroyed (folder, data and keys removed){}",
             retired.map(|r| format!("; state moved to {}", r.display())).unwrap_or_default()

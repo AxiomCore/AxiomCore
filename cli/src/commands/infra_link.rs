@@ -19,7 +19,7 @@ use axiom_lib::backend::{Deployment, ServerPlan};
 use axiom_lib::contract::AxiomFile;
 use axiom_lib::database::DatabaseContractIR;
 use axiom_lib::deps_manifest::{parse_axiom_deps_v2, AxiomDepsManifestV2, INFRASTRUCTURE_CONTRACT_TYPE};
-use axiom_lib::infrastructure::link::record::{ConfigurationSource, Generated, TargetClass};
+use axiom_lib::infrastructure::link::record::{BindingVia, ConfigurationSource, Generated, TargetClass};
 use axiom_lib::infrastructure::link::{
     self, Approval, BackendInput, LinkDiagnostic, LinkOutput, LinkRecord, LinkSeverity, SiblingInput, WorkloadSelector,
     IMPLICIT_DEV_WORKLOAD,
@@ -627,6 +627,33 @@ impl DevSession {
         self.values(&linked).map(drop)
     }
 
+    /// `check` without the values: link errors and adapters the development
+    /// host lacks. `axiom run` runs it before the sandbox starts, because
+    /// `INFRA_` values exist only once the environment is applied.
+    pub fn check_link(&self, backend: &BackendBuilt) -> Result<()> {
+        let linked = link_job(&self.job(backend))?;
+        if let Some(deployment) = &linked.output.deployment {
+            check_providers(deployment)?;
+        }
+        Ok(())
+    }
+
+    /// Backend resource → `sqlDatabase` logical id, for each storage
+    /// resource the link binds to a declared `sqlDatabase` (DC2-8, `via`
+    /// storage or bind).
+    pub fn database_exports(&self, backend: &BackendBuilt) -> Result<BTreeMap<String, String>> {
+        let linked = link_job(&self.job(backend))?;
+        Ok(linked
+            .output
+            .record
+            .bindings
+            .iter()
+            .filter(|b| matches!(b.via, BindingVia::Storage | BindingVia::Bind) && b.interface.is_none())
+            .filter_map(|b| b.export.clone().map(|e| (b.resource.clone(), e)))
+            .filter(|(_, e)| e.starts_with("sqlDatabase."))
+            .collect())
+    }
+
     /// Link with the plan the server runs, write the files, and set the
     /// `INFRA_` values from the workload's `outputs.json`. Returns the
     /// workload directory.
@@ -682,7 +709,7 @@ impl DevSession {
     }
 }
 
-fn scalar(value: &TypedValue) -> String {
+pub(crate) fn scalar(value: &TypedValue) -> String {
     match value {
         TypedValue::String(s) | TypedValue::Int(s) | TypedValue::Enum(s) => s.clone(),
         TypedValue::Bool(b) => b.to_string(),

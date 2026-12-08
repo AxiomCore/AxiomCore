@@ -1378,16 +1378,46 @@ pub async fn run_backend_with(
     let plan_path = output.with_extension("server.json");
     let mut plan: ServerPlan = serde_json::from_slice(&std::fs::read(&plan_path)?)?;
     let source_dir = source.parent().unwrap_or(&root).to_path_buf();
+    let mut endpoint_args = args.clone();
+    endpoint_args.host = None;
+    endpoint_args.port = None;
+    // Storage resource → connection of its `sqlDatabase` on a local server.
+    let mut local_databases: BTreeMap<String, ConnectionArgs> = BTreeMap::new();
     if let Some(session) = &session {
         let mut backend = super::infra_link::read_backend(&root, &source_dir, &output, &plan_path, Some(&session.import))?;
         if plan.storage.values().any(|s| s.resource.is_some()) {
             backend.plan.required_capabilities.insert(Capability::DatabasePersistence);
         }
+        // Link errors and missing adapters refuse before the sandbox starts.
+        session.check_link(&backend)?;
+        // IF4: the emulated environment is brought up and applied, so the
+        // link finds its outputs (DC4-10).
+        super::run::provision_environment(&session.import.infra_root, &session.environment).await?;
         session.check(&backend)?;
+        // Database flags (or DATABASE_URL) name the database explicitly;
+        // otherwise a storage bound to a `sqlDatabase` uses its local server.
+        let explicit = endpoint_args.database_url.is_some()
+            || endpoint_args.database.is_some()
+            || endpoint_args.username.is_some()
+            || endpoint_args.database_file.is_some()
+            || std::env::var_os("DATABASE_URL").is_some();
+        if !explicit {
+            let exports = session.database_exports(&backend)?;
+            if !exports.is_empty() {
+                let env_dir = super::infra_link::environment_dir(&session.import.infra_root, &session.environment, None);
+                let outputs = super::infra_link::read_outputs(&env_dir)?;
+                for (resource, export) in exports {
+                    let attr = |name: &str| outputs.as_ref().and_then(|o| o.attribute(&export, name)).map(super::infra_link::scalar);
+                    let (Some(port), Some(database)) = (attr("port").and_then(|p| p.parse::<u16>().ok()), attr("databaseName")) else {
+                        bail!("AIN311: no outputs for {} give the server of {export}; run `axiom infra apply --env {}`", session.environment, session.environment);
+                    };
+                    let connection = super::infra_local::connection_args(port, &database);
+                    eprintln!("Database for {resource}: {export} on 127.0.0.1:{port} ({database})");
+                    local_databases.insert(resource, connection);
+                }
+            }
+        }
     }
-    let mut endpoint_args = args.clone();
-    endpoint_args.host = None;
-    endpoint_args.port = None;
     let mut bindings = BTreeMap::new();
     let mut grants = std::collections::BTreeSet::new();
     for (name, storage) in &plan.storage {
@@ -1395,6 +1425,7 @@ pub async fn run_backend_with(
             continue;
         };
         let schema_path = source.parent().unwrap().join(&storage.schema);
+        let endpoint_args = local_databases.get(resource).unwrap_or(&endpoint_args);
         migrate(
             &MigrateArgs {
                 source: schema_path.clone(),
@@ -1411,7 +1442,7 @@ pub async fn run_backend_with(
         .await?;
         let loaded = load(&schema_path)?;
         let operator = resolve(
-            &endpoint_args,
+            endpoint_args,
             &loaded.compiled.contract.engine,
             &loaded.root,
         )?;

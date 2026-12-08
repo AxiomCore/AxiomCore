@@ -727,10 +727,10 @@ fn b12_frontend_build_env_reaches_the_wiring() {
 
 // --------------------------------- axiom run --env keeps database flags
 
-fn shop_db() -> Shop {
+fn shop_db(fixture: &str) -> Shop {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/infrastructure/shop-db");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/infrastructure").join(fixture);
     for project in ["infra", "backend", "database"] {
         std::fs::create_dir_all(root.join(project)).unwrap();
         for entry in std::fs::read_dir(source.join(project)).unwrap() {
@@ -743,36 +743,42 @@ fn shop_db() -> Shop {
 
 #[test]
 fn run_env_passes_database_flags_to_the_development_database() {
-    let shop = shop_db();
+    // Only a sqlDatabase (on aws, realised by the local driver): `axiom run`
+    // needs no emulator. Since IF4 it applies the environment first, so
+    // without flags the storage would use the environment's local server;
+    // explicit database flags still win.
+    let shop = shop_db("shop-db-local");
     assert!(axiom(&shop.infra(), &["build", "main.acore"], &[]).status.success());
-    let app = [
-        ("APP_PAYMENTS_ORIGIN", "http://127.0.0.1:9"),
-        ("APP_PAYMENTS_ALLOW_LOOPBACK", "true"),
-        ("APP_PAYMENTS_IDEMPOTENCY_SUPPORTED", "false"),
-        ("APP_PAYMENT_VALUE", "not-a-secret"),
-        ("PGPASSWORD", "not-a-secret"),
-    ];
-    let run = |extra: &[&str]| {
-        let mut args = vec!["run", "main.acore", "--env", "sandbox", "--port", "1"];
-        args.extend_from_slice(extra);
-        axiom(&shop.backend(), &args, &app)
-    };
-    // Without --database-url (and no DATABASE_URL) there is no database.
-    let without = run(&["--non-interactive"]);
-    assert!(!without.status.success(), "{}", text(&without));
-    assert!(String::from_utf8_lossy(&without.stderr).contains("supply --database-url"), "{}", text(&without));
-    // --database-url and the policy flags reach the development database:
-    // the run now fails connecting to the named (closed) port.
-    let with = run(&[
-        "--database-url",
-        "postgres://nobody@127.0.0.1:9/none",
-        "--non-interactive",
-        "--allow-security-changes",
-        "--allow-data-dependent",
-    ]);
+    let with = axiom(
+        &shop.backend(),
+        &[
+            "run",
+            "main.acore",
+            "--env",
+            "sandbox",
+            "--port",
+            "1",
+            "--database-url",
+            "postgres://nobody@127.0.0.1:9/none",
+            "--non-interactive",
+            "--allow-security-changes",
+            "--allow-data-dependent",
+        ],
+        &[("PGPASSWORD", "not-a-secret")],
+    );
+    // Whatever happens, no local server is left behind.
+    let down = axiom(&shop.infra(), &["infra", "sandbox", "down", "--env", "sandbox"], &[]);
+    assert!(down.status.success(), "{}", text(&down));
     assert!(!with.status.success(), "{}", text(&with));
     let err = String::from_utf8_lossy(&with.stderr);
-    assert!(err.contains("PostgreSQL connection failed") && !err.contains("supply --database-url"), "{}", text(&with));
+    // --database-url and the policy flags reach the development database:
+    // the run fails connecting to the named (closed) port. On a machine
+    // without PostgreSQL 17 the local driver refuses first.
+    assert!(
+        (err.contains("PostgreSQL connection failed") && !err.contains("supply --database-url")) || err.contains("LocalPostgresUnavailable"),
+        "{}",
+        text(&with)
+    );
     // The connection URL (which may hold a password) is never printed.
     assert!(!err.contains("nobody@"), "{}", text(&with));
 }

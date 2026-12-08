@@ -656,6 +656,71 @@ pub async fn stop_unlisted(project_root: &Path, namespace: &str, env_key: &str, 
     Ok(stopped)
 }
 
+/// Start the server of every `sqlDatabase` row of `state` that is not
+/// running (after `sandbox down`, a reboot or a killed server), on its
+/// recorded port when that is free, else on a new one (the record follows).
+/// Returns `(physical name, port, port changed)` per server started.
+pub async fn start_listed(project_root: &Path, state: &State) -> DriverResult<Vec<(String, u16, bool)>> {
+    let driver = LocalDriver::new(project_root);
+    let mut started = Vec::new();
+    for row in state.resources.iter().filter(|r| r.kind == ResourceKind::SqlDatabase) {
+        let dir = driver.resource_dir(ResourceKind::SqlDatabase.as_str(), &row.physical_name)?;
+        let Some(mut record) = LocalDriver::read_record(&dir)? else { continue };
+        let Some(pg) = record.postgres.clone() else { continue };
+        let data = dir.join("data");
+        if running_pid(&data).is_some() || !data.join("PG_VERSION").is_file() {
+            continue;
+        }
+        let tools = postgres_tools(pg.major)?;
+        let port = if pg.port != 0 && port_free(pg.port) { pg.port } else { free_port()? };
+        if port != pg.port {
+            record.postgres = Some(PgRecord { port, ..pg.clone() });
+            LocalDriver::write_record(&dir, &record)?;
+        }
+        start_postgres(&tools, &data, port, &dir.join("postgres.log")).await?;
+        started.push((row.physical_name.clone(), port, port != pg.port));
+    }
+    Ok(started)
+}
+
+/// Stop every local server of environment `env_key` in this project (data
+/// kept): `axiom infra sandbox down` and `destroy` leave no process.
+/// Returns the physical names stopped.
+pub async fn stop_environment(project_root: &Path, env_key: &str) -> DriverResult<Vec<String>> {
+    let driver = LocalDriver::new(project_root);
+    let mut stopped = Vec::new();
+    let kinds = match std::fs::read_dir(driver.dir.join(ResourceKind::SqlDatabase.as_str())) {
+        Ok(k) => k,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stopped),
+        Err(e) => return Err(io_err("list", &driver.dir, e)),
+    };
+    for entry in kinds.flatten() {
+        let dir = entry.path();
+        let Ok(Some(r)) = LocalDriver::read_record(&dir) else { continue };
+        if r.ownership.environment != env_key {
+            continue;
+        }
+        if stop_postgres(&dir.join("data")).await? {
+            stopped.push(r.physical_name);
+        }
+    }
+    stopped.sort();
+    Ok(stopped)
+}
+
+/// Connection fields for database `database` on a local server: the
+/// superuser over loopback, trust authentication, no TLS.
+pub fn connection_args(port: u16, database: &str) -> ConnectionArgs {
+    ConnectionArgs {
+        host: Some(HOST.into()),
+        port: Some(port),
+        database: Some(database.into()),
+        username: Some(SUPERUSER.into()),
+        ssl_mode: Some("disable".into()),
+        ..Default::default()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PostgreSQL processes
 
@@ -664,20 +729,22 @@ pub async fn stop_unlisted(project_root: &Path, namespace: &str, env_key: &str, 
 /// `AXIOM_DATABASE_POSTGRES_BIN`/`PG_BIN`, `pg_config`, the usual package
 /// locations, then `PATH`.
 fn postgres_tools(major: u16) -> DriverResult<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
+    // `true`: a managed engine folder, whose `runtime.axiom` manifest must
+    // be present and match (same rule as the database validator).
+    let mut paths: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(base) = std::env::var_os("AXIOM_DATABASE_ENGINE_DIR") {
-        paths.push(PathBuf::from(base).join(format!("postgres/{major}/bin")));
+        paths.push((PathBuf::from(base).join(format!("postgres/{major}/bin")), true));
     }
     if let Some(parent) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
-        paths.push(parent.join(format!("engines/postgres/{major}/bin")));
-        paths.push(parent.join(format!("../share/axiom/engines/postgres/{major}/bin")));
+        paths.push((parent.join(format!("engines/postgres/{major}/bin")), true));
+        paths.push((parent.join(format!("../share/axiom/engines/postgres/{major}/bin")), true));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join(format!(".axiom/engines/postgres/{major}/bin")));
+        paths.push((PathBuf::from(home).join(format!(".axiom/engines/postgres/{major}/bin")), true));
     }
     for name in ["AXIOM_DATABASE_POSTGRES_BIN", "PG_BIN"] {
         if let Some(p) = std::env::var_os(name) {
-            paths.push(PathBuf::from(p));
+            paths.push((PathBuf::from(p), false));
         }
     }
     paths.extend(
@@ -687,18 +754,19 @@ fn postgres_tools(major: u16) -> DriverResult<PathBuf> {
             format!("/usr/lib/postgresql/{major}/bin"),
         ]
         .into_iter()
-        .map(PathBuf::from),
+        .map(|p| (PathBuf::from(p), false)),
     );
     if let Some(o) = std::process::Command::new("pg_config").arg("--bindir").output().ok().filter(|o| o.status.success()) {
-        paths.push(PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+        paths.push((PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()), false));
     }
     if let Some(value) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&value));
+        paths.extend(std::env::split_paths(&value).map(|p| (p, false)));
     }
-    for path in paths {
+    for (path, managed) in paths {
         if !path.join("initdb").is_file() || !path.join("postgres").is_file() {
             continue;
         }
+        verify_runtime_manifest(&path, major, managed)?;
         let found = std::process::Command::new(path.join("postgres"))
             .arg("--version")
             .output()
@@ -712,6 +780,45 @@ fn postgres_tools(major: u16) -> DriverResult<PathBuf> {
         "LocalPostgresUnavailable",
         format!("PostgreSQL {major} is not installed; install the Axiom database engine or PostgreSQL {major}, or set AXIOM_DATABASE_POSTGRES_BIN"),
     ))
+}
+
+/// The managed-engine integrity check of the database validator
+/// (axiom-database `developer/validation.rs`, `ADB1106`): `<bin>/../runtime.axiom`
+/// is required in a managed folder and checked wherever it exists — format
+/// `axiom-postgres-runtime/v1`, the same major, hashes for `bin/initdb` and
+/// `bin/postgres`, and every listed file matching its digest.
+fn verify_runtime_manifest(bin: &Path, major: u16, managed: bool) -> DriverResult<()> {
+    let refuse = |m: &str| err(ErrorCategory::Validation, "LocalPostgresIntegrity", format!("{}: {m}; reinstall the Axiom database engine", bin.display()));
+    let root = bin.parent().unwrap_or(Path::new("."));
+    let manifest = root.join("runtime.axiom");
+    if !manifest.is_file() {
+        return if managed { Err(refuse("the managed engine manifest is missing")) } else { Ok(()) };
+    }
+    let bytes = std::fs::read(&manifest).map_err(|_| refuse("the managed engine manifest is unreadable"))?;
+    if bytes.len() > 1_048_576 {
+        return Err(refuse("the managed engine manifest is too large"));
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| refuse("the managed engine manifest is invalid"))?;
+    if value["format"] != "axiom-postgres-runtime/v1" {
+        return Err(refuse("the managed engine manifest has an unsupported format"));
+    }
+    if value["version"].as_str().and_then(|v| v.split('.').next()) != Some(major.to_string().as_str())
+        || value["files"]["bin/initdb"].as_str().is_none()
+        || value["files"]["bin/postgres"].as_str().is_none()
+    {
+        return Err(refuse("the managed engine manifest lacks the version or executable hashes"));
+    }
+    let files = value["files"].as_object().ok_or_else(|| refuse("the managed engine manifest lists no file hashes"))?;
+    for (name, hash) in files {
+        if !acore::database::project::validate_path(name) {
+            return Err(refuse("the managed engine manifest lists an invalid path"));
+        }
+        let asset = std::fs::read(root.join(name)).map_err(|_| refuse("a managed engine file is missing"))?;
+        if hash.as_str() != Some(axiom_database::digest(&asset).as_str()) {
+            return Err(refuse("a managed engine file does not match its hash"));
+        }
+    }
+    Ok(())
 }
 
 /// `postgres (PostgreSQL) 17.11 (Homebrew)` → 17.
@@ -901,14 +1008,7 @@ fn free_port() -> DriverResult<u16> {
 
 /// A session on the local server, built by the development database path.
 async fn connect(dir: &Path, port: u16, database: &str) -> DriverResult<axiom_database::developer::Session> {
-    let args = ConnectionArgs {
-        host: Some(HOST.into()),
-        port: Some(port),
-        database: Some(database.into()),
-        username: Some(SUPERUSER.into()),
-        ssl_mode: Some("disable".into()),
-        ..Default::default()
-    };
+    let args = connection_args(port, database);
     let connection = database_dev::resolve(&args, "postgresql", dir).map_err(|e| err(ErrorCategory::Validation, "LocalConnection", e.to_string()))?;
     let start = Instant::now();
     loop {

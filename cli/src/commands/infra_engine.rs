@@ -148,7 +148,32 @@ impl From<infra_engine::EngineError> for Fail {
 
 impl From<infra_sandbox::Error> for Fail {
     fn from(e: infra_sandbox::Error) -> Self {
-        Fail::new(e.code, e.message)
+        let message = sandbox_message(e.code, &e.message);
+        Fail::new(e.code, message)
+    }
+}
+
+/// The engine crate's message with recovery advice this CLI can follow: it
+/// has no Docker opt-in, no `--reinstall` flag and no `infra engines`
+/// command, so those hints become the steps that work.
+pub(super) fn sandbox_message(code: &str, message: &str) -> String {
+    match code {
+        "AXINFRA_SANDBOX_CLASS" => message.replace(
+            "it needs Docker; opt Docker in for this sandbox, or pin the resource to a live environment",
+            "it needs Docker, which the sandbox does not run; pin the resource to a live environment",
+        ),
+        "AXINFRA_ENGINE_QUARANTINED" => {
+            let list = infra_sandbox::install::engine_root()
+                .map(|r| r.join("quarantine.json").display().to_string())
+                .unwrap_or_else(|_| "quarantine.json in the engine folder".to_owned());
+            message
+                .replace("Use a CLI whose pin differs, or lift it with `axiom infra engines unquarantine`", "Use a CLI whose pin differs")
+                .replace("Retry with `--reinstall`", &format!("Remove its entry from {list}, then run `axiom infra sandbox up` again to reinstall it"))
+        }
+        "AXINFRA_ENGINE_CHANGED" => {
+            message.replace("remove it or run with --reinstall", "remove that folder, then run `axiom infra sandbox up` again to reinstall it")
+        }
+        _ => message.to_owned(),
     }
 }
 
@@ -1157,6 +1182,19 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(dir.join("database")).unwrap();
+    }
+
+    /// Engine messages that advise steps this CLI lacks are rewritten.
+    #[test]
+    fn sandbox_messages_advise_only_real_steps() {
+        let class = sandbox_message("AXINFRA_SANDBOX_CLASS", "cache.s (cache on aws) cannot run in a sandbox: it needs Docker; opt Docker in for this sandbox, or pin the resource to a live environment");
+        assert_eq!(class, "cache.s (cache on aws) cannot run in a sandbox: it needs Docker, which the sandbox does not run; pin the resource to a live environment");
+        let q = sandbox_message("AXINFRA_ENGINE_QUARANTINED", "aws-emulator@2.6.0 is quarantined (integrity, t). Retry with `--reinstall`");
+        assert!(q.contains("quarantine.json, then run `axiom infra sandbox up` again to reinstall it") && !q.contains("--reinstall"), "{q}");
+        let op = sandbox_message("AXINFRA_ENGINE_QUARANTINED", "x@1 is quarantined (operator, t). Use a CLI whose pin differs, or lift it with `axiom infra engines unquarantine`");
+        assert!(op.ends_with("Use a CLI whose pin differs") && !op.contains("engines"), "{op}");
+        let changed = sandbox_message("AXINFRA_ENGINE_CHANGED", "/e/aws-emulator/2.6.0 exists with different bytes or no valid receipt; remove it or run with --reinstall");
+        assert_eq!(changed, "/e/aws-emulator/2.6.0 exists with different bytes or no valid receipt; remove that folder, then run `axiom infra sandbox up` again to reinstall it");
     }
 
     fn fail(f: Fail) -> Done {

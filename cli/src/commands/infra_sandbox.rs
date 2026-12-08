@@ -374,7 +374,7 @@ fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedResource>, F
 pub(super) fn check_classes(resources: &[PlannedResource]) -> std::result::Result<Vec<(String, classes::SandboxClass)>, Fail> {
     classes::check_plan(resources, false).map_err(|e| {
         let class = classes::SandboxClass::Unsupported.as_str();
-        Fail::new(e.code, format!("{} (sandbox class: {class})", e.message))
+        Fail::new(e.code, format!("{} (sandbox class: {class})", eng::sandbox_message(e.code, &e.message)))
     })
 }
 
@@ -915,6 +915,8 @@ mod tests {
         let fail = dispatch(dir.path(), &SandboxAction::Up { env: None }).await.err().expect("refused");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_CLASS", "{}", fail.message);
         assert!(fail.message.contains("cache"), "{}", fail.message);
+        assert!(fail.message.contains("cannot run in a sandbox") && fail.message.contains("(sandbox class: unsupported)"), "{}", fail.message);
+        assert!(!fail.message.contains("opt Docker in"), "{}", fail.message);
         assert!(!dir.path().join(SANDBOX_DIR).exists());
     }
 

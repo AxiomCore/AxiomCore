@@ -678,6 +678,9 @@ pub async fn start_listed(project_root: &Path, state: &State) -> DriverResult<Ve
             LocalDriver::write_record(&dir, &record)?;
         }
         start_postgres(&tools, &data, port, &dir.join("postgres.log")).await?;
+        // Accepting TCP is not accepting sessions ("the database system is
+        // starting up"): wait for a real one before callers connect.
+        connect(&dir, port, &pg.database).await?;
         started.push((row.physical_name.clone(), port, port != pg.port));
     }
     Ok(started)

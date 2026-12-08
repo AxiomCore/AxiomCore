@@ -223,6 +223,16 @@ pub(super) async fn provision_environment(infra_root: &Path, environment: &str) 
             && plan.resources.iter().any(|r| r.provider == p.id)
             && !super::infra_local::provider_is_local_only(plan, &p.id)
     });
+    // Servers stopped by `sandbox down`, a reboot or a crash start again
+    // first, so the plan and the fidelity report see them running.
+    let env_key = infra_model::identity::environment_key(environment, None);
+    let state = project.store().map_err(fail)?.read(&env_key).map_err(|e| fail(e.into()))?;
+    if let Some(state) = &state {
+        let started = super::infra_local::start_listed(&root, state).await.map_err(|e| anyhow::anyhow!("{}: {}", e.provider_code, e.message))?;
+        for (name, port, _) in &started {
+            eprintln!("Local database server {name} started on 127.0.0.1:{port}");
+        }
+    }
     if needs_engine {
         let up = super::infra_sandbox::up(&project, environment).await.map_err(fail)?;
         eprintln!("{}", up.human.trim_end());
@@ -262,18 +272,11 @@ pub(super) async fn provision_environment(infra_root: &Path, environment: &str) 
         let applied = applied.map_err(fail)?;
         eprintln!("{}", applied.human.trim_end());
     }
-    // Servers stopped by `sandbox down`, a reboot or a crash start again.
-    let env_key = infra_model::identity::environment_key(environment, None);
-    let state = project.store().map_err(fail)?.read(&env_key).map_err(|e| fail(e.into()))?;
-    if let Some(state) = &state {
-        let started = super::infra_local::start_listed(&root, state).await.map_err(|e| anyhow::anyhow!("{}: {}", e.provider_code, e.message))?;
-        for (name, port, _) in &started {
-            eprintln!("Local database server {name} started on 127.0.0.1:{port}");
-        }
-        let outputs = super::infra_link::environment_dir(&root, environment, None).join("outputs.json");
-        if started.iter().any(|(_, _, moved)| *moved) || !outputs.is_file() {
-            eng::write_outputs(&project, environment, &target, &imports, false).map_err(fail)?;
-        }
+    // Nothing applied: outputs are written again from the state anyway (a
+    // moved server port, a changed plan, a missing file). Same bytes when
+    // nothing changed.
+    if pending == 0 && state.is_some() {
+        eng::write_outputs(&project, environment, &target, &imports, false).map_err(fail)?;
     }
     Ok(())
 }

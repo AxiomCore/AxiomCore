@@ -455,6 +455,12 @@ fn sibling_contracts(infra: &InfraProject, backend: &BackendBuilt) -> Result<Vec
 
 /// Run the link step for `job`. Errors are printed and fail; nothing is written.
 pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
+    let outputs = read_outputs(&environment_dir(&job.infra.root, job.environment, job.instance))?;
+    link_job_with(job, outputs.as_ref())
+}
+
+/// `link_job` with the outputs given (`None`: link as if none were applied).
+fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>) -> Result<Linked> {
     let siblings_owned = sibling_contracts(job.infra, job.backend)?;
     let siblings: Vec<SiblingInput<'_>> = siblings_owned
         .iter()
@@ -462,7 +468,6 @@ pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
         .collect();
     let env_dir = environment_dir(&job.infra.root, job.environment, job.instance);
     let dir = env_dir.join(workload_dir_name(&job.workload));
-    let outputs = read_outputs(&env_dir)?;
     let previous = std::fs::read(dir.join("link.json")).ok().and_then(|b| LinkRecord::from_canonical_bytes(&b).ok());
     let contract_sha256 = Sha256Digest::parse(&job.backend.plan.contract_sha256)
         .ok_or_else(|| anyhow!("the backend plan's contractSha256 is not a digest"))?;
@@ -481,7 +486,7 @@ pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
             lock_entry: job.backend.lock_entry.as_ref(),
         },
         siblings: &siblings,
-        outputs: outputs.as_ref(),
+        outputs,
         target: job.target,
         approval: if job.plan_mode { Approval::PlanMode } else { Approval::Auto },
         previous: previous.as_ref(),
@@ -630,8 +635,10 @@ impl DevSession {
     /// `check` without the values: link errors and adapters the development
     /// host lacks. `axiom run` runs it before the sandbox starts, because
     /// `INFRA_` values exist only once the environment is applied.
+    /// Outputs are not read: the environment is applied right after, which
+    /// writes them again (they may be stale or absent before).
     pub fn check_link(&self, backend: &BackendBuilt) -> Result<()> {
-        let linked = link_job(&self.job(backend))?;
+        let linked = link_job_with(&self.job(backend), None)?;
         if let Some(deployment) = &linked.output.deployment {
             check_providers(deployment)?;
         }

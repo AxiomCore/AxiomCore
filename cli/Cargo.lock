@@ -544,6 +544,7 @@ dependencies = [
  "axiom-extension-host",
  "axiom-extension-kernel",
  "axiom-lib",
+ "axiom-server-signers",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -552,8 +553,10 @@ dependencies = [
  "futures",
  "hex",
  "hmac 0.12.1",
+ "http 1.4.0",
  "jsonwebtoken",
  "libc",
+ "md5",
  "percent-encoding",
  "rand 0.8.6",
  "redis",
@@ -572,6 +575,19 @@ dependencies = [
  "url",
  "uuid",
  "wasmparser 0.240.0",
+ "zeroize",
+]
+
+[[package]]
+name = "axiom-server-signers"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "http 1.4.0",
+ "ring",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

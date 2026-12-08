@@ -8,6 +8,7 @@ version = "0.1.4"
 dependencies = [
  "anyhow",
  "axiom-lib",
+ "axiom-terraform",
  "axiom-ui",
  "base64 0.22.1",
  "dashmap 6.1.0",
@@ -286,6 +287,7 @@ dependencies = [
  "axiom-lib",
  "axiom-mock",
  "axiom-server",
+ "axiom-terraform",
  "axiom-test-runner",
  "axiom-ui",
  "axum",
@@ -537,6 +539,7 @@ dependencies = [
  "axiom-extension-host",
  "axiom-extension-kernel",
  "axiom-lib",
+ "axiom-server-signers",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -545,8 +548,10 @@ dependencies = [
  "futures",
  "hex",
  "hmac 0.12.1",
+ "http 1.4.0",
  "jsonwebtoken",
  "libc",
+ "md5",
  "percent-encoding",
  "rand 0.8.6",
  "redis",
@@ -566,6 +571,31 @@ dependencies = [
  "uuid",
  "wasmparser 0.240.0",
  "zeroize",
+]
+
+[[package]]
+name = "axiom-server-signers"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "http 1.4.0",
+ "ring",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "axiom-terraform"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "hcl-edit",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

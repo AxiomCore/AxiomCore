@@ -27,6 +27,8 @@ axiom-extension-abi = { path = "../../axiom-runtime/extensions/abi" }
 axiom-extension-broker = { path = "../../axiom-runtime/extensions/broker", features = ["dev-replay-tape"] }
 axiom-extension-kernel = { path = "../../axiom-runtime/extensions/kernel" }
 acore = { path = "../../acore" }
+# IF7: Terraform import capture (the OpenTofu runner; never the test-only apply).
+axiom-terraform = { path = "../../acore/crates/axiom-terraform", features = ["capture"] }
 acore-diff = { path = "../../acore-diff" }
 axiom-mock = { path = "../../axiom-mock" }
 axiom-test-runner = { path = "../../axiom-test-runner" }

@@ -117,6 +117,9 @@ pub enum InfraAction {
     /// Pin the backend and database projects' current artifacts in
     /// .axiom/AxiomProjects.lock (owner-only). Builds nothing.
     Lock,
+    /// Read a Terraform root's evidence and report what Axiom can use from it
+    /// (`capture`, `status`, `report`). Never writes to Terraform resources.
+    Import(super::infra_import::ImportArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -149,6 +152,9 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
                 args.json,
             )
             .await
+        }
+        InfraAction::Import(import) => {
+            super::infra_import::execute(import, args.project.as_deref(), args.entry.as_deref(), args.json)
         }
         _ => execute(args),
     };
@@ -217,6 +223,9 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         }
         InfraAction::Link { .. } => bail!("internal: `infra link` runs through `handle`"),
         InfraAction::Lock => super::infra_link::infra_lock(&start, args.json),
+        InfraAction::Import(import) => {
+            super::infra_import::execute(import, args.project.as_deref(), args.entry.as_deref(), args.json)
+        }
     }
 }
 

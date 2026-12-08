@@ -697,7 +697,14 @@ async fn reset(p: &Project, env: &str, apply: bool) -> Res {
 
 /// Stop every engine of the sandbox, then prove it: no recorded pid alive
 /// and every recorded port free (or held by someone else, reported).
-fn stop_and_check(place: &Place, destroy: bool) -> std::result::Result<(Vec<i32>, Vec<u16>, Vec<Value>), Fail> {
+/// What `stop_and_check` stopped and found.
+struct Stopped {
+    pids: Vec<i32>,
+    ports: Vec<u16>,
+    held: Vec<Value>,
+}
+
+fn stop_and_check(place: &Place, destroy: bool) -> std::result::Result<Stopped, Fail> {
     let sup = place.supervisor();
     let state = sup.read_state()?;
     let pids: Vec<i32> = state.as_ref().map(|s| s.engines.iter().filter_map(|r| r.pid).collect()).unwrap_or_default();
@@ -715,11 +722,11 @@ fn stop_and_check(place: &Place, destroy: bool) -> std::result::Result<(Vec<i32>
         .iter()
         .filter_map(|port| process::port_listener(*port).map(|pid| json!({"port": port, "pid": pid})))
         .collect();
-    Ok((pids, ports, held))
+    Ok(Stopped { pids, ports, held })
 }
 
 fn down(place: &Place) -> Res {
-    let (pids, ports, held) = stop_and_check(place, false)?;
+    let Stopped { pids, ports, held } = stop_and_check(place, false)?;
     let env = &place.env;
     let human = if pids.is_empty() {
         format!("Sandbox `{env}` was not running; data kept")
@@ -735,7 +742,7 @@ fn down(place: &Place) -> Res {
 
 fn destroy(place: &Place, project: Option<&Project>) -> Res {
     let env = &place.env;
-    let (pids, _, _) = stop_and_check(place, true)?;
+    let Stopped { pids, .. } = stop_and_check(place, true)?;
     let retired = match project {
         Some(p) => retire_state(p, env)?,
         None => None,

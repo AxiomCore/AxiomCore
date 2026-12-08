@@ -411,6 +411,116 @@ reader prints `AIN393` as `AIN393: contracts.{n}.baseUrlFrom: {message}`. See
 | `AIN392` | `{reference}` is not `<infrastructure alias>.<output name>`; Output `{output}` is not a valid baseUrl value: its type is `{type}`, not string; Output `{output}` is not a valid baseUrl value for `{env}`: `{reason}` | error | Use a `String` output whose value is an `https` URL, or `http` on 127.0.0.1, localhost or [::1] in an emulated environment, with no credentials, query or fragment. |
 | `AIN393` | Only declared outputs may reach a frontend; `{reference}` is a resource attribute, or `{reference}` is not an output of `{namespace}` | error | Publish the value through an `output` with `public: true` and name that output. |
 
+### Terraform import
+
+Reading a Terraform or OpenTofu root, capturing its evidence and promoting
+its resources print these codes. Severities marked "information" appear in
+`axiom infra import report` and in the editor, not as `axiom infra check`
+failures. See [Import Terraform](/infrastructure/terraform).
+
+<StatusNote status="experimental" title="Experimental">
+Importing Terraform is Experimental. Message wording can change; the codes are
+stable.
+</StatusNote>
+
+#### Reading the root
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN150` | `amends "axiom-terraform:…"` must be the first declaration, appear once, and name a directory inside the workspace | error | Put one `amends "axiom-terraform:<dir>"` first in the entry file, with a relative directory. |
+| `AIN151` | Terraform alias `{alias}` is not declared as `[terraform.{alias}]` in AxiomDeps.toml | error | Add `[terraform.<alias>] path = "<dir>"` to `AxiomDeps.toml`, or fix the alias. |
+| `AIN400` | Terraform root `{root}` is not a directory or contains no `.tf` or `.tf.json` file | error | Name the folder that holds the root's `.tf` files. |
+| `AIN401` | Terraform root `{target}` is outside the workspace or is a remote source; only local directories are read | error | Move the root inside the workspace, or add an `AxiomWorkspace.toml` to a folder that holds both. |
+| `AIN402` | Cannot parse `{file}` at `{line}`:`{column}`: `{message}` | error | Fix the syntax; `tofu validate` reports the same error. |
+| `AIN403` | Cannot parse JSON-syntax file `{file}` at `{line}`:`{column}`: `{message}` | error | Fix the JSON syntax. |
+| `AIN404` | Unknown block type `{kind}` in `{file}`; carried, not evaluated | warning | None needed. The block is carried without evaluation. |
+| `AIN405` | `{construct}` is recognised but not modelled; dependent values are unknown | information | None needed. Values that depend on it are unknown at `source`; capture evidence to know them. |
+| `AIN406` | `{file}` is a Terraform Stacks, query or test file; these are not read | error | Remove the file from the root, or ignore the error if the file is not part of the root. |
+| `AIN407` | Dialect feature `{feature}` (`{dialect}`) seen at `{span}` | information | None needed. |
+| `AIN408` | `required_version = "{constraint}"` is not satisfied by the capture tool `{tool} {version}` | warning | Capture with a tool version the root accepts (`--tool <path>`), or relax `required_version`. |
+| `AIN409` | No `.terraform.lock.hcl` in `{root}`; provider versions cannot be pinned | warning | Run `tofu init` in the root and commit `.terraform.lock.hcl`. |
+| `AIN410` | `{address}` is declared twice (`{span1}`, `{span2}`) | error | Remove one of the two declarations. |
+| `AIN411` | Override file `{file}` uses a merge the reader does not implement; `{address}` is conditional | warning | Merge the override into the main file, or accept that the resource is conditional. |
+| `AIN412` | Backend `{type}` is partially configured; state location is not in source | information | None needed. Capture state with `--state` when you need deployed values. |
+| `AIN413` | Module `{address}` has remote source `{source}`; it is opaque without plan evidence | information | Capture plan evidence, or vendor the module as a local module. |
+| `AIN414` | Local module `{address}` is outside the workspace, is in a cycle, or is more than 16 levels deep | error | Keep local modules inside the workspace, without cycles, at most 16 deep. |
+| `AIN415` | Root `{root}` exceeds the limit on `{limit}` | error | Split the root, or remove large generated files from it. |
+| `AIN416` | `{file}` is not valid UTF-8 | error | Save the file as UTF-8. |
+| `AIN417` | Malformed type constraint for variable `{name}` | error | Fix the variable's `type`. |
+| `AIN418` | Two Terraform aliases name the same root `{root}` | error | Keep one alias per root. |
+| `AIN420` | Variable `{name}` has no default and no value in `vars:`; `{n}` values depend on it | information | Give the variable a value in a `vars:` file, or a default. |
+| `AIN421` | `{address}` is conditional: `{reason}` (`{origins}`) | warning at `source`, error at `plan` or `state` | Give the values in a `vars:` file, or capture evidence. |
+| `AIN422` | `{address}` instances decided only by assuming variable defaults (`{origins}`) | information | Give the values in a `vars:` file if the defaults are not what you deploy. |
+| `AIN423` | Function `{name}` is not implemented; the result is unknown | information | None needed. Capture evidence when a binding needs the value. |
+| `AIN424` | Expression at `{span}` would fail in Terraform: `{message}` | warning | Fix the expression; Terraform would refuse it too. |
+| `AIN425` | `{name}()` is impure; the result is unknown | information | None needed. Capture evidence when a binding needs the value. |
+| `AIN426` | Data source `{address}` is read only from evidence; unknown at tier `source` | information | Capture plan or state evidence to read the data source's values. |
+| `AIN427` | `{address}.{attribute}` is computed by the provider; unknown at tier `source` | information | Capture state evidence to read the value. |
+| `AIN428` | File function at `{span}` refused: `{rule}`; the result is unknown | warning | Keep files read by `file()` and similar functions inside the workspace. |
+| `AIN429` | Environment variables (`TF_VAR_*`) are never read; `{name}` uses its default or is unknown | information | Put the value in a `vars:` file. |
+| `AIN430` | Cycle among locals: `{cycle}` | error | Break the cycle between the locals. |
+| `AIN431` | Regular expression at `{span}` uses syntax outside RE2; the result is unknown | warning | Use RE2 syntax, or capture evidence. |
+| `AIN432` | `dynamic "{name}"` in `{address}` iterates an unknown collection | information | Give the collection's values in a `vars:` file, or capture evidence. |
+| `AIN433` | `{address}` keys are values of `{origins}`; addresses cannot be known without values or evidence | warning | Give the values in a `vars:` file, or capture evidence. |
+| `AIN434` | A `validation`, `precondition` or `check` at `{span}` is false for the given values | warning | Check the values in your `vars:` files. |
+| `AIN435` | Variable `{name}` is sensitive; its value is withheld in the IR | information | None needed. |
+| `AIN436` | Value for `{name}` from `{file}` does not convert to `{type}`: `{message}` | error | Fix the value in the var file. |
+| `AIN437` | `terraform.workspace` used at `{span}`; state the workspace to evaluate it | information | None needed. Capture with `--workspace` to read a non-default workspace. |
+
+#### Evidence and capture
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN440` | `evidence: {tier}` requested for `{root}` but no `{kind}` capture exists; run `axiom infra import capture` | error | Run `axiom infra import capture` with `--plan` or `--state`, or lower the tier. |
+| `AIN441` | Evidence for `{root}` is stale: `{files}` changed since `{capturedAt}` | warning at `source`, error at `plan` or `state` | Capture again. |
+| `AIN442` | Var files differ from the capture (`{expected}` vs `{actual}`), or were not declared at capture | warning at `source`, error at `plan` or `state` | Capture again with the var files the project uses (`--var-file`). |
+| `AIN443` | Provider lock changed since the capture | warning at `source`, error at `plan` or `state` | Capture again after the provider lock change. |
+| `AIN444` | Evidence file for `{root}` does not match its lock digest; it was edited or partly written | error | Capture again. Do not edit evidence files. |
+| `AIN445` | Evidence or lock format `{format}` is not supported by this CLI | error | Use a CLI that reads this format, or capture again. |
+| `AIN446` | Input JSON `format_version` `{v}` is not major version 1 | error | Produce the JSON with a supported tool version. |
+| `AIN447` | Capture tool not identified; pass `--tool opentofu` or `--tool terraform` | information | Pass `--tool opentofu` or `--tool terraform` with `--from-json`. |
+| `AIN448` | Evidence for `{root}` is `{days}` days old | warning | Capture again to refresh the evidence. |
+| `AIN449` | The plan reports `errored: true`; capture refused | error | Fix the plan errors, then capture again. |
+| `AIN450` | Sanitiser canary gate found a withheld value at `{path}`; nothing was written | error | Nothing was written. Report the path: a sensitive value escaped redaction. |
+| `AIN451` | A sensitive value is used as an instance or map key at `{address}`; capture refused | error | Do not key instances or maps by a sensitive value. |
+| `AIN452` | `{n}` values withheld in `{root}` (`{byReason}`) | information | None needed. |
+| `AIN453` | Evidence and source disagree at `{address}`: `{detail}` | information or warning | Capture again if the source changed since the capture. |
+| `AIN454` | `{address}` is in source but has no instances in the evidence | information | Capture again, or check the resource's count or condition. |
+| `AIN455` | Provider `{source} {version}` is not in the catalog; schema-based redaction was not applied | warning | None needed. Values Terraform marks sensitive are still withheld. |
+| `AIN456` | Evidence root `{a}` does not match `{b}` | error | Capture again for this root. |
+| `AIN457` | The JSON's configuration does not match the current source (`{n}` addresses differ); pass `--allow-config-drift` to accept | error | Produce the plan from the current source, or pass `--allow-config-drift`. |
+| `AIN458` | Input JSON exceeds `{limit}` | error | Capture a smaller plan or state, for example per root. |
+| `AIN459` | State lineage changed since the previous capture (`{old}` → `{new}`) | warning | Check that the backend points at the state you expect. |
+| `AIN491` | Axiom never downloads `terraform`; use the managed OpenTofu or `--tool <path>` | error | Use the managed OpenTofu, or pass `--tool <path>` to an installed binary. |
+
+#### Mapping and promotion
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN460` | `{address}` is carried as an unpromoted Terraform resource | information | None needed. Promote it with `from:` if a backend needs it and it is promotable. |
+| `AIN461` | `{address}` cannot become `{kind}`: argument `{path}` is not understood by the mapping | error on a `from:` promotion, information in the report | Remove the argument in Terraform, or leave the resource unpromoted. |
+| `AIN462` | `{address}` cannot become `{kind}`: `{path}` is unknown at tier `{tier}` | error | Capture evidence for a higher tier, or set the value in source. |
+| `AIN463` | `from: {ref}` names no imported resource | error | Fix the address; `axiom infra import report --json` lists every address. |
+| `AIN464` | Terraform type `{type}` has no mapping to `{kind}` | error | Declare the kind the type maps to. See [promotable types](/infrastructure/terraform-promotion#promotable-types). |
+| `AIN465` | `{address}` has `{n}` instances or is conditional; promotion needs one instance selector | error | Add an instance selector such as `[0]` or `["key"]`. |
+| `AIN466` | `{address}` joins its parent by a literal value; grouped only from plan or state | information | None needed. Capture evidence to group the resources. |
+| `AIN467` | Companion `{address}` has no parent, or more than one | warning | Check the companion's reference to its parent. |
+| `AIN468` | `{address}` carries a secret value; the value is not read | warning | None needed. Terraform keeps writing the secret's versions. |
+| `AIN469` | `{address}` (`{type}`) generates a secret into state | warning | None needed, or move the generated secret out of Terraform state. |
+| `AIN470` | `{address}` is an authoritative IAM resource on `{target}`; Axiom will not add bindings there | warning | Grant through Terraform for that target. |
+| `AIN471` | Grant in `{address}` cannot be normalised: `{reason}` | warning | None needed. The grant is not compared. |
+| `AIN472` | Derived grant `{grant}` is missing: `{principal}` needs `{actions}` on `{target}` | information | Add the grant in Terraform. |
+| `AIN473` | Existing grant `{id}` is not explained by any derived need | information | Review the grant; Axiom does not remove it. |
+| `AIN474` | Module `{address}` is opaque; its resources are unknown at tier `source` | information | Capture plan evidence to read the module's resources. |
+| `AIN475` | `{type}` from `{provider}` is not in the catalog; carried untyped | warning | None needed. The resource is carried without types. |
+| `AIN476` | Promotion of `{address}` to `{kind}` needs `{argument}` | error | Add the named argument, for example `purpose:` for a secret. |
+| `AIN477` | `{address}` is promoted twice (`{a}`, `{b}`) | error | Promote each instance once. |
+| `AIN478` | `from:` must be a Terraform reference, and with `from:` only `purpose` and `renamedFrom` are allowed; `{arg}` is owned by Terraform | error | Remove the argument; change it in Terraform instead. |
+| `AIN480` | `{address}` is owned by Terraform; Axiom does not write to it in `reference` mode | error | Change the resource in Terraform. |
+| `AIN496` | `{ref}` needs a value only known at tier `{tier}` (identity not in evidence) | error | Capture evidence for a tier that knows the value. |
+| `AIN497` | `terraform(...)` appears twice for root `{root}`, appears inside an environment, or uses `ownership: TerraformOwnership.driven`, which is not available yet | error | Keep one top-level `terraform(...)` per root, with `ownership: TerraformOwnership.reference` or no `ownership`. |
+
+
 ## Other diagnostic code families
 
 | Prefix | Produced by | Reference |

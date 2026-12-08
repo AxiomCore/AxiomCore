@@ -1,0 +1,138 @@
+---
+title: Promote Terraform resources
+description: Bind a Terraform bucket, secret or encryption key to an Acore declaration with from:, which Terraform types can be promoted, and the rules and refusals.
+pageType: reference
+---
+
+Promotion binds one Terraform resource instance to an Acore declaration. The
+declaration then behaves like any other resource of its kind: a backend can
+import it, workloads can bind it, and outputs can refer to it. Terraform
+keeps owning the resource, and Axiom never writes to it in a live
+environment.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Promoting Terraform resources is Experimental and is not in any released Axiom
+CLI yet. The set of promotable types and the mapped arguments can change
+between releases.
+</StatusNote>
+
+## Syntax
+
+```acore title="Acore excerpt"
+bucket logs(from: Terraform.aws_s3_bucket.logs)
+bucket archive(from: Terraform.aws_s3_bucket.counted[0])
+bucket euFiles(from: Terraform.aws_s3_bucket.regional["eu-west-1"])
+encryptionKey main(from: Terraform.aws_kms_key.main)
+secret api(from: Terraform.aws_secretsmanager_secret.api, purpose: SecretPurpose.signRequest)
+```
+
+The form is `<kind> <name>(from: <Terraform reference>)`, as a top-level
+declaration. The reference starts with `Terraform` for the `amends` root, or
+with a `use terraform` name, and names a managed resource, with a module path
+and selectors where needed. Promotion is always written by you: nothing is
+promoted automatically, and `axiom init --module axiom-terraform` writes the
+candidates as commented-out lines.
+
+| Rule | Code |
+| --- | --- |
+| `from:` is a reference to a Terraform managed resource, not a data source and not an attribute. | `AIN478` |
+| Besides `from:`, only `purpose` and `renamedFrom` are allowed. Every other argument is owned by Terraform. | `AIN478` |
+| The declaration is at the top level, not inside a composite kind. | `AIN478` |
+| A resource with `count` or `for_each`, or one that is conditional, needs one instance selector: `[0]` or `["key"]`. | `AIN465` |
+| The address exists in the root. | `AIN463` |
+| The Terraform type maps to the declared kind. | `AIN464` |
+| An instance is promoted once. | `AIN477` |
+| A secret needs `purpose`. | `AIN476` |
+
+## Promotable types
+
+| Terraform type | Kind | Arguments Axiom reads (mapped) |
+| --- | --- | --- |
+| `aws_s3_bucket` | `bucket` | `bucket` |
+| `google_storage_bucket` | `bucket` | `name`, `location`, `versioning.enabled`, lifecycle `action.type`, `condition.age` and `condition.matches_prefix`, `cors`, `encryption.default_kms_key_name`, `public_access_prevention`, `uniform_bucket_level_access` |
+| `cloudflare_r2_bucket` | `bucket` | `name` |
+| `aws_kms_key` | `encryptionKey` | `enable_key_rotation`, `rotation_period_in_days` |
+| `google_kms_crypto_key` | `encryptionKey` | `name`, `rotation_period` |
+| `aws_secretsmanager_secret` | `secret` | `name` |
+| `google_secret_manager_secret` | `secret` | `secret_id`, `replication` |
+
+A promoted row uses the project's provider of the matching kind (`aws` for
+`aws_*`, `gcp` for `google_*`), or the default provider.
+
+Every other argument of a promotable resource is either **carried** or
+**blocking**:
+
+- A carried argument, such as `tags`, `labels` or `force_destroy`, is known to
+  the mapping but has no Axiom property. It stays in Terraform and does not
+  stop promotion.
+- A blocking argument is one the mapping does not understand, such as
+  `website` on a Cloud Storage bucket, `replica` on an AWS secret, or a Cloud
+  KMS key whose `purpose` is not `ENCRYPT_DECRYPT`. The report shows the
+  resource as `blocked`, and promoting it is `AIN461` naming the argument.
+
+A mapped argument whose value is unknown at the root's tier is `AIN462`.
+Capture evidence for a higher tier, or set the value in source.
+
+Companion resources join their parent automatically. An
+`aws_s3_bucket_versioning` resource, for example, supplies the promoted
+bucket's versioning. A Cloud Storage bucket whose
+`encryption.default_kms_key_name` points at a promoted Cloud KMS key gets
+that key as its `encryption`.
+
+## Secrets
+
+A promoted secret binds the secret container, never its value. Pick the
+`purpose` the backend uses it for: `signRequest`, `authenticateHttp`,
+`verifyToken`, `connectDatabase` or `authenticateWorker`.
+
+When Terraform also manages a version resource holding the value (for example
+`aws_secretsmanager_secret_version`), the compiler warns with `AIN468`: Axiom
+binds the secret, and Terraform keeps writing its versions. When the value is
+generated into Terraform state (for example by `random_password`), it also
+warns with `AIN469`.
+
+## What promotion changes
+
+| Before | After |
+| --- | --- |
+| The resource is read for values only and is not in the plan. | The plan has a row for it with origin `terraform` and the Terraform address. |
+| References to its attributes are inlined as literals when known. | References to the promoted declaration, such as `Buckets.logs.name`, resolve to the plan row. |
+| A backend cannot import it. | A backend can declare it with `from:` through the infrastructure package. |
+
+The plan also lists each root the project reads, with its ownership
+(`reference`) and the digests of its source and evidence lock.
+
+In a live environment, a promoted resource is read-only: Axiom never plans a
+create, update or delete for it. An `override` of a promoted resource is
+`AIN242`, and a plan that would write it is `AIN480`. Its identities (name,
+ARN, URL) come from evidence at the requested tier; a binding that needs an
+identity the tier does not know is `AIN496`.
+
+## Example
+
+```acore title="main.acore"
+amends "axiom-terraform:../terraform/main"
+project(id: "shop.infra", version: "1.0.0")
+provider cloud(kind: ProviderKind.aws)
+environment dev(mode: EnvironmentMode.emulated)
+terraform(evidence: TerraformEvidence.source)
+
+bucket logs(from: Terraform.aws_s3_bucket.logs)
+encryptionKey main(from: Terraform.aws_kms_key.main)
+output logsName(value: Buckets.logs.name)
+```
+
+```bash title="Terminal: the project folder"
+axiom infra check
+axiom infra import report
+```
+
+`axiom infra check` exits 0, and the report now counts the two resources as
+`promoted`.
+
+## Related
+
+- [Import Terraform](/infrastructure/terraform)
+- [Terraform evidence](/infrastructure/terraform-evidence)
+- [Use infrastructure in a backend](/infrastructure/backend-import)
+- [Terraform import error codes](/reference/error-codes#terraform-import)

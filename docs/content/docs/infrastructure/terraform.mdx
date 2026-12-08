@@ -1,0 +1,323 @@
+---
+title: Import Terraform
+description: Read an existing Terraform or OpenTofu root from an infrastructure project, refer to its values, see what Axiom can use, and keep Terraform as the owner.
+pageType: guide
+---
+
+An infrastructure project can read an existing Terraform or OpenTofu root.
+The compiler parses the root's `.tf` and `.tf.json` files, works out its
+resources and values, and lets your Acore source refer to them. You can then
+bind selected Terraform resources to Axiom declarations with `from:`, so a
+backend can use a bucket, secret or encryption key that Terraform manages.
+
+Terraform stays the owner. Axiom never creates, changes or deletes a resource
+it reads from a Terraform root, and the commands on this page never apply a
+plan.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Importing Terraform is Experimental and is not in any released Axiom CLI yet.
+Source, messages, generated files and command output can change between
+releases.
+</StatusNote>
+
+## How it fits
+
+```mermaid title="Reading a Terraform root"
+flowchart LR
+  T[Terraform root .tf files] --> C[infrastructure compiler]
+  E[evidence, optional] --> C
+  A[main.acore with amends or use terraform] --> C
+  C --> R[infra import report]
+  C --> P[plan with read-only Terraform rows]
+```
+
+The compiler reads three inputs: your `.acore` source, the Terraform root, and
+optional evidence that `axiom infra import capture` writes from a plan, state
+or outputs. Evidence makes more values known. See
+[Terraform evidence](/infrastructure/terraform-evidence).
+
+| Mode | What it means | Available |
+| --- | --- | --- |
+| Reference | Terraform owns every resource in the root. Axiom reads their values and can bind promoted resources read-only. | Experimental |
+| Driven | Axiom runs Terraform to apply changes. | Coming soon. `ownership: TerraformOwnership.driven` is refused with `AIN497`. |
+
+## Before you start
+
+- The Axiom CLI built from source with the infrastructure commands.
+- A Terraform or OpenTofu root: a folder whose `.tf` or `.tf.json` files sit
+  directly in it. Local modules (`source = "./..."`) are read too.
+- A workspace that holds both the root and the new project. The workspace is
+  the folder of the nearest `AxiomWorkspace.toml` at or above the
+  infrastructure project; without one, it is the project folder itself. The
+  compiler never reads a Terraform file outside the workspace (`AIN401`).
+
+No cloud credentials, no network and no Terraform binary are needed to read
+the source.
+
+## Create a project from a root
+
+`axiom init --module axiom-terraform` writes a new infrastructure project that
+reads one root. Run it from the workspace folder:
+
+```text title="Workspace layout"
+work/
+  AxiomWorkspace.toml        (empty file)
+  terraform/main/main.tf     (buckets, a KMS key, a secret, a queue, module "site")
+  terraform/main/site/main.tf
+```text title="Workspace layout"
+work/
+  AxiomWorkspace.toml        (empty file)
+  terraform/main/main.tf
+```
+
+```bash title="Terminal: work/"
+axiom init apps/infra --module axiom-terraform --from terraform/main
+```
+
+```text title="Output"
+Created an infrastructure project in apps/infra that reads the Terraform root ../../terraform/main.
+  AxiomDeps.toml
+  main.acore: 6 resources, 5 promotable; 6 commented-out `from:` lines, 0 notes
+Next:
+  axiom infra import report --project apps/infra   # what Axiom can read from the root
+  axiom infra import capture --project apps/infra --plan   # optional: plan evidence for later tiers
+Uncomment a `from:` line to let Axiom bind that resource. Terraform keeps owning it.
+```text title="Output"
+Created an infrastructure project in apps/infra that reads the Terraform root ../../terraform/main.
+  AxiomDeps.toml
+  main.acore: 9 resources, 8 promotable (listed as commented-out `from:` lines)
+Next:
+  axiom infra import report --project apps/infra   # what Axiom can read from the root
+  axiom infra import capture --project apps/infra --plan   # optional: plan evidence for later tiers
+Uncomment a `from:` line to let Axiom bind that resource. Terraform keeps owning it.
+```
+
+The command writes exactly two files:
+
+```toml title="apps/infra/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+```
+
+```acore title="apps/infra/main.acore"
+amends "axiom-terraform:../../terraform/main"
+project(id: "infra", version: "0.1.0")
+provider cloud(kind: ProviderKind.aws)
+environment dev(mode: EnvironmentMode.emulated)
+terraform(evidence: TerraformEvidence.source)
+
+// Resources Axiom can bind. Uncomment a line to promote that resource:
+// Axiom then reads it as the declared kind, and Terraform keeps owning it.
+// encryptionKey main(from: Terraform.aws_kms_key.main)
+// bucket logs(from: Terraform.aws_s3_bucket.logs)
+// bucket regionalEuWest1(from: Terraform.aws_s3_bucket.regional["eu-west-1"])
+// bucket regionalUsEast1(from: Terraform.aws_s3_bucket.regional["us-east-1"])
+// secret api(from: Terraform.aws_secretsmanager_secret.api, purpose: SecretPurpose.signRequest)  // pick the purpose: signRequest, authenticateHttp, verifyToken, connectDatabase or authenticateWorker
+// bucket assets(from: Terraform.module.site.aws_s3_bucket.assets)
+```acore title="apps/infra/main.acore (excerpt)"
+amends "axiom-terraform:../../terraform/main"
+project(id: "infra", version: "0.1.0")
+provider cloud(kind: ProviderKind.aws)
+environment dev(mode: EnvironmentMode.emulated)
+terraform(evidence: TerraformEvidence.source)
+
+// Resources Axiom can bind. Uncomment a line to promote that resource:
+// Axiom then reads it as the declared kind, and Terraform keeps owning it.
+// bucket logs(from: Terraform.aws_s3_bucket.logs)
+// bucket regionalEuWest1(from: Terraform.aws_s3_bucket.regional["eu-west-1"])
+// encryptionKey main(from: Terraform.aws_kms_key.main)
+// secret api(from: Terraform.aws_secretsmanager_secret.api, purpose: SecretPurpose.signRequest)  // pick the purpose: ...
+```
+
+Nothing is promoted until you uncomment a line. Each instance of a
+`promotable` resource gets one line. A promotable resource with no instance
+to list gets a note instead: its instances depend on values unknown from
+source, or it has none with the variables' defaults (for example
+`count = var.enabled ? 1 : 0`). Give the values in `vars:` or
+[capture evidence](/infrastructure/terraform-evidence), then write its line.
+
+| Option | Meaning |
+| --- | --- |
+| `<DIR>` | The new project folder. It must be empty or not exist yet. |
+| `--module axiom-terraform` | Create a project that reads a Terraform root. |
+| `--from <DIR>` | The Terraform root. Required. |
+| `--alias <ALIAS>` | Read the root through `use terraform` and a `[terraform.<alias>]` manifest entry instead of `amends`. The alias matches `[a-z][a-z0-9-]{0,62}`. |
+
+The provider kind is the one most of the root's resources use (`aws` for
+`aws_*`, `gcp` for `google_*`), else `aws`. The project id comes from the
+folder name. The command refuses a non-empty folder, a `--from` folder with no
+`.tf` or `.tf.json` file, and a root outside the workspace, and leaves nothing
+behind when it refuses.
+
+## Read a root with `amends`
+
+`amends` makes one Terraform root the base of the project. Its resources are
+under the `Terraform` namespace.
+
+```acore title="main.acore"
+amends "axiom-terraform:../terraform/main"
+project(id: "shop.infra", version: "1.0.0")
+provider cloud(kind: ProviderKind.aws)
+environment dev(mode: EnvironmentMode.emulated)
+terraform(evidence: TerraformEvidence.source)
+```
+
+| Rule | Code |
+| --- | --- |
+| `amends` is the first declaration of the entry file and appears once. | `AIN150` |
+| The target is `axiom-terraform:` followed by a relative directory path. Absolute paths, remote sources and other prefixes are refused. | `AIN150` |
+| The directory is inside the workspace. | `AIN401` |
+| The directory exists and holds a `.tf` or `.tf.json` file. | `AIN400` |
+| A project that reads a root declares `terraform(evidence:)`. | `AIN122` |
+
+## Read more roots with `use terraform`
+
+`use terraform` reads a root named in the manifest and gives it its own
+namespace. A project can read several roots this way, alongside one `amends`
+root.
+
+```toml title="AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+
+[terraform.legacy-net]
+path = "../terraform/network"
+```
+
+```acore title="main.acore"
+use terraform LegacyNet from "legacy-net"
+project(id: "shop.infra", version: "1.0.0")
+provider cloud(kind: ProviderKind.aws)
+environment dev(mode: EnvironmentMode.emulated)
+terraform(root: LegacyNet, evidence: TerraformEvidence.source)
+output flowLogs(value: LegacyNet.aws_s3_bucket.flow_logs.bucket)
+```
+
+| Rule | Code |
+| --- | --- |
+| The string is a `[terraform.<alias>]` alias from `AxiomDeps.toml`. | `AIN151` |
+| Two aliases do not name the same root. | `AIN418` |
+| The alias is not also a `[projects]` or `[packages]` alias, and the path is relative and normal. | `AIN131` |
+
+## The `terraform(...)` declaration
+
+Each root the project reads needs one top-level `terraform(...)`.
+
+| Argument | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `evidence` | `TerraformEvidence` | required | The tier the compiler reads the root at: `source`, `plan` or `state`. See [Evidence tiers](/infrastructure/terraform-evidence#evidence-tiers). |
+| `root` | `use terraform` name | the `amends` root | Which root this declaration configures. |
+| `vars` | list of strings | none | Var files, relative to the project and inside the workspace. `terraform.tfvars` and `*.auto.tfvars` in the root are read without listing them. |
+| `ownership` | `TerraformOwnership` | `reference` | Only `reference` is available. |
+
+A second `terraform(...)` for one root, or one inside an environment, is
+`AIN497`. Values differ per environment only through `vars:`.
+
+## Refer to Terraform values
+
+A reference names a resource, a data source or a module's resource, then an
+attribute:
+
+```acore title="Acore excerpt"
+output logsName(value: Terraform.aws_s3_bucket.logs.bucket)
+output firstCounted(value: Terraform.aws_s3_bucket.counted[0].bucket)
+output euBucket(value: Terraform.aws_s3_bucket.regional["eu-west-1"].bucket)
+output assets(value: Terraform.module.site.aws_s3_bucket.assets.bucket)
+```
+
+- `[0]` or `["key"]` selects one instance of a `count` or `for_each`
+  resource. Bracket selectors work only under `Terraform` or a
+  `use terraform` name (`AIN143`).
+- A resource inside a module is `Terraform.module.<name>.<type>.<name>`.
+  Resources inside a module called with `count` or `for_each` cannot be
+  referenced yet.
+- A value known at the root's tier is used as a literal. A value the tier does
+  not know is `AIN496`; capture evidence for a higher tier, or use a value that
+  is in source.
+- A withheld (sensitive) value is refused with `AIN264`.
+- An unknown address is `AIN463`. A Terraform resource in a mutating position,
+  such as an `override`, is `AIN265`.
+
+Values that only a provider knows after creation (an ARN, a generated ID) are
+unknown at `source` and known from `state` evidence. Data sources, such as
+`Terraform.data.aws_caller_identity.me.account_id`, are read only from
+evidence (`AIN426`).
+
+## See what Axiom can use
+
+`axiom infra import report` compiles the project and prints, per root, how
+many resources were read, how many have known instances, and what each
+Terraform type maps to.
+
+```bash title="Terminal: apps/infra"
+axiom infra import report
+```
+
+```text title="Output"
+terraform/main  tier declared, evidence missing
+  resources 6  decided: strict 6, with defaults 6  conditional 0
+  promoted 0  promotable 5  blocked 0  unpromoted 1  opaque modules 0  unsupported 0
+    aws_kms_key                                         1  promotable → encryptionKey
+    aws_s3_bucket                                       3  promotable → bucket
+    aws_secretsmanager_secret                           1  promotable → secret
+    aws_sqs_queue                                       1  unpromoted
+1 root, 6 resources, 4 types; strict 6, with defaults 6, conditional 0
+```text title="Output (excerpt)"
+terraform/main  tier declared, evidence missing
+  resources 9  decided: strict 7, with defaults 8  conditional 1
+  promoted 0  promotable 7  blocked 0  unpromoted 2  opaque modules 0  unsupported 0
+    aws_kms_key                                         1  promotable → encryptionKey
+    aws_s3_bucket                                       5  promotable → bucket
+    aws_sqs_queue                                       1  unpromoted
+1 root, 9 resources, 4 types; strict 7, with defaults 8, conditional 1
+```
+
+| Word | Meaning |
+| --- | --- |
+| `promoted` | A `from:` declaration binds it. |
+| `promotable` | It can be promoted with `from:`. |
+| `blocked` | It maps to a kind, but an argument the mapping does not understand prevents promotion (`AIN461`). |
+| `unpromoted` | Carried for reference only; it has no Axiom kind. |
+| `companion`, `container` | Joined to a parent resource, such as a bucket's versioning resource or a KMS key ring. |
+| `grant`, `principal`, `roleDefinition` | Access-control resources, read for comparison. |
+
+| Option | Meaning |
+| --- | --- |
+| `--root <DIR>` | Only this root: its directory as written, its path or its alias. |
+| `--json` | Print the `axiom-terraform-report/v1` document. |
+
+The counts of instances decided `strict` exclude instances that depend on a
+variable default. A `conditional` resource has instances that depend on
+values unknown at the tier (`AIN421`).
+
+## Ownership in reference mode
+
+| Element | What Axiom does |
+| --- | --- |
+| Unpromoted resource | Read for values. Never in the plan, so the engine cannot write it. |
+| Promoted resource | A plan row with origin `terraform`. In a live environment it is read-only: no create, update or delete. |
+| `override` of a Terraform-owned resource | Refused with `AIN242`. |
+| A plan that would write a Terraform-owned resource | Refused with `AIN480`. |
+
+## Limits
+
+| Limit | Code |
+| --- | --- |
+| Terraform inputs have their own size budget, separate from the Acore source budget. | `AIN415` |
+| `.terraform/`, `*.tfstate*` and `.env*` files are never read. | none |
+| Local module depth is at most 16, with no cycle and no module outside the workspace. | `AIN414` |
+| Remote modules are opaque without plan evidence. | `AIN413`, `AIN474` |
+| Terraform Stacks, query and test files are not read. | `AIN406` |
+| Environment variables (`TF_VAR_*`) are never read during compilation. | `AIN429` |
+
+Every Terraform diagnostic is listed under
+[Terraform import](/reference/error-codes#terraform-import) in the error codes.
+
+## Next steps
+
+- [Terraform evidence](/infrastructure/terraform-evidence): capture plan,
+  state or outputs evidence and check its status.
+- [Promote Terraform resources](/infrastructure/terraform-promotion): bind a
+  Terraform bucket, secret or encryption key with `from:`.
+- [Use infrastructure in a backend](/infrastructure/backend-import): call a
+  promoted resource from a backend.

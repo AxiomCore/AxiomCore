@@ -32,6 +32,7 @@ pub mod extensions_inspect;
 pub mod ownership_session;
 pub mod infra;
 pub mod infra_link;
+pub mod infra_engine;
 pub mod frontend_wiring;
 pub mod init;
 pub mod init_flutter;

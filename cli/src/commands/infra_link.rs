@@ -1005,3 +1005,46 @@ pub fn infra_lock(start: &Path, as_json: bool) -> Result<()> {
     }
     Ok(())
 }
+
+/// The link step in plan mode for every declared workload of `infra`, for
+/// the authority section of `axiom infra plan` and `apply` (IF4 design
+/// contract §1.1 item 2; part 50 §4.2). `None` when the project declares no
+/// workload. As the development link does, the infrastructure package and
+/// each backend's lock entry for it are brought up to date first; the
+/// backends are built into a staging folder and no link file is written.
+pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance: Option<&str>) -> Result<Option<Vec<LinkRecord>>> {
+    if infra.plan.workloads.is_empty() {
+        return Ok(None);
+    }
+    load_infra(&infra.root, true)?;
+    let backends = projects_of_kind(infra, "backend")?;
+    let staging = tempfile::tempdir()?;
+    let mut built: BTreeMap<String, BackendBuilt> = BTreeMap::new();
+    let mut records = Vec::new();
+    for w in &infra.plan.workloads {
+        let alias = &w.backend;
+        if !built.contains_key(alias) {
+            let Some((_, dir)) = backends.iter().find(|(a, _)| a == alias) else {
+                bail!("AIN306: workload backend `{alias}` is not a [projects.<alias>] entry with kind = \"backend\"");
+            };
+            let import = backend_import(dir)?.filter(|i| i.infra_root == infra.root).ok_or_else(|| {
+                anyhow!("AIN301: backend `{alias}` ({}) does not import this infrastructure project as a package", dir.display())
+            })?;
+            refresh_lock(&import)?;
+            let out = staging.path().join(alias).join("backend.axiom");
+            built.insert(alias.clone(), build_backend(dir, &import, Some(&out)).await?);
+        }
+        let job = LinkJob {
+            infra,
+            backend: &built[alias],
+            alias,
+            environment,
+            instance,
+            workload: WorkloadSelector::Declared(&w.id),
+            target: TargetClass::Development,
+            plan_mode: true,
+        };
+        records.push(link_job(&job)?.output.record);
+    }
+    Ok(Some(records))
+}

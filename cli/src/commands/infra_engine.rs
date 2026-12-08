@@ -1,0 +1,1107 @@
+//! `axiom infra plan | apply | drift | destroy | outputs | status`: the
+//! infrastructure engine in the CLI (IF4 design contract §2.4, CLIENG).
+//!
+//! Ported from the engine's development harness (`axiom-infra-dev`): the
+//! project is compiled with acore's infrastructure compiler, checked with
+//! the engine's stricter plan rules, and planned and applied by
+//! `infra-engine` against the drivers of the selected environment. State
+//! lives in `<project>/.axiom/infrastructure/state`, outputs in
+//! `<project>/.axiom/infrastructure/<env>/outputs.json`.
+//!
+//! Only emulated environments are driven. A live environment is refused
+//! with `AIN112` before any credential or cloud is read (DC4-8). An emulated
+//! environment's AWS providers are bound to the running local sandbox with
+//! its minted deployer key; GCP providers (non-default `infra-gcp` feature,
+//! until the GCP sandbox engine exists) to the emulator named by
+//! `AXIOM_INFRA_GCP_ENDPOINT`.
+//!
+//! Conventions: `--json` prints exactly one JSON object on stdout; progress
+//! and human text go to stderr/stdout as in the other `infra` commands.
+//! Exit codes: 0 ok, 1 failure, 2 drift found, 3 interrupted apply (rows
+//! left in an intermediate status), 4 approval required or refused.
+use super::infra_link::{self, InfraProject};
+use anyhow::Result;
+use infra_engine::apply::Outcome;
+use infra_engine::target::{ownership, row_attributes, row_identity};
+use infra_engine::{
+    apply, decide, drift, plan, ApplyRequest, ApprovalDecision, ApprovalInput, EnvContext, LocalStateStore, PlanRequest, Planned,
+    ProviderBinding, RunKind, StateStore, Target, WorkloadAuthority,
+};
+use infra_model::change::{ChangeSet, RiskClass};
+use infra_model::codec::{Document, Timestamp};
+use infra_model::driver::Probe;
+use infra_model::enums::{Mode as PlanMode, ProviderKind};
+use infra_model::identity::InstanceIdGenerator;
+use infra_model::outputs::{ImportedOutputs, Outputs};
+use infra_model::plan::Plan;
+use infra_model::state::{ResourceStatus, State};
+use infra_sandbox::classes::{self, PlannedResource, SandboxClass};
+use infra_sandbox::config::{Mode as SandboxMode, Permissions, SandboxPaths};
+use infra_sandbox::engine::{EngineNote, ProviderKind as SbProvider};
+use infra_sandbox::fidelity::{self, EngineInput, ProbeFailure, ProbeOutcome, ReportInput, ResourceInput};
+use infra_sandbox::floci::FlociEngine;
+use infra_sandbox::sigv4::AccessKey;
+use infra_sandbox::supervisor::{EngineRecord, Liveness, SandboxStatus, Supervisor};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Exit codes of the engine commands.
+pub mod exit {
+    /// Success; for `drift`, no drift.
+    pub const OK: i32 = 0;
+    /// Any failure (engine, driver, sandbox, I/O, incomplete apply).
+    pub const ERROR: i32 = 1;
+    /// `drift`: drift found.
+    pub const DRIFT: i32 = 2;
+    /// Rows left in an intermediate status by an interrupted apply.
+    pub const INTERRUPTED: i32 = 3;
+    /// Approval required or refused; nothing was applied.
+    pub const APPROVAL: i32 = 4;
+}
+
+/// The CLI version recorded in change sets and sandbox records.
+const CLI_VERSION: &str = concat!("axiom ", env!("CARGO_PKG_VERSION"));
+/// Environment variable naming a GCP emulator base URL (loopback only).
+pub const GCP_ENDPOINT_ENV: &str = "AXIOM_INFRA_GCP_ENDPOINT";
+/// Environment variable naming the GCP project id used in emulated environments.
+pub const GCP_PROJECT_ENV: &str = "AXIOM_INFRA_GCP_PROJECT";
+/// Project id used in emulated GCP environments when none is set.
+const DEFAULT_EMULATED_GCP_PROJECT: &str = "axiom-sandbox";
+/// Region used in emulated GCP environments when the plan sets none.
+const DEFAULT_EMULATED_GCP_REGION: &str = "us-central1";
+/// `Ctx::deadline_ms` for every driver call.
+const DEADLINE_MS: u64 = 600_000;
+
+// ---------------------------------------------------------------------------
+// Results
+
+/// A command that ran to the end (possibly with a non-zero exit, as drift).
+pub struct Done {
+    pub exit: i32,
+    pub json: Value,
+    pub human: String,
+}
+
+impl Done {
+    fn ok(json: Value, human: impl Into<String>) -> Self {
+        Self { exit: exit::OK, json, human: human.into() }
+    }
+}
+
+/// A failed command: a stable code, a message, an exit code and any partial results.
+#[derive(Debug)]
+pub struct Fail {
+    pub code: String,
+    pub message: String,
+    pub exit: i32,
+    pub data: Value,
+}
+
+impl Fail {
+    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code = code.into();
+        let exit = if code == infra_engine::codes::DRIFT_INTERRUPTED { exit::INTERRUPTED } else { exit::ERROR };
+        Self { code, message: message.into(), exit, data: Value::Null }
+    }
+    fn exit(mut self, code: i32) -> Self {
+        self.exit = code;
+        self
+    }
+    fn data(mut self, data: Value) -> Self {
+        self.data = data;
+        self
+    }
+    /// An `anyhow` failure from the shared CLI code (compile, link): its
+    /// message usually starts with an `AINnnn:` code.
+    fn cli(error: anyhow::Error) -> Self {
+        if let Some(exit) = error.downcast_ref::<super::auth::Exit>() {
+            let (code, message) = split_code(&exit.message);
+            return Fail::new(code, message).exit(exit.code);
+        }
+        let text = format!("{error:#}");
+        let (code, message) = split_code(&text);
+        Fail::new(code, message)
+    }
+}
+
+/// `AIN303: message` → (`AIN303`, `message`); anything else is `AXINFRA_CLI`.
+fn split_code(text: &str) -> (String, String) {
+    match text.split_once(": ") {
+        Some((code, rest)) if !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') => {
+            (code.to_owned(), rest.to_owned())
+        }
+        _ => ("AXINFRA_CLI".to_owned(), text.to_owned()),
+    }
+}
+
+impl From<infra_engine::EngineError> for Fail {
+    fn from(e: infra_engine::EngineError) -> Self {
+        let message = match &e.resource {
+            Some(r) => format!("{r}: {}", e.message),
+            None => e.message.clone(),
+        };
+        Fail::new(e.code, message)
+    }
+}
+
+impl From<infra_sandbox::Error> for Fail {
+    fn from(e: infra_sandbox::Error) -> Self {
+        Fail::new(e.code, e.message)
+    }
+}
+
+impl From<infra_model::error::ModelError> for Fail {
+    fn from(e: infra_model::error::ModelError) -> Self {
+        Fail::new(e.code, if e.path.is_empty() { e.message } else { format!("{}: {}", e.path, e.message) })
+    }
+}
+
+type Res = std::result::Result<Done, Fail>;
+
+/// Print a result (one JSON object with `--json`) and turn a non-zero exit
+/// into the CLI's exit error (`axiom infra: <message>` on stderr).
+fn emit(command: &str, as_json: bool, result: Res) -> Result<()> {
+    let (code, message) = match result {
+        Ok(done) => {
+            if as_json {
+                let mut o = json!({"command": command, "ok": done.exit == exit::OK, "exitCode": done.exit});
+                merge(&mut o, done.json);
+                println!("{}", serde_json::to_string_pretty(&o).unwrap_or_default());
+            } else if !done.human.is_empty() {
+                println!("{}", done.human.trim_end());
+            }
+            let message = match done.exit {
+                exit::OK => return Ok(()),
+                exit::DRIFT => "drift found".to_owned(),
+                exit::INTERRUPTED => "an earlier apply was interrupted; run `axiom infra apply` to finish it".to_owned(),
+                other => format!("exit {other}"),
+            };
+            (done.exit, message)
+        }
+        Err(fail) => {
+            if as_json {
+                let mut o = json!({"command": command, "ok": false, "exitCode": fail.exit, "error": {"code": fail.code, "message": fail.message}});
+                merge(&mut o, fail.data);
+                println!("{}", serde_json::to_string_pretty(&o).unwrap_or_default());
+            }
+            (fail.exit, format!("{}: {}", fail.code, fail.message))
+        }
+    };
+    Err(super::auth::Exit { code, message }.into())
+}
+
+fn merge(o: &mut Value, extra: Value) {
+    if let (Some(dst), Value::Object(src)) = (o.as_object_mut(), extra) {
+        for (k, v) in src {
+            dst.entry(k).or_insert(v);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/// The `--allow-*` switches of `apply` and `destroy`.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct AllowFlags {
+    /// Allow deleting resources.
+    #[arg(long)]
+    pub allow_destroy: bool,
+    /// Allow replacing resources.
+    #[arg(long)]
+    pub allow_replace: bool,
+    /// Allow changes that lose data.
+    #[arg(long)]
+    pub allow_data_loss: bool,
+    /// Allow changes that widen public exposure.
+    #[arg(long)]
+    pub allow_exposure: bool,
+    /// Allow a workload's authority to widen.
+    #[arg(long)]
+    pub allow_authority_increase: bool,
+    /// Require each flagged risk's --allow-* switch even where emulated
+    /// environments approve it automatically.
+    #[arg(long)]
+    pub strict_flags: bool,
+}
+
+impl AllowFlags {
+    fn allowed(&self) -> BTreeSet<RiskClass> {
+        [
+            (self.allow_destroy, RiskClass::Destroy),
+            (self.allow_replace, RiskClass::Replace),
+            (self.allow_data_loss, RiskClass::DataLoss),
+            (self.allow_exposure, RiskClass::Exposure),
+            (self.allow_authority_increase, RiskClass::AuthorityIncrease),
+        ]
+        .into_iter()
+        .filter_map(|(on, class)| on.then_some(class))
+        .collect()
+    }
+}
+
+/// One engine command.
+pub enum EngineCommand<'a> {
+    Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool },
+    Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags },
+    Drift { env: Option<&'a str> },
+    Destroy { env: Option<&'a str>, allow: AllowFlags },
+    Outputs { env: Option<&'a str> },
+    Status { env: Option<&'a str> },
+}
+
+impl EngineCommand<'_> {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Plan { .. } => "plan",
+            Self::Apply { .. } => "apply",
+            Self::Drift { .. } => "drift",
+            Self::Destroy { .. } => "destroy",
+            Self::Outputs { .. } => "outputs",
+            Self::Status { .. } => "status",
+        }
+    }
+}
+
+/// Run one engine command for the project that owns `start`.
+pub async fn run(start: &Path, command: EngineCommand<'_>, as_json: bool) -> Result<()> {
+    let name = command.name();
+    let result = dispatch(start, command).await;
+    emit(name, as_json, result)
+}
+
+async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
+    let project = Project::load(start)?;
+    match command {
+        EngineCommand::Plan { env, out, refresh } => {
+            let env = project.environment(env)?;
+            cmd_plan(&project, &env, out, refresh).await
+        }
+        EngineCommand::Apply { env, plan, allow } => {
+            let env = project.environment(env)?;
+            cmd_apply(&project, &env, plan, &allow, false).await
+        }
+        EngineCommand::Destroy { env, allow } => {
+            let env = project.environment(env)?;
+            cmd_apply(&project, &env, None, &allow, true).await
+        }
+        EngineCommand::Drift { env } => {
+            let env = project.environment(env)?;
+            cmd_drift(&project, &env).await
+        }
+        EngineCommand::Outputs { env } => {
+            let env = project.environment(env)?;
+            cmd_outputs(&project, &env)
+        }
+        EngineCommand::Status { env } => cmd_status(&project, env).await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Project
+
+/// The compiled infrastructure project.
+struct Project {
+    infra: InfraProject,
+}
+
+impl Project {
+    /// Find, compile and check the project that owns `start`. Nothing is written.
+    fn load(start: &Path) -> std::result::Result<Self, Fail> {
+        let root = infra_link::owning_root(start)
+            .ok_or_else(|| Fail::new("AIN303", format!("no AxiomDeps.toml at or above {}", start.display())))?;
+        let infra = infra_link::load_infra(&root, false).map_err(Fail::cli)?;
+        infra_model::plan::check_for_engine(&infra.plan)?;
+        Ok(Self { infra })
+    }
+
+    fn plan(&self) -> &Plan {
+        &self.infra.plan
+    }
+
+    fn root(&self) -> &Path {
+        &self.infra.root
+    }
+
+    /// The environment named, else the single emulated one.
+    fn environment(&self, named: Option<&str>) -> std::result::Result<String, Fail> {
+        infra_link::select_environment(self.plan(), named, "--env").map_err(Fail::cli)
+    }
+
+    /// The environment, refused with `AIN112` when it is live (DC4-8). Runs
+    /// before any credential, sandbox or cloud is read.
+    fn emulated(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
+        let e = self.plan().environment(env).ok_or_else(|| Fail::new("AIN310", format!("environment `{env}` is not declared")))?;
+        if e.mode != PlanMode::Emulated {
+            return Err(Fail::new(
+                "AIN112",
+                format!("`{env}` is a live environment; planning and applying live environments is available in a later release"),
+            ));
+        }
+        Ok(e)
+    }
+
+    fn store(&self) -> std::result::Result<LocalStateStore, Fail> {
+        Ok(LocalStateStore::new(self.root().join(".axiom/infrastructure/state"))?)
+    }
+
+    fn state(&self, cx: &EnvContext<'_>, store: &LocalStateStore) -> std::result::Result<State, Fail> {
+        match store.read(&cx.env_key)? {
+            Some(s) => Ok(s),
+            None => Ok(cx.fresh_state(infra_model::codec::Uuid::new_v4()?, None)?),
+        }
+    }
+
+    fn supervisor(&self, env: &str) -> Supervisor {
+        Supervisor::new(SandboxPaths::for_environment(self.root(), env), self.root(), env, SandboxMode::Local, CLI_VERSION)
+    }
+
+    fn env_dir(&self, env: &str) -> PathBuf {
+        infra_link::environment_dir(self.root(), env, None)
+    }
+
+    /// Producer outputs for every project this environment imports from
+    /// (`[packages.<alias>]` of kind infrastructure): the producer's
+    /// `outputs.json` for the same environment. Aliases the plan does not
+    /// read are skipped by the engine.
+    fn imports(&self, env: &str) -> std::result::Result<Vec<ImportedOutputs>, Fail> {
+        let mut out = Vec::new();
+        for (alias, package) in &self.infra.manifest.packages {
+            if package.kind != axiom_lib::package::PackageKind::Infrastructure {
+                continue;
+            }
+            let artifact = if package.artifact.is_absolute() { package.artifact.clone() } else { self.root().join(&package.artifact) };
+            let Some(producer) = infra_link::owning_root(artifact.parent().unwrap_or(&artifact)) else { continue };
+            let dir = infra_link::environment_dir(&producer, env, None);
+            if let Some(outputs) = infra_link::read_outputs(&dir).map_err(Fail::cli)? {
+                out.push(ImportedOutputs { alias: alias.clone(), outputs });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Requested authority of every declared workload, from the link step in
+    /// plan mode. `None` when the project declares no workload.
+    async fn authority(&self, env: &str) -> std::result::Result<Option<Vec<WorkloadAuthority>>, Fail> {
+        let records = infra_link::plan_mode_records(&self.infra, env, None).await.map_err(Fail::cli)?;
+        Ok(records.map(|rs| rs.iter().map(WorkloadAuthority::from_link).collect()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target
+
+/// A running sandbox: its engine record, the deployer key, its supervisor.
+struct Running {
+    record: EngineRecord,
+    deployer: AccessKey,
+    sup: Supervisor,
+}
+
+async fn running(p: &Project, env: &str) -> std::result::Result<Running, Fail> {
+    let sup = p.supervisor(env);
+    let engine = FlociEngine::pinned();
+    let status = sup.status(&engine).await?;
+    let Some((record, live)) = status.into_iter().next() else {
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("no sandbox is running for `{env}`; start it first")));
+    };
+    if live != Liveness::Running {
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox for `{env}` is not running ({live:?}); start it again")));
+    }
+    let creds = sup.load_or_create_credentials()?;
+    let deployer = creds.deployer.ok_or_else(|| Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox for `{env}` has no deployer key; start it again")))?;
+    Ok(Running { record, deployer, sup })
+}
+
+/// Sandbox class of every resource; refuses resources the sandbox cannot
+/// realise yet, before any engine is contacted.
+fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
+    let mut resources = Vec::new();
+    for r in &plan.resources {
+        let provider = match plan.provider(&r.provider).map(|x| x.kind) {
+            Some(ProviderKind::Aws) => SbProvider::Aws,
+            Some(ProviderKind::Gcp) => SbProvider::Gcp,
+            other => {
+                return Err(Fail::new(
+                    "AXINFRA_PROVIDER_UNBOUND",
+                    format!("{}: provider `{}` ({}) has no driver in this build", r.id, r.provider, other.map(|k| k.as_str()).unwrap_or("unknown")),
+                ));
+            }
+        };
+        resources.push(PlannedResource { resource: r.id.clone(), kind: r.kind.as_str().to_owned(), provider });
+    }
+    let classes = classes::check_plan(&resources, false)?;
+    let local: Vec<String> = classes
+        .iter()
+        .filter(|(id, class)| *class == SandboxClass::LocalEngine && resources.iter().any(|r| &r.resource == id && r.kind == "sqlDatabase"))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !local.is_empty() {
+        return Err(Fail::new(
+            "AXINFRA_SANDBOX_CLASS",
+            format!("{} {} realised by the bundled local database, which `axiom infra apply` cannot drive yet", local.join(", "), if local.len() == 1 { "is" } else { "are" }),
+        ));
+    }
+    Ok(())
+}
+
+/// The engine target of an emulated environment.
+async fn target(p: &Project, env: &str) -> std::result::Result<(Target, Option<Running>), Fail> {
+    let penv = p.emulated(env)?;
+    let plan = p.plan();
+    check_classes(plan)?;
+    let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
+    let mut run = None;
+    for prov in &plan.providers {
+        match prov.kind {
+            ProviderKind::Aws => {
+                if run.is_none() {
+                    run = Some(running(p, env).await?);
+                }
+                let r = run.as_ref().expect("set above");
+                let identity = aws_identity(&r.deployer)?;
+                let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, ..Default::default() };
+                let driver = Arc::new(infra_aws::AwsDriver::new(identity, config));
+                let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(r.record.endpoint.clone()), &r.record.region, &r.record.account_id)?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            ProviderKind::Gcp => {
+                let b = gcp_binding(plan, penv, &prov.id)?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            other => {
+                return Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("provider `{}` ({other}) has no driver in this build", prov.id)));
+            }
+        }
+    }
+    Ok((t, run))
+}
+
+fn aws_identity(key: &AccessKey) -> std::result::Result<Arc<infra_signers::aws::AwsIdentity>, Fail> {
+    let creds = infra_signers::aws::AwsCredentials::from_static(&key.access_key_id, &key.secret_access_key)
+        .map_err(|e| Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox deployer key is unusable: {e}")))?;
+    Ok(infra_signers::aws::AwsIdentity::from_credentials(creds))
+}
+
+#[cfg(feature = "infra-gcp")]
+fn gcp_binding(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider: &str) -> std::result::Result<ProviderBinding, Fail> {
+    use infra_signers::google::{scopes, GoogleIdentity, GoogleSigner};
+    let endpoint = std::env::var(GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()).ok_or_else(|| {
+        Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("no GCP emulator for `{}`; set {GCP_ENDPOINT_ENV} to its loopback URL", penv.name))
+    })?;
+    let project = std::env::var(GCP_PROJECT_ENV).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| DEFAULT_EMULATED_GCP_PROJECT.to_owned());
+    let signer = GoogleSigner::new(GoogleIdentity::emulator(), [scopes::CLOUD_PLATFORM]);
+    let mut config = infra_gcp::GcpConfig::new(signer);
+    config.poll = infra_gcp::PollPolicy {
+        initial: std::time::Duration::from_millis(200),
+        max: std::time::Duration::from_secs(2),
+        budget: std::time::Duration::from_secs(120),
+        max_polls: 200,
+    };
+    let driver = Arc::new(infra_gcp::GcpDriver::new(config).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.to_string()))?);
+    Ok(ProviderBinding::from_plan(plan, penv, provider, driver, Some(endpoint), DEFAULT_EMULATED_GCP_REGION, &project)?)
+}
+
+#[cfg(not(feature = "infra-gcp"))]
+fn gcp_binding(_plan: &Plan, _penv: &infra_model::plan::PlanEnvironment, provider: &str) -> std::result::Result<ProviderBinding, Fail> {
+    let _ = (GCP_ENDPOINT_ENV, GCP_PROJECT_ENV, DEFAULT_EMULATED_GCP_PROJECT, DEFAULT_EMULATED_GCP_REGION);
+    Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("provider `{provider}` (gcp) has no driver in this build")))
+}
+
+// ---------------------------------------------------------------------------
+// plan, apply, destroy
+
+fn now() -> std::result::Result<Timestamp, Fail> {
+    Timestamp::parse(&infra_sandbox::util::now_rfc3339()).ok_or_else(|| Fail::new("AXINFRA_CLI", "the system clock is unreadable"))
+}
+
+fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
+    let actions: Vec<Value> = c
+        .actions
+        .iter()
+        .map(|a| {
+            json!({"resource": a.resource, "action": a.action.as_str(), "changed": a.changed, "replaceBecause": a.replace_because,
+                   "risks": a.risks.iter().map(|r| r.as_str()).collect::<Vec<_>>(), "physicalName": a.physical_name,
+                   "instanceId": a.instance_id, "dependsOn": a.depends_on})
+        })
+        .collect();
+    let mut counts = serde_json::Map::new();
+    for a in &c.actions {
+        let e = counts.entry(a.action.as_str().to_owned()).or_insert(json!(0));
+        *e = json!(e.as_u64().unwrap_or(0) + 1);
+    }
+    let flags: BTreeSet<String> = c.risks.iter().filter_map(|r| r.flag.clone()).collect();
+    let authority: Vec<Value> = c
+        .authority
+        .iter()
+        .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
+        .collect();
+    json!({
+        "environment": c.environment,
+        "changeSha256": sha,
+        "planSha256": c.plan_sha256.to_hex(),
+        "stateSerial": c.state.serial.0.to_string(),
+        "actions": actions,
+        "counts": counts,
+        "risks": c.risks.iter().map(|r| json!({"class": r.class.as_str(), "resource": r.resource, "flag": r.flag})).collect::<Vec<_>>(),
+        "requiredFlags": flags,
+        "authority": authority,
+        "approval": c.approval.required.as_str(),
+        "notes": notes,
+    })
+}
+
+fn change_human(c: &ChangeSet, sha: &str) -> String {
+    let mut s = format!("Change set for `{}` ({}):\n", c.environment, &sha[..12]);
+    if c.actions.is_empty() {
+        s.push_str("  no resources\n");
+    }
+    for a in &c.actions {
+        let mut line = format!("  {:<8} {}", a.action.as_str(), a.resource);
+        if !a.changed.is_empty() {
+            line.push_str(&format!("  changed {}", a.changed.join(", ")));
+        }
+        if !a.replace_because.is_empty() {
+            line.push_str(&format!("  replace because {}", a.replace_because.join(", ")));
+        }
+        if !a.risks.is_empty() {
+            line.push_str(&format!("  risks {}", a.risks.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        s.push_str(&line);
+        s.push('\n');
+    }
+    if !c.authority.is_empty() {
+        s.push_str("Authority:\n");
+        for a in &c.authority {
+            let v = serde_json::to_value(a).unwrap_or(Value::Null);
+            let workload = v.get("workload").and_then(Value::as_str).unwrap_or("?");
+            let change = v.get("change").and_then(Value::as_str).unwrap_or("?");
+            let grant = v.get("grant").and_then(Value::as_str).unwrap_or("?");
+            s.push_str(&format!("  {workload:<20} {change:<6} {grant}\n"));
+        }
+    }
+    let flags: BTreeSet<String> = c.risks.iter().filter_map(|r| r.flag.clone()).collect();
+    if !flags.is_empty() {
+        s.push_str(&format!("Needs: {}\n", flags.into_iter().collect::<Vec<_>>().join(" ")));
+    }
+    s
+}
+
+async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
+    let plan_doc = p.plan();
+    let cx = EnvContext::new(plan_doc, env, None)?;
+    let store = p.store()?;
+    let state = p.state(&cx, &store)?;
+    let authority = if destroy { None } else { p.authority(env).await? };
+    let mut req = PlanRequest::new(plan_doc, env, &state, now()?);
+    req.destroy = destroy;
+    req.refresh = refresh;
+    req.cli = CLI_VERSION.into();
+    req.imports = imports.to_vec();
+    req.authority = authority;
+    Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
+}
+
+async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> Res {
+    let (target, _run) = target(p, env).await?;
+    let imports = p.imports(env)?;
+    let planned = compute(p, env, &target, &imports, false, refresh).await?;
+    let sha = planned.change_sha256.to_hex();
+    let mut j = change_json(&planned.change_set, &sha, &planned.notes);
+    let mut human = change_human(&planned.change_set, &sha);
+    if let Some(path) = out {
+        let bytes = planned.change_set.to_canonical_bytes()?;
+        write_private(path, &bytes)?;
+        j["out"] = json!(path);
+        human.push_str(&format!("Wrote {}\n", path.display()));
+    }
+    Ok(Done::ok(j, human))
+}
+
+async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
+    let (target, run) = target(p, env).await?;
+    let plan_doc = p.plan();
+    let imports = p.imports(env)?;
+    let (change, notes) = match change_file {
+        Some(path) => {
+            let bytes = std::fs::read(path).map_err(|e| Fail::new("AXINFRA_CLI", format!("read {}: {e}", path.display())))?;
+            (ChangeSet::from_canonical_bytes(&bytes)?, Vec::new())
+        }
+        None => {
+            let planned = compute(p, env, &target, &imports, destroy, false).await?;
+            (planned.change_set, planned.notes)
+        }
+    };
+    let sha = change.change_sha256()?.to_hex();
+    let cx = EnvContext::new(plan_doc, env, None)?;
+    let mut base = change_json(&change, &sha, &notes);
+    let allowed = flags.allowed();
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none();
+    let decision = decide(&ApprovalInput {
+        change: &change,
+        class: cx.class,
+        run: if interactive { RunKind::Interactive } else { RunKind::Ci },
+        flags: &allowed,
+        confirmed: false,
+        hash_approval: None,
+        runner: "axiom",
+        now_unix: infra_sandbox::util::unix_now(),
+    });
+    let approved = match decision {
+        ApprovalDecision::Approved(a) => a,
+        ApprovalDecision::NeedsConfirmation { risks } => {
+            return Err(Fail::new(
+                "AXINFRA_CHANGE_APPROVAL_REQUIRED",
+                format!("the change set has {} flagged risk(s); pass the --allow-* switches it lists", risks.len()),
+            )
+            .exit(exit::APPROVAL)
+            .data(base));
+        }
+        ApprovalDecision::Refused(e) => return Err(Fail::from(e).exit(exit::APPROVAL).data(base)),
+    };
+    if flags.strict_flags {
+        let missing: BTreeSet<String> =
+            change.risks.iter().filter(|r| r.flag.is_some() && !allowed.contains(&r.class)).filter_map(|r| r.flag.clone()).collect();
+        if !missing.is_empty() {
+            let m: Vec<String> = missing.into_iter().collect();
+            base["missingFlags"] = json!(m);
+            return Err(Fail::new(
+                "AXINFRA_CHANGE_APPROVAL_REQUIRED",
+                format!("the change set needs {} (--strict-flags); nothing was applied", m.join(" ")),
+            )
+            .exit(exit::APPROVAL)
+            .data(base));
+        }
+    }
+    let store = p.store()?;
+    if let Some(r) = &run {
+        let _ = r.sup.set_status(SandboxStatus::Applying, Some(&change.plan_sha256.to_hex()));
+    }
+    // Producer outputs are read again just before apply: the engine refuses
+    // a change set whose imports moved since it was planned.
+    let imports = p.imports(env)?;
+    let mut req = ApplyRequest::new(plan_doc, &change, &approved, &store);
+    req.holder = format!("axiom pid {}", std::process::id());
+    req.imports = imports.clone();
+    let summary = match apply(&req, &target).await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(r) = &run {
+                let _ = r.sup.set_status(SandboxStatus::Ready, None);
+            }
+            return Err(Fail::from(e).data(base));
+        }
+    };
+    let results: Vec<Value> = summary
+        .results
+        .iter()
+        .map(|r| {
+            let (outcome, detail) = match &r.outcome {
+                Outcome::Noop => ("noop", Value::Null),
+                Outcome::Applied => ("applied", Value::Null),
+                Outcome::Retained => ("retained", Value::Null),
+                Outcome::Scheduled { until } => ("scheduled", json!({"until": until})),
+                Outcome::Failed { error } => ("failed", json!({"code": error.code, "message": error.message})),
+                Outcome::Skipped { blocked_by } => ("skipped", json!({"blockedBy": blocked_by})),
+                Outcome::NeedsReplan { reason } => ("needsReplan", json!({"reason": reason})),
+            };
+            json!({"resource": r.resource, "action": r.action.as_str(), "outcome": outcome, "detail": detail})
+        })
+        .collect();
+    let retained: Vec<String> = summary.results.iter().filter(|r| r.outcome == Outcome::Retained).map(|r| r.resource.clone()).collect();
+    let scheduled: Vec<String> =
+        summary.results.iter().filter(|r| matches!(r.outcome, Outcome::Scheduled { .. })).map(|r| r.resource.clone()).collect();
+    base["results"] = json!(results);
+    base["complete"] = json!(summary.complete);
+    base["serial"] = json!(summary.serial.0.to_string());
+    base["retained"] = json!(retained);
+    base["scheduled"] = json!(scheduled);
+    let mut human = change_human(&change, &sha);
+    for r in &summary.results {
+        let outcome = match &r.outcome {
+            Outcome::Failed { error } => format!("failed ({}: {})", error.code, error.message),
+            Outcome::Skipped { blocked_by } => format!("skipped (blocked by {})", blocked_by.join(", ")),
+            other => format!("{other:?}").to_lowercase(),
+        };
+        human.push_str(&format!("  → {} {outcome}\n", r.resource));
+    }
+    if !retained.is_empty() {
+        human.push_str(&format!("Retained (left in the cloud, rows removed): {}\n", retained.join(", ")));
+    }
+    if let Some(e) = summary.error() {
+        if let Some(r) = &run {
+            let _ = r.sup.set_status(SandboxStatus::Ready, None);
+        }
+        eprint!("{human}");
+        return Err(Fail::new(e.code, e.message).data(base));
+    }
+    // Outputs of the environment, for consumers, the link step and frontend builds.
+    match write_outputs(p, env, &target, &imports, destroy) {
+        Ok(Some(path)) => {
+            base["outputsPath"] = json!(path);
+            human.push_str(&format!("Outputs: {}\n", path.display()));
+        }
+        Ok(None) => {}
+        Err(f) => {
+            if let Some(r) = &run {
+                let _ = r.sup.set_status(SandboxStatus::Ready, None);
+            }
+            return Err(f.data(base));
+        }
+    }
+    if let Some(r) = &run {
+        let _ = r.sup.set_status(SandboxStatus::Applied, Some(&change.plan_sha256.to_hex()));
+        match fidelity_report(p, env, &target, r).await {
+            Ok((j, h)) => {
+                base["fidelity"] = j;
+                human.push_str(&h);
+            }
+            Err(f) => base["fidelityError"] = json!(f.message),
+        }
+    }
+    Ok(Done::ok(base, human))
+}
+
+/// Write `outputs.json` after a complete apply (removed after a destroy
+/// that left no rows). Returns the path written.
+fn write_outputs(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool) -> std::result::Result<Option<PathBuf>, Fail> {
+    let cx = EnvContext::new(p.plan(), env, None)?;
+    let store = p.store()?;
+    let path = p.env_dir(env).join("outputs.json");
+    let state = store.read(&cx.env_key)?;
+    let empty = state.as_ref().is_none_or(|s| s.resources.is_empty());
+    if destroy && empty {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Fail::new("AXINFRA_CLI", format!("remove {}: {e}", path.display()))),
+        }
+        return Ok(None);
+    }
+    let Some(state) = state else { return Ok(None) };
+    let outputs: Outputs = infra_engine::outputs::outputs(p.plan(), &state, target, imports)?;
+    let bytes = Document::to_canonical_bytes(&outputs)?;
+    write_private(&path, &bytes)?;
+    Ok(Some(path))
+}
+
+/// Write `bytes` to `path` owner-only (folders 0700, file 0600), staged
+/// then renamed so a reader never sees a partial file.
+fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), Fail> {
+    let io = |e: std::io::Error| Fail::new("AXINFRA_CLI", format!("write {}: {e}", path.display()));
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir).map_err(io)?;
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+    }
+    std::io::Write::write_all(&mut tmp, bytes).map_err(io)?;
+    tmp.as_file().sync_all().map_err(io)?;
+    tmp.persist(path).map_err(|e| io(e.error))?;
+    Ok(())
+}
+
+/// Probe every ready row and write the fidelity report beside the sandbox.
+async fn fidelity_report(p: &Project, env: &str, target: &Target, run: &Running) -> std::result::Result<(Value, String), Fail> {
+    let plan_doc = p.plan();
+    let cx = EnvContext::new(plan_doc, env, None)?;
+    let store = p.store()?;
+    let Some(state) = store.read(&cx.env_key)? else { return Ok((Value::Null, String::new())) };
+    let mut resources = Vec::new();
+    for row in &state.resources {
+        let b = target.binding(&row.provider)?;
+        let ctx = target.ctx(b, PlanMode::Emulated, ownership(&plan_doc.namespace, &cx.env_key, &row.id, &row.instance_id));
+        let probe = if row.status != ResourceStatus::Ready {
+            ProbeOutcome::NotRun
+        } else {
+            match b.driver.probe(&ctx, &row_identity(row), &row_attributes(row)).await {
+                Ok(Probe::Healthy) => ProbeOutcome::Passed,
+                Ok(Probe::NotApplicable) => ProbeOutcome::NotRun,
+                Ok(Probe::Unhealthy { reason }) => ProbeOutcome::Failed { reason: ProbeFailure::EngineError, detail: reason },
+                Err(e) => ProbeOutcome::Failed { reason: ProbeFailure::EngineError, detail: e.to_string() },
+            }
+        };
+        let provider = if row.provider_kind == ProviderKind::Gcp { SbProvider::Gcp } else { SbProvider::Aws };
+        resources.push(ResourceInput { resource: row.id.clone(), kind: row.kind.as_str().to_owned(), provider, probe });
+    }
+    let rec = &run.record;
+    let input = ReportInput {
+        environment: env.into(),
+        mode: SandboxMode::Local,
+        plan_sha256: Document::sha256(plan_doc)?.to_hex(),
+        generated_at: infra_sandbox::util::now_rfc3339(),
+        permissions: Permissions::Enforced,
+        docker: false,
+        engines: vec![EngineInput {
+            id: rec.id.clone(),
+            upstream_version: rec.version.clone(),
+            sha256: rec.executable_sha256.clone(),
+            endpoint: rec.endpoint.clone(),
+            platform: rec.platform.clone(),
+            translation: (rec.platform == "darwin-arm64").then(|| "rosetta2".to_string()),
+            storage: rec.storage,
+            signature_status: "pinnedOnly".into(),
+            docker: false,
+            notes: vec![EngineNote::UnverifiedEngine],
+        }],
+        resources,
+    };
+    let report = fidelity::build(&input)?;
+    let bytes = fidelity::canonical_bytes(&report)?;
+    let path = run.sup.paths.fidelity();
+    write_private(&path, &bytes)?;
+    let human = fidelity::render_human(&report, &|_| "AWS emulator");
+    let j = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    Ok((json!({"path": path, "healthy": report.healthy(), "report": j}), format!("{human}\n")))
+}
+
+// ---------------------------------------------------------------------------
+// drift, outputs, status
+
+async fn cmd_drift(p: &Project, env: &str) -> Res {
+    let (target, _run) = target(p, env).await?;
+    let cx = EnvContext::new(p.plan(), env, None)?;
+    let store = p.store()?;
+    let Some(state) = store.read(&cx.env_key)? else {
+        return Ok(Done::ok(json!({"environment": env, "entries": [], "rows": 0, "note": "no state yet"}), format!("No state for `{env}`; nothing to compare")));
+    };
+    let report = drift(&cx, &state, &target, 1).await?;
+    let entries: Vec<Value> = report
+        .entries
+        .iter()
+        .map(|e| json!({"resource": e.resource, "action": e.action.as_str(), "finding": format!("{:?}", e.finding)}))
+        .collect();
+    let human = if report.entries.is_empty() {
+        format!("No drift in `{env}` ({} rows read)", state.resources.len())
+    } else {
+        report.entries.iter().map(|e| format!("  {} {:?} → {}", e.resource, e.finding, e.action.as_str())).collect::<Vec<_>>().join("\n")
+    };
+    let code = match report.exit_code {
+        0 => exit::OK,
+        2 => exit::DRIFT,
+        3 => exit::INTERRUPTED,
+        _ => exit::ERROR,
+    };
+    Ok(Done {
+        exit: code,
+        json: json!({"environment": env, "entries": entries, "rows": state.resources.len(),
+                     "error": report.error().map(|e| json!({"code": e.code, "message": e.message}))}),
+        human,
+    })
+}
+
+fn cmd_outputs(p: &Project, env: &str) -> Res {
+    p.emulated(env)?;
+    let dir = p.env_dir(env);
+    let Some(outputs) = infra_link::read_outputs(&dir).map_err(Fail::cli)? else {
+        return Err(Fail::new("AXINFRA_OUTPUTS_MISSING", format!("`{env}` has no outputs yet; run `axiom infra apply --env {env}`")));
+    };
+    let doc = serde_json::to_value(&outputs).unwrap_or(Value::Null);
+    let mut human = format!("Outputs of `{env}` (state serial {}):\n", outputs.state.serial.0);
+    for o in &outputs.outputs {
+        human.push_str(&format!("  {} = {}\n", o.name, scalar(&o.value)));
+    }
+    if !outputs.attributes.is_empty() {
+        human.push_str("Attributes:\n");
+        for a in &outputs.attributes {
+            human.push_str(&format!("  {}.{} = {}\n", a.resource, a.attribute, scalar(&a.value)));
+        }
+    }
+    Ok(Done::ok(json!({"environment": env, "path": dir.join("outputs.json"), "outputs": doc}), human))
+}
+
+fn scalar(v: &infra_model::value::TypedValue) -> String {
+    use infra_model::value::TypedValue;
+    match v {
+        TypedValue::String(s) => s.clone(),
+        TypedValue::Bool(b) => b.to_string(),
+        TypedValue::Int(i) => i.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `status`: per environment, its mode, the local state, whether the plan
+/// changed since the last apply, the sandbox and the outputs file. Reads no
+/// credentials and calls no cloud.
+async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
+    let plan_doc = p.plan();
+    let names: Vec<String> = match named {
+        Some(_) => vec![p.environment(named)?],
+        None => plan_doc.environments.iter().map(|e| e.name.clone()).collect(),
+    };
+    let plan_sha = Document::sha256(plan_doc)?;
+    // Read-only: no state folder is created for a project never applied.
+    let store = if p.root().join(".axiom/infrastructure/state").is_dir() { Some(p.store()?) } else { None };
+    let mut rows = Vec::new();
+    let mut human = format!("{} (plan {}):\n", plan_doc.namespace, &plan_sha.to_hex()[..12]);
+    for name in &names {
+        let e = plan_doc.environment(name).ok_or_else(|| Fail::new("AIN310", format!("environment `{name}` is not declared")))?;
+        let mode = if e.mode == PlanMode::Emulated { "emulated" } else { "live" };
+        if e.mode != PlanMode::Emulated {
+            rows.push(json!({"environment": name, "mode": mode, "state": Value::Null}));
+            human.push_str(&format!("  {name:<12} live      (planned and applied in a later release)\n"));
+            continue;
+        }
+        let cx = EnvContext::new(plan_doc, name, None)?;
+        let state = match &store {
+            Some(store) => store.read(&cx.env_key)?,
+            None => None,
+        };
+        let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+        if let Some(s) = &state {
+            for r in &s.resources {
+                *counts.entry(r.status.as_str()).or_default() += 1;
+            }
+        }
+        let interrupted = state.as_ref().is_some_and(|s| s.resources.iter().any(|r| r.status.is_intermediate()));
+        let applied = state.as_ref().and_then(|s| s.last_plan_sha256);
+        let current = applied == Some(plan_sha);
+        let sup = p.supervisor(name);
+        let sandbox: Vec<Value> = sup
+            .status(&FlociEngine::pinned())
+            .await
+            .map(|st| {
+                st.iter()
+                    .map(|(r, l)| json!({"engine": r.id, "liveness": format!("{l:?}"), "running": *l == Liveness::Running, "endpoint": r.endpoint, "pid": r.pid}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let outputs = p.env_dir(name).join("outputs.json");
+        rows.push(json!({
+            "environment": name,
+            "mode": mode,
+            "state": state.as_ref().map(|s| json!({"serial": s.serial.0.to_string(), "rows": s.resources.len(), "byStatus": counts,
+                                                    "lastPlanSha256": s.last_plan_sha256.map(|d| d.to_hex()),
+                                                    "lastChangeSha256": s.last_change_sha256.map(|d| d.to_hex())})),
+            "planApplied": current,
+            "interrupted": interrupted,
+            "sandbox": sandbox,
+            "outputs": outputs.is_file().then_some(outputs),
+        }));
+        let state_text = match &state {
+            None => "no state".to_owned(),
+            Some(s) => format!(
+                "serial {}, {} row(s){}",
+                s.serial.0,
+                s.resources.len(),
+                if counts.is_empty() { String::new() } else { format!(" ({})", counts.iter().map(|(k, v)| format!("{v} {k}")).collect::<Vec<_>>().join(", ")) }
+            ),
+        };
+        let plan_text = if state.is_none() {
+            ""
+        } else if interrupted {
+            "; an apply was interrupted"
+        } else if current {
+            "; up to date with the plan"
+        } else {
+            "; the plan changed since the last apply"
+        };
+        let sandbox_text = if sandbox.iter().any(|s| s["running"] == json!(true)) { "sandbox running" } else { "sandbox not running" };
+        human.push_str(&format!("  {name:<12} emulated  {state_text}{plan_text}; {sandbox_text}\n"));
+    }
+    Ok(Done::ok(json!({"namespace": plan_doc.namespace, "planSha256": plan_sha.to_hex(), "environments": rows}), human))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_flags_map_to_risk_classes() {
+        let f = AllowFlags { allow_destroy: true, allow_data_loss: true, ..Default::default() };
+        let a = f.allowed();
+        assert!(a.contains(&RiskClass::Destroy) && a.contains(&RiskClass::DataLoss));
+        assert_eq!(a.len(), 2);
+        assert!(AllowFlags::default().allowed().is_empty());
+    }
+
+    #[test]
+    fn codes_are_split_from_messages() {
+        assert_eq!(split_code("AIN112: `production` is live"), ("AIN112".into(), "`production` is live".into()));
+        assert_eq!(split_code("AXINFRA_SANDBOX_CLASS: x"), ("AXINFRA_SANDBOX_CLASS".into(), "x".into()));
+        assert_eq!(split_code("Read /x: no such file"), ("AXINFRA_CLI".into(), "Read /x: no such file".into()));
+    }
+
+    #[test]
+    fn interrupted_failures_exit_3() {
+        assert_eq!(Fail::new(infra_engine::codes::DRIFT_INTERRUPTED, "x").exit, exit::INTERRUPTED);
+        assert_eq!(Fail::new("AXINFRA_X", "x").exit, exit::ERROR);
+    }
+
+    fn project(dir: &Path, source: &str) {
+        std::fs::write(dir.join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n").unwrap();
+        std::fs::write(dir.join("main.acore"), source).unwrap();
+    }
+
+    const SOURCE: &str = "project(id: \"fixture.engine\", version: \"0.1.0\")\n\
+        provider cloud(kind: ProviderKind.aws, default: true)\n\
+        parameter account(type: String)\n\
+        bucket files()\n\
+        environment dev(mode: EnvironmentMode.emulated)\n\
+        environment production(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-1\", account: Parameters.account)\n}\n";
+
+    #[tokio::test]
+    async fn live_environments_are_refused_before_any_sandbox_or_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), SOURCE);
+        for command in [
+            EngineCommand::Plan { env: Some("production"), out: None, refresh: false },
+            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() },
+            EngineCommand::Drift { env: Some("production") },
+            EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
+            EngineCommand::Outputs { env: Some("production") },
+        ] {
+            let name = command.name();
+            let fail = dispatch(dir.path(), command).await.err().unwrap_or_else(|| panic!("{name} must fail"));
+            assert_eq!(fail.code, "AIN112", "{name}: {}", fail.message);
+            assert_eq!(fail.exit, exit::ERROR);
+        }
+        assert!(!dir.path().join(".axiom/infrastructure").exists(), "a refusal writes nothing");
+    }
+
+    #[tokio::test]
+    async fn plan_without_a_sandbox_names_the_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), SOURCE);
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false }).await.err().expect("no sandbox");
+        assert_eq!(fail.code, "AXINFRA_SANDBOX_NOT_READY", "{}", fail.message);
+    }
+
+    #[tokio::test]
+    async fn status_reports_every_environment_without_a_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), SOURCE);
+        let done = dispatch(dir.path(), EngineCommand::Status { env: None }).await.unwrap_or_else(|f| panic!("{}", f.message));
+        let envs = done.json["environments"].as_array().unwrap();
+        assert_eq!(envs.len(), 2);
+        assert_eq!(envs[0]["environment"], "dev");
+        assert_eq!(envs[0]["state"], Value::Null);
+        assert_eq!(envs[1]["mode"], "live");
+        assert!(!dir.path().join(".axiom/infrastructure/state").exists(), "status creates no state folder");
+    }
+
+    #[tokio::test]
+    async fn sql_databases_wait_for_the_local_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        project(
+            dir.path(),
+            "project(id: \"fixture.db\", version: \"0.1.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\n\
+             sqlDatabase main(engine: SqlEngine.postgres17)\nenvironment dev(mode: EnvironmentMode.emulated)\n",
+        );
+        match dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false }).await {
+            // Refused before any sandbox is looked for.
+            Err(f) => assert_ne!(f.code, "AXINFRA_SANDBOX_NOT_READY", "{}", f.message),
+            Ok(_) => panic!("a sqlDatabase plan must not run without the local engine"),
+        }
+    }
+}

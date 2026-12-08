@@ -3,6 +3,9 @@
 //! infrastructure project (`AxiomDeps.toml` with `type = "infrastructure"`)
 //! with acore's pure infrastructure compiler. No network, no credentials, no
 //! Cloud configuration: every subcommand is local (`is_local_command`).
+//! The engine subcommands (`plan`, `apply`, `drift`, `destroy`, `outputs`,
+//! `status`, IF4) live in `infra_engine`; they drive emulated environments
+//! only (the local sandbox) and refuse live ones before reading credentials.
 //!
 //! Conventions: `--json` prints one JSON object on stdout (status goes to
 //! stderr); exit 0 on success, 1 on a failed check, build, `fmt --check` or
@@ -117,6 +120,72 @@ pub enum InfraAction {
     /// Pin the backend and database projects' current artifacts in
     /// .axiom/AxiomProjects.lock (owner-only). Builds nothing.
     Lock,
+    /// Compute the change set of an environment against its state (Experimental).
+    ///
+    /// Reads the cloud (the local sandbox for an emulated environment) and
+    /// changes nothing there. Prints each resource's action, the risks that
+    /// need an --allow-* switch and the workloads' authority changes. Live
+    /// environments are not available yet.
+    Plan {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// Write the change set here, for `apply --plan`.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Re-read every resource from the cloud before comparing.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Create, update and delete resources so the environment matches the project (Experimental).
+    ///
+    /// Plans now, or applies a change set written by `plan --out`. Writes
+    /// state under .axiom/infrastructure/state and the environment's
+    /// outputs.json. Exits 4 when the change set needs approval.
+    Apply {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// A change set written by `plan --out`.
+        #[arg(long, value_name = "FILE")]
+        plan: Option<PathBuf>,
+        #[command(flatten)]
+        allow: super::infra_engine::AllowFlags,
+    },
+    /// Compare the cloud with state (Experimental).
+    ///
+    /// Exits 0 with no drift, 2 when drift is found, 3 when an earlier
+    /// apply was interrupted.
+    Drift {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Delete every resource of an environment (Experimental).
+    ///
+    /// Resources with `removal: RemovalPolicy.retain` are left in the cloud
+    /// and reported.
+    Destroy {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        #[command(flatten)]
+        allow: super::infra_engine::AllowFlags,
+    },
+    /// Print an environment's outputs, as the last complete apply wrote them (Experimental).
+    Outputs {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Show each environment's state, sandbox and outputs (Experimental).
+    ///
+    /// Reads local files and the sandbox only; no credentials, no cloud.
+    Status {
+        /// Only this environment.
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -149,6 +218,15 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
                 args.json,
             )
             .await
+        }
+        InfraAction::Plan { .. }
+        | InfraAction::Apply { .. }
+        | InfraAction::Drift { .. }
+        | InfraAction::Destroy { .. }
+        | InfraAction::Outputs { .. }
+        | InfraAction::Status { .. } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_engine::run(&start, engine_command(&args.action), args.json).await
         }
         _ => execute(args),
     };
@@ -217,6 +295,32 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         }
         InfraAction::Link { .. } => bail!("internal: `infra link` runs through `handle`"),
         InfraAction::Lock => super::infra_link::infra_lock(&start, args.json),
+        InfraAction::Plan { .. }
+        | InfraAction::Apply { .. }
+        | InfraAction::Drift { .. }
+        | InfraAction::Destroy { .. }
+        | InfraAction::Outputs { .. }
+        | InfraAction::Status { .. } => bail!("internal: the engine commands run through `handle`"),
+    }
+}
+
+/// The engine command of an engine `InfraAction`.
+fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_> {
+    use super::infra_engine::EngineCommand;
+    match action {
+        InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
+        InfraAction::Apply { env, plan, allow } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow },
+        InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
+        InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
+        InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },
+        InfraAction::Status { env } => EngineCommand::Status { env: env.as_deref() },
+        InfraAction::Check
+        | InfraAction::Build { .. }
+        | InfraAction::Fmt { .. }
+        | InfraAction::Inspect { .. }
+        | InfraAction::Graph { .. }
+        | InfraAction::Link { .. }
+        | InfraAction::Lock => unreachable!("not an engine command"),
     }
 }
 

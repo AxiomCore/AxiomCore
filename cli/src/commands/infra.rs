@@ -224,6 +224,7 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         }
         InfraAction::Import(import) => {
             super::infra_import::execute(import, args.project.as_deref(), args.entry.as_deref(), args.json)
+        }
         InfraAction::Plan { .. }
         | InfraAction::Apply { .. }
         | InfraAction::Drift { .. }

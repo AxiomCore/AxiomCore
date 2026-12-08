@@ -580,6 +580,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "axiom-server-signers"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "http 1.4.0",
+ "ring",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "axiom-terraform"
 version = "0.0.1"
 dependencies = [

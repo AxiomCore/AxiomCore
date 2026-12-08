@@ -246,7 +246,7 @@ mod terminal {
         // spawned: one that inherited this terminal would hold it open after the CLI exits.
         let guard = spawn_lock();
         let (mut master, mut slave) = (-1, -1);
-        let opened = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+        let opened = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
         assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
         for fd in [master, slave] {
             let set = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };

@@ -60,10 +60,19 @@ pub enum SandboxAction {
     /// sandbox class of every resource and, once applied, the fidelity
     /// report. Refuses resources the sandbox cannot realise before starting
     /// anything.
+    ///
+    /// With --watch, keeps running: each change to the infrastructure
+    /// sources is planned and applied to the running sandbox. Creates and
+    /// in-place updates apply at once; a change that deletes or replaces
+    /// data is held until confirmed at a terminal prompt (never without a
+    /// terminal). Ctrl-C stops watching; the sandbox keeps running.
     Up {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Keep watching the sources and apply changes to the sandbox.
+        #[arg(long)]
+        watch: bool,
     },
     /// Show whether the sandbox is running, where, and its last fidelity report.
     ///
@@ -291,6 +300,12 @@ pub(super) fn refuse_stale(project: &Path, env: &str) -> std::result::Result<(),
 /// Run one sandbox command for the project that owns `start`.
 pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<()> {
     let name = action.name();
+    if let SandboxAction::Up { env, watch: true } = action {
+        if as_json {
+            return eng::emit(name, true, Err(Fail::new("AXINFRA_CLI", "--watch prints as it goes; it does not take --json")));
+        }
+        return super::infra_watch::sandbox_up_watch(start, env.as_deref()).await;
+    }
     if let SandboxAction::Logs { env, lines, follow: true } = action {
         if !as_json {
             return match follow_logs(start, env.as_deref(), *lines).await {
@@ -323,7 +338,7 @@ pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<
 
 async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
     match action {
-        SandboxAction::Up { env } => {
+        SandboxAction::Up { env, .. } => {
             let p = Project::load(start)?;
             let env = p.environment(env.as_deref())?;
             up(&p, &env).await
@@ -929,7 +944,7 @@ mod tests {
             "provider cloud(kind: ProviderKind.aws, default: true)\ncache sessions(memory: 2Gi)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n",
         );
         // No engine root is consulted: the class check fails first.
-        let fail = dispatch(dir.path(), &SandboxAction::Up { env: None }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: None, watch: false }).await.err().expect("refused");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_CLASS", "{}", fail.message);
         assert!(fail.message.contains("cache"), "{}", fail.message);
         assert!(fail.message.contains("cannot run in a sandbox") && fail.message.contains("(sandbox class: unsupported)"), "{}", fail.message);
@@ -946,7 +961,7 @@ mod tests {
         let old = dir.path().join(".axiom/infrastructure/sandbox/sandbox");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("engine.json"), "{}").unwrap();
-        for action in [SandboxAction::Status { env: None }, SandboxAction::Up { env: None }, SandboxAction::Down { env: None }] {
+        for action in [SandboxAction::Status { env: None }, SandboxAction::Up { env: None, watch: false }, SandboxAction::Down { env: None }] {
             let fail = dispatch(dir.path(), &action).await.err().expect("refused");
             assert_eq!(fail.code, "AXINFRA_SANDBOX_CONFIG_DRIFT", "{}", fail.message);
             assert!(fail.message.contains("axiom infra sandbox destroy --env sandbox"), "{}", fail.message);
@@ -963,7 +978,7 @@ mod tests {
             dir.path(),
             "provider cloud(kind: ProviderKind.aws, default: true)\nparameter account(type: String)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nenvironment prod(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-2\", account: Parameters.account)\n}\n",
         );
-        let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()) }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()), watch: false }).await.err().expect("refused");
         assert_eq!(fail.code, "AIN112", "{}", fail.message);
     }
 

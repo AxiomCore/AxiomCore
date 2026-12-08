@@ -583,6 +583,10 @@ pub fn unset_app_values(output: &LinkOutput) -> Vec<String> {
 /// A development session for a backend that imports infrastructure:
 /// the infrastructure project built, the lock refreshed, the environment
 /// and workload chosen.
+/// The generated files whose change restarts the backend of `axiom run
+/// --watch` (DC5-4).
+pub const GENERATED_RUN_FILES: &[&str] = &["deployment.json", "delivery.json", "secrets.toml"];
+
 pub struct DevSession {
     pub import: BackendImport,
     pub infra: InfraProject,
@@ -682,6 +686,20 @@ impl DevSession {
             linked.dir.join("deployment.json").display()
         );
         Ok(linked.dir)
+    }
+
+    /// The files a link would write now, without writing them (for `axiom
+    /// run --watch`, DC5-4): the workload directory and the bytes of each of
+    /// [`GENERATED_RUN_FILES`] the link produces.
+    pub fn generated(&self, backend: &BackendBuilt) -> Result<(PathBuf, BTreeMap<String, Vec<u8>>)> {
+        let linked = link_job(&self.job(backend))?;
+        let files = linked
+            .files
+            .iter()
+            .filter(|(name, _)| GENERATED_RUN_FILES.contains(name))
+            .map(|(name, bytes)| ((*name).to_owned(), bytes.clone()))
+            .collect();
+        Ok((linked.dir, files))
     }
 
     fn values(&self, linked: &Linked) -> Result<Vec<(String, String)>> {

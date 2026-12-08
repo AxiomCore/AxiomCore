@@ -37,6 +37,7 @@ pub mod infra_engine;
 pub mod infra_sandbox;
 pub mod engine_manifest;
 pub mod infra_show;
+pub mod infra_watch;
 pub mod frontend_wiring;
 pub mod init;
 pub mod init_flutter;

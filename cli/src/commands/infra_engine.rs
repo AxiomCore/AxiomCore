@@ -37,7 +37,7 @@ use infra_model::outputs::{ImportedOutputs, Outputs};
 use infra_model::plan::Plan;
 use infra_model::state::{ResourceStatus, State};
 use infra_sandbox::classes::{PlannedResource, SandboxClass};
-use infra_sandbox::config::{Mode as SandboxMode, Permissions, SandboxPaths};
+use infra_sandbox::config::{Mode as SandboxMode, Permissions};
 use infra_sandbox::engine::{EngineNote, ProviderKind as SbProvider};
 use infra_sandbox::fidelity::{self, EngineInput, ProbeFailure, ProbeOutcome, ReportInput, ResourceInput};
 use infra_sandbox::sigv4::AccessKey;
@@ -355,7 +355,7 @@ impl Project {
     }
 
     pub(super) fn supervisor(&self, env: &str) -> Supervisor {
-        Supervisor::new(SandboxPaths::for_environment(self.root(), env), self.root(), env, SandboxMode::Local, CLI_VERSION)
+        Supervisor::new(super::infra_sandbox::sandbox_paths(self.root(), env), self.root(), env, SandboxMode::Local, CLI_VERSION)
     }
 
     fn env_dir(&self, env: &str) -> PathBuf {
@@ -401,6 +401,7 @@ pub(super) struct Running {
 }
 
 pub(super) async fn running(p: &Project, env: &str) -> std::result::Result<Running, Fail> {
+    super::infra_sandbox::refuse_stale(p.root(), env)?;
     let sup = p.supervisor(env);
     let engine = super::infra_sandbox::aws_engine()?;
     let status = sup.status(&engine).await?;

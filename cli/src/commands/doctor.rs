@@ -684,6 +684,18 @@ mod infra_doctor {
                 None => check("infra_gitignore", DoctorStatus::Pass, "Not a git repository".into(), String::new(), None),
             },
         });
+        let stale: Vec<String> = project.iter().flat_map(|p| stale_sandboxes(p)).map(|d| d.display().to_string()).collect();
+        let stale_envs: Vec<String> =
+            project.iter().flat_map(|p| stale_sandboxes(p)).filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        out.push(check(
+            "infra_sandbox_location",
+            if stale.is_empty() { DoctorStatus::Pass } else { DoctorStatus::Warn },
+            if stale.is_empty() { "No stale sandbox folder".into() } else { "A sandbox made by an earlier CLI is stale".into() },
+            stale.join("; "),
+            (!stale.is_empty()).then(|| {
+                stale_envs.iter().map(|e| format!("Run `axiom infra sandbox destroy --env {e}`.")).collect::<Vec<_>>().join(" ")
+            }),
+        ));
         let big: Vec<String> = project
             .iter()
             .flat_map(|p| project_sandboxes(p))
@@ -732,8 +744,21 @@ mod infra_doctor {
         std::fs::read_to_string(root.join("AxiomDeps.toml")).is_ok_and(|s| s.lines().any(|l| l.replace(' ', "") == "type=\"infrastructure\""))
     }
 
+    /// Sandbox state folders of the project, at the current place and at
+    /// the earlier one (stale, still checked so its engines are seen).
     fn project_sandboxes(project: &Path) -> Vec<PathBuf> {
-        std::fs::read_dir(project.join(".axiom/infrastructure/sandbox"))
+        let mut out = sandboxes_in(&project.join(sandbox_cmd::SANDBOX_DIR));
+        out.extend(stale_sandboxes(project));
+        out
+    }
+
+    /// Sandboxes left at `.axiom/infrastructure/sandbox/<env>` by an earlier CLI.
+    fn stale_sandboxes(project: &Path) -> Vec<PathBuf> {
+        sandboxes_in(&project.join(".axiom/infrastructure/sandbox"))
+    }
+
+    fn sandboxes_in(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
             .map(|rd| {
                 rd.flatten()
                     .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
@@ -916,7 +941,7 @@ mod infra_doctor {
         let status = std::process::Command::new("git")
             .arg("-C")
             .arg(project)
-            .args(["check-ignore", "-q", ".axiom/infrastructure/sandbox"])
+            .args(["check-ignore", "-q", sandbox_cmd::SANDBOX_DIR])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -947,6 +972,7 @@ mod tests {
         "infra_sticky_ports",
         "infra_docker",
         "infra_gitignore",
+        "infra_sandbox_location",
         "infra_logs",
         "infra_upstream_defaults",
         "infra_opentofu",

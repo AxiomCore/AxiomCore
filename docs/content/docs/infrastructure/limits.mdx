@@ -39,8 +39,8 @@ later.
 The items below are planned. None of them can be used today, and the compiler
 refuses each one with `AIN112`.
 
-- Creating, changing or deleting cloud resources, and local emulation of an
-  environment.
+- Planning, applying, checking drift of and destroying a live environment.
+  Emulated environments run in the local [sandbox](/infrastructure/sandbox).
 - Linking a live environment, provisioning a workload, and workload runtimes
   other than containers.
 - Reading a frontend's public configuration, other than a contract's base URL,
@@ -51,7 +51,7 @@ refuses each one with `AIN112`.
   registries, identity providers, sites, alerts and notifications.
 - References to existing resources that the project does not manage, and
   provider-native resources.
-- Provider kinds other than `aws` and `gcp`, and environment instances.
+- Provider kinds other than `aws`, `gcp` and `local`, and environment instances.
 </StatusNote>
 
 | Refused word or form | Code |
@@ -67,9 +67,10 @@ refuses each one with `AIN112`.
 | `alert`, `notification` | `AIN112` |
 | `native` | `AIN112` |
 | `environment(instances:)` | `AIN112` |
-| `ProviderKind.local`, `axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
+| `ProviderKind.axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |
 | `axiom infra link` on a live environment without `--dry-run` | `AIN112` |
+| `axiom infra plan`, `apply`, `drift`, `destroy`, `outputs` or `sandbox up` on a live environment | `AIN112` |
 
 `domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any
 other unknown word is `AIN110` with the nearest known word.

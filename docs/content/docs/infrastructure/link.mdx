@@ -248,9 +248,10 @@ is not listed in it: it keeps its own binding in the backend's
 ### Outputs
 
 Outputs are the values an applied environment produces, such as a bucket's
-real name. Creating resources is not available yet, so no command writes
-outputs in this release. A binding whose `INFRA_` values need outputs still
-links; running it is refused with `AIN311`.
+real name. [`axiom infra apply`](/infrastructure/plan-and-apply) writes them
+for an emulated environment. A binding whose `INFRA_` values need outputs
+still links before the environment is applied; running it then is refused
+with `AIN311`.
 
 ## Run a backend with `axiom run`
 

@@ -38,7 +38,7 @@ environment production(mode: EnvironmentMode.live, protected: true) {
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `mode` | `EnvironmentMode` | yes | | `live` is backed by a cloud account. `emulated` sets no provider settings; local emulation is not available yet. Published in the contract with the name. |
+| `mode` | `EnvironmentMode` | yes | | `live` is backed by a cloud account. `emulated` sets no provider settings; its resources run in the local [sandbox](/infrastructure/sandbox). Published in the contract with the name. |
 | `protected` | `Bool` | no | `false` | Only for `live` environments (`AIN224`). |
 
 A project has 1 to 32 environments (`AIN220`). An environment block can contain

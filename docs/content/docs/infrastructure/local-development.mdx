@@ -1,0 +1,115 @@
+---
+title: Local development
+description: Use the local provider and the bundled PostgreSQL server to run an emulated environment's SQL databases and workloads on your machine.
+pageType: guide
+---
+
+Some resources are not emulated: they run for real on your machine. In an
+emulated environment, an SQL database is a PostgreSQL server that the Axiom
+CLI starts for the project, and a workload is the backend process that
+`axiom run` starts. The `local` provider names that choice in source, and the
+engine treats it like any other provider: `plan`, `apply`, `drift` and
+`destroy` create, check and remove local resources the way they do sandbox
+resources.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+The `local` provider and local resources are Experimental and are not in any
+released Axiom CLI yet. They work in emulated environments only.
+</StatusNote>
+
+## The local provider
+
+Declare a provider of kind `local` and place resources on it:
+
+```acore title="Acore excerpt: infra/main.acore"
+provider dev(kind: ProviderKind.local, default: true)
+provider cloud(kind: ProviderKind.aws)
+
+bucket files(on: Providers.cloud)
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+environment preview(mode: EnvironmentMode.emulated)
+```
+
+`sqlDatabase main` uses the default provider, `dev`, so it runs locally. The
+bucket names `cloud` and runs in the [sandbox](/infrastructure/sandbox).
+
+| Rule | Code |
+| --- | --- |
+| A `local` provider realises `sqlDatabase` and `workload` only. Any other kind on it is refused. | `AIN201` |
+| A `local` provider has no settings. | `AIN223` |
+| A resource realised by a `local` provider cannot be in a live environment. Give the live environment a cloud provider for it. | `AIN225` |
+
+A bucket placed on the `local` provider:
+
+```acore title="infra/main.acore"
+project(id: "shop.infra", version: "1.0.0")
+
+provider dev(kind: ProviderKind.local, default: true)
+provider cloud(kind: ProviderKind.aws)
+
+bucket files(on: Providers.dev)
+```
+
+```text title="Output: axiom infra check"
+main.acore:6:14: error[AIN201]: Provider fit: bucket is not supported by local for shop.infra.files (the local provider realises sqlDatabase and workload only)
+```
+
+## SQL databases on AWS or Google Cloud
+
+You do not need a `local` provider to run a database locally. In an emulated
+environment, an `sqlDatabase` placed on an `aws` or `gcp` provider is
+realised by the same local PostgreSQL server: its
+[sandbox class](/infrastructure/sandbox#providers-and-resource-kinds) is
+`localEngine`. The same source can then use a managed database in a live
+environment and the local server in the emulated one.
+
+Declare a `local` provider when the database should never be a cloud
+database, for example a project that is only ever run on your machine.
+
+## How a local database runs
+
+`axiom infra apply` creates each local `sqlDatabase` as a PostgreSQL server
+of the declared engine version, owned by the project:
+
+- The server listens on the loopback address only. Nothing outside your
+  machine can connect to it.
+- Each resource gets its own data folder under the project's
+  `.axiom/infrastructure/` folder. Data survives between runs.
+- The engine records the database in state with its owner, like any other
+  resource, so `drift` reports a database that was removed, and
+  `axiom infra destroy` stops and removes it.
+- With `sqlDatabase(project:)`, the link step checks the database against
+  that database project's contract (`AIN305` when the engine family
+  differs). See [Link and run](/infrastructure/link).
+
+`axiom infra sandbox up` does not start local databases: they run beside the
+sandbox, not in it. Run `axiom infra destroy` before
+`axiom infra sandbox destroy` when you want them removed too.
+
+A workload on the `local` provider is recorded in state only. Its process is
+the backend that `axiom run` starts.
+
+## Run the backend
+
+{/* TODO: document `axiom run` starting the sandbox, applying and linking an emulated environment, once it ships. */}
+
+`axiom run` in a backend that imports the infrastructure project links the
+emulated environment and runs the backend from the link step's files, as
+described in [Link and run](/infrastructure/link#run-a-backend-with-axiom-run).
+
+When `axiom run` brings an emulated environment up for you, it applies only
+creates and in-place updates. If the environment's plan replaces or deletes
+a resource, `axiom run` stops and prints the `axiom infra apply` command to
+run, so data is never removed without your say. The sandbox it starts is left
+running when the backend stops, like the development database: stop it with
+`axiom infra sandbox down`.
+
+## Related
+
+- [Sandbox](/infrastructure/sandbox)
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Link and run](/infrastructure/link)
+- [Environments](/infrastructure/environments)
+- [Error codes](/reference/error-codes#providers-and-environments)

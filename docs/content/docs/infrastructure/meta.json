@@ -10,6 +10,9 @@
     "backend-import",
     "link",
     "frontend-wiring",
+    "plan-and-apply",
+    "sandbox",
+    "local-development",
     "cli",
     "limits"
   ]

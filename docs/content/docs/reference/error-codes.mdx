@@ -299,6 +299,7 @@ codes are stable.
 | `AIN222` | Emulated environment `{env}` must not set provider settings; the sandbox supplies them | error | Remove the provider block from the emulated environment. |
 | `AIN223` | Setting `{s}` is not valid for provider kind `{kind}`; Provider `{p}` is unknown; or Settings for provider `{p}` are unused in `{env}` | error, or warning when the settings are for a provider unused in `{env}` | Use the settings of that provider kind, or remove unused settings. |
 | `AIN224` | `protected` applies only to live environments, and never to an instance template | error | Remove `protected` or use `mode: EnvironmentMode.live`. |
+| `AIN225` | `local` provider realises `{resource}` in live environment `{env}` | error | Give the live environment a cloud provider for the resource, or place it on an `aws` or `gcp` provider. See [Local development](/infrastructure/local-development). |
 | `AIN226` | Parameter `{p}`: no value in `{env}`, value has the wrong type, or unknown parameter | error | Set a value of the declared type, or add a `default`. |
 | `AIN240` | `{arg}` is identity-defining or contract-visible; it cannot be overridden per environment (`removal` also cannot: the plan holds one removal policy per resource) | error | Change the declaration instead. See [overridable arguments](/infrastructure/environments#overrides). |
 | `AIN241` | `override {kind}` does not match target `{target}` (`{actual kind}`) | error | Use the target's kind after `override`. |
@@ -411,6 +412,97 @@ reader prints `AIN393` as `AIN393: contracts.{n}.baseUrlFrom: {message}`. See
 | `AIN392` | `{reference}` is not `<infrastructure alias>.<output name>`; Output `{output}` is not a valid baseUrl value: its type is `{type}`, not string; Output `{output}` is not a valid baseUrl value for `{env}`: `{reason}` | error | Use a `String` output whose value is an `https` URL, or `http` on 127.0.0.1, localhost or [::1] in an emulated environment, with no credentials, query or fragment. |
 | `AIN393` | Only declared outputs may reach a frontend; `{reference}` is a resource attribute, or `{reference}` is not an output of `{namespace}` | error | Publish the value through an `output` with `public: true` and name that output. |
 
+## Infrastructure engine and sandbox codes (`AXINFRA`)
+
+`axiom infra plan`, `apply`, `drift`, `destroy`, `outputs`, `status` and
+`axiom infra sandbox` print these codes, as `axiom infra: {code}: {message}`
+on stderr and as `error.code` with `--json`. A command can also fail with an
+`AIN` code, such as `AIN112` for a live environment or `AIN303` for a project
+that does not compile. The exit status is 1 unless the row says otherwise.
+See [Plan and apply](/infrastructure/plan-and-apply) and
+[Sandbox](/infrastructure/sandbox).
+
+<StatusNote status="experimental" title="Experimental">
+These commands are Experimental. Message wording can change; the codes are
+stable.
+</StatusNote>
+
+### Change sets and approval
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_CHANGE_APPROVAL_REQUIRED` | The change set has `{n}` flagged risk(s); pass the `--allow-*` switches it lists. Or: the change set needs `{flags}` (`--strict-flags`); nothing was applied. Exit status 4 | Review the change set, then pass the listed switches. See [Risks and approval](/infrastructure/plan-and-apply#risks-and-approval). |
+| `AXINFRA_CHANGE_PROTECTED` | `{resources}` is `protect`; change the declaration first (no flag overrides it). Exit status 4 | Change `removal: RemovalPolicy.protect` on the resource before you delete or replace it. |
+| `AXINFRA_CHANGE_STALE` | Change set inputs moved since it was computed: `{which}` | Run `axiom infra plan` again and apply the new change set. |
+| `AXINFRA_CHANGE_CYCLE` | Dependency cycle: `{a} -> {b} -> {a}` | Remove one of the references that form the cycle. |
+| `AXINFRA_CHANGE_UNRESOLVED` | A value could not be resolved: a missing parameter or attribute | Give the parameter a value in the environment, or apply the resource that provides the attribute. |
+| `AXINFRA_CHANGE_UNSUPPORTED` | The change asks for something the engine does not do, such as a rename, a replacement that must first delete a retained resource, or a property the provider cannot change | Change the declaration, or destroy the resource and apply again. |
+
+### Apply, drift and outputs
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_APPLY_FAILED` | One or more resources failed during apply; each failure is listed with its own code | Fix the cause named for the resource, then run `axiom infra apply` again. |
+| `AXINFRA_APPLY_NEEDS_REPLAN` | A value differs from what the change set assumed; the resource needs a new plan | Run `axiom infra plan` again. |
+| `AXINFRA_DRIFT_DETECTED` | Drift in `{resources}`. `drift` exit status 2 | Run `axiom infra apply` to bring the resources back to the declaration. |
+| `AXINFRA_DRIFT_INTERRUPTED` | Interrupted rows: `{resources}`; an earlier apply was interrupted. Exit status 3 | Run `axiom infra apply` to finish it. |
+| `AXINFRA_OUTPUTS_MISSING` | `{env}` has no outputs yet; run `axiom infra apply --env {env}` | Apply the environment first. |
+| `AXINFRA_PROVIDER_ERROR` | A provider call failed: `{category}`, with the provider's message | Read the message. In the sandbox, `axiom infra sandbox logs` shows the emulator's side. |
+| `AXINFRA_PROVIDER_UNMAPPED` | The provider returned an error code the driver does not know | Report it, with the message. |
+| `AXINFRA_PROVIDER_UNBOUND` | Provider `{p}` (`{kind}`) has no driver in this build; or `{env}` declares no AWS or GCP provider; there is nothing to start | Use a provider kind the command supports. |
+| `AXINFRA_ADOPT_UNOWNED` | The resource exists in the cloud and is not owned by this project and environment | Remove or rename the existing resource, or give this resource another name. |
+| `AXINFRA_ADOPT_WRITER_CONFLICT` | The change set would write a resource that another project or tool owns | Change the resource in the project that owns it. |
+
+### State
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_STATE_LOCKED` | State writer lock for `{env}` is held by `{holder}`, or is contended | Wait for the other command to finish, then run yours again. |
+| `AXINFRA_STATE_CONFLICT` | The stored state changed under the writer lock | Run `axiom infra plan` again. Do not edit state by hand. |
+| `AXINFRA_STATE_MISMATCH` | The state document belongs to another project, environment or instance | Restore the environment's own state file. |
+| `AXINFRA_STATE_VERSION` | The state was written by a newer Axiom CLI | Use that CLI version or a later one. |
+| `AXINFRA_STATE_MODE_MISMATCH` | A state row was written for another environment mode | Restore the environment's own state file. |
+| `AXINFRA_STATE_MISSING` | `{env}` has no state yet, or `{resource}` has no state row in `{env}` (`sandbox show`) | Run `axiom infra apply --env {env}` first. |
+| `AXINFRA_STATE_IO` | A state file could not be read, written or moved aside | Check the permissions and free space of `.axiom/infrastructure/state`. |
+
+### Documents
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_FORMAT_UNSUPPORTED` | `{file}`: missing `format` key, or an unknown or newer format version | Use a file written by this CLI version, such as `plan --out`. |
+| `AXINFRA_FORMAT_NOT_CANONICAL` | The document is not canonical JSON, or a list is unsorted or has duplicates | Do not edit change sets or state by hand; write them again with the CLI. |
+| `AXINFRA_FORMAT_INVALID` | The document breaks a rule of its format, such as a bad reference or a size limit; also a physical name that breaks the provider's naming rule | Write the file again with the CLI. For a name, shorten the resource or project name. |
+| `AXINFRA_FORMAT_CONTRACT_MISMATCH` | The plan's contract digest differs from the contract | Build the project again. |
+| `AXINFRA_CLI` | Any other failure, with its message, such as a file that cannot be read | Read the message. |
+
+### Sandbox engines
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_ENGINE_PLATFORM` | No sandbox engine for this platform; or `{env}` uses Google Cloud, and the managed GCP sandbox engine is not available on this platform yet | Use macOS or Linux on arm64 or x86-64, and an `aws` provider for emulated environments. |
+| `AXINFRA_ENGINE_DISK` | `{folder}` has `{n}` MiB free; installing an engine needs 1024 MiB | Free space, or set `AXIOM_INFRA_ENGINE_DIR` to a folder on a larger volume. |
+| `AXINFRA_ENGINE_DOWNLOAD` | GET `{url}`: `{error}`, or no source for the engine | Check the network connection and try again. |
+| `AXINFRA_ENGINE_INTEGRITY` | The downloaded or installed engine does not match the SHA-256 pin built into the CLI; the install is quarantined | Run `axiom infra sandbox up` again to download it again. Report it if it keeps failing. |
+| `AXINFRA_ENGINE_SIGNATURE` | This release build has no verified signature for the engine | Use a released Axiom CLI. |
+| `AXINFRA_ENGINE_CHANGED` | `{folder}` exists with different bytes or no valid receipt | Remove the folder named, then run `axiom infra sandbox up`. |
+| `AXINFRA_ENGINE_RECEIPT` | The install's receipt is missing or does not describe the engine; or `AXIOM_INFRA_ENGINE_DIR` is not an absolute path; or `HOME` is not set | Fix the variable, or remove the install folder named so it is installed again. |
+| `AXINFRA_ENGINE_QUARANTINED` | `{engine}@{version}` is quarantined (`{reason}`, `{time}`) | Run `axiom doctor`, then `axiom infra sandbox up`. When the message calls it a release incident, use a CLI that pins another version. |
+| `AXINFRA_ENGINE_ROSETTA_MISSING` | The AWS emulator needs Rosetta 2 on Apple silicon | Run `softwareupdate --install-rosetta --agree-to-license`. |
+| `AXINFRA_ENGINE_WARMUP_FAILED` | `{engine}@{version}` did not become ready on its first run: `{detail}` | Run `axiom infra sandbox up` again; check `axiom doctor`. |
+
+### Sandbox
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_SANDBOX_CLASS` | `{resource}` (`{kind}` on `{provider}`) cannot run in a sandbox: `{hint}` (sandbox class: unsupported). Or: `{resources}` is realised by the bundled local database | Remove the resource from the emulated environment. See [Providers and resource kinds](/infrastructure/sandbox#providers-and-resource-kinds). |
+| `AXINFRA_SANDBOX_NOT_READY` | No sandbox is running for `{env}`; or the sandbox for `{env}` is `{status}`; or has no deployer key; or has no logs yet | Run `axiom infra sandbox up`. |
+| `AXINFRA_SANDBOX_START_FAILED` | The emulator exited during start (status `{n}`), lost three port races in a row, or could not start; the end of its log follows | Read the log lines, then run `axiom infra sandbox up` again. |
+| `AXINFRA_SANDBOX_LOCKED` | Sandbox `{env}` is locked by `{pid}`, `{command}`; try again when it finishes | Wait for the other command, then run yours again. |
+| `AXINFRA_SANDBOX_IDENTITY` | The process on the sandbox port is not the recorded emulator, or engine process(es) are still running after the stop | Run `axiom infra sandbox status`; stop the process named if it is yours. |
+| `AXINFRA_SANDBOX_CONFIG_DRIFT` | The emulator does not reflect its configuration | Run `axiom infra sandbox down`, then `up`. |
+| `AXINFRA_SANDBOX_INSPECT` | `sandbox show` could not read the resource's data | Check that the sandbox is running. |
+| `AXINFRA_SANDBOX_IO` | A sandbox file or local HTTP call failed | Check the permissions and free space of `.axiom/infrastructure/sandbox`. |
+
 ## Other diagnostic code families
 
 | Prefix | Produced by | Reference |
@@ -420,3 +512,4 @@ reader prints `AIN393` as `AIN393: contracts.{n}.baseUrlFrom: {message}`. See
 | `AXIOM_APP_` | `.axiomapp` verification, such as `AXIOM_APP_FORMAT` and `AXIOM_APP_CHECKSUM` | [App lifecycle and targets](/frontend/application-lifecycle) |
 | `ADB` | Database contract commands | This page |
 | `AIN` | The infrastructure compiler (`axiom infra`) and infrastructure package reader | [Infrastructure diagnostics](#infrastructure-diagnostics-ain) |
+| `AXINFRA_` | Infrastructure plan, apply and sandbox commands | [Infrastructure engine and sandbox codes](#infrastructure-engine-and-sandbox-codes-axinfra) |

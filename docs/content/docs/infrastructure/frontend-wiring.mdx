@@ -32,11 +32,10 @@ infrastructure project's public contract, and its value from the outputs of
 the selected environment. The lock records only the reference text, so it is
 the same for every environment.
 
-<Callout type="warn" title="Outputs are not written yet">
-Outputs come from applying an environment, which is not available yet. No
-command writes `outputs.json` in this release, so a build that wires
-`baseUrlFrom` stops with `AIN311`. Keep a literal `baseUrl` for local
-development until applying an environment is available.
+<Callout type="warn" title="Outputs come from an applied environment">
+`outputs.json` is written by [`axiom infra apply`](/infrastructure/plan-and-apply),
+for emulated environments only. Until the environment is applied, a build that
+wires `baseUrlFrom` stops with `AIN311`.
 </Callout>
 
 ## Declare a public output

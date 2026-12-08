@@ -20,6 +20,7 @@
 //! Exit codes: 0 ok, 1 failure, 2 drift found, 3 interrupted apply (rows
 //! left in an intermediate status), 4 approval required or refused.
 use super::infra_link::{self, InfraProject};
+use super::infra_local;
 use anyhow::Result;
 use infra_engine::apply::Outcome;
 use infra_engine::target::{ownership, row_attributes, row_identity};
@@ -423,6 +424,8 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
         let provider = match plan.provider(&r.provider).map(|x| x.kind) {
             Some(ProviderKind::Aws) => SbProvider::Aws,
             Some(ProviderKind::Gcp) => SbProvider::Gcp,
+            // The local provider realises its kinds itself (AIN201).
+            Some(ProviderKind::Local) => continue,
             other => {
                 return Err(Fail::new(
                     "AXINFRA_PROVIDER_UNBOUND",
@@ -432,18 +435,8 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
         };
         resources.push(PlannedResource { resource: r.id.clone(), kind: r.kind.as_str().to_owned(), provider });
     }
-    let classes = classes::check_plan(&resources, false)?;
-    let local: Vec<String> = classes
-        .iter()
-        .filter(|(id, class)| *class == SandboxClass::LocalEngine && resources.iter().any(|r| &r.resource == id && r.kind == "sqlDatabase"))
-        .map(|(id, _)| id.clone())
-        .collect();
-    if !local.is_empty() {
-        return Err(Fail::new(
-            "AXINFRA_SANDBOX_CLASS",
-            format!("{} {} realised by the bundled local database, which `axiom infra apply` cannot drive yet", local.join(", "), if local.len() == 1 { "is" } else { "are" }),
-        ));
-    }
+    // localEngine resources (sqlDatabase) are routed to the local driver.
+    let _classes: Vec<(String, SandboxClass)> = classes::check_plan(&resources, false)?;
     Ok(())
 }
 
@@ -454,8 +447,18 @@ async fn target(p: &Project, env: &str) -> std::result::Result<(Target, Option<R
     check_classes(plan)?;
     let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
     let mut run = None;
+    let local = Arc::new(infra_local::LocalDriver::new(p.root()));
     for prov in &plan.providers {
         match prov.kind {
+            ProviderKind::Local => {
+                let b = ProviderBinding::from_plan(plan, penv, &prov.id, local.clone(), None, "local", "local")?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            // Only local-engine resources on this provider: no AWS emulator needed.
+            ProviderKind::Aws if infra_local::provider_is_local_only(plan, &prov.id) => {
+                let b = ProviderBinding::from_plan(plan, penv, &prov.id, local.clone(), None, "us-east-1", "000000000000")?;
+                t.providers.insert(prov.id.clone(), b);
+            }
             ProviderKind::Aws => {
                 if run.is_none() {
                     run = Some(running(p, env).await?);
@@ -464,11 +467,17 @@ async fn target(p: &Project, env: &str) -> std::result::Result<(Target, Option<R
                 let identity = aws_identity(&r.deployer)?;
                 let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, ..Default::default() };
                 let driver = Arc::new(infra_aws::AwsDriver::new(identity, config));
+                let driver = Arc::new(infra_local::Routed::new(driver, local.clone()));
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(r.record.endpoint.clone()), &r.record.region, &r.record.account_id)?;
                 t.providers.insert(prov.id.clone(), b);
             }
+            ProviderKind::Gcp if infra_local::provider_is_local_only(plan, &prov.id) => {
+                let b = ProviderBinding::from_plan(plan, penv, &prov.id, local.clone(), None, DEFAULT_EMULATED_GCP_REGION, DEFAULT_EMULATED_GCP_PROJECT)?;
+                t.providers.insert(prov.id.clone(), b);
+            }
             ProviderKind::Gcp => {
-                let b = gcp_binding(plan, penv, &prov.id)?;
+                let mut b = gcp_binding(plan, penv, &prov.id)?;
+                b.driver = Arc::new(infra_local::Routed::new(b.driver, local.clone()));
                 t.providers.insert(prov.id.clone(), b);
             }
             other => {
@@ -736,6 +745,27 @@ async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &A
         }
         eprint!("{human}");
         return Err(Fail::new(e.code, e.message).data(base));
+    }
+    // Local servers of resources that have no row any more (retained) stop.
+    {
+        let state = store.read(&cx.env_key).ok().flatten();
+        match infra_local::stop_unlisted(p.root(), &plan_doc.namespace, &cx.env_key, state.as_ref()).await {
+            Ok(stopped) if !stopped.is_empty() => {
+                human.push_str(&format!("Stopped local database server(s), data kept: {}\n", stopped.join(", ")));
+                base["localStopped"] = json!(stopped);
+            }
+            Ok(_) => {}
+            Err(e) => base["localStopError"] = json!(e.to_string()),
+        }
+        if let (true, Some(state)) = (run.is_none(), &state) {
+            let probes = infra_local::probe_rows(&target, &plan_doc.namespace, &cx.env_key, state).await;
+            if !probes.is_empty() {
+                for pr in &probes {
+                    human.push_str(&format!("  probe {} {}\n", pr["resource"].as_str().unwrap_or(""), pr["probe"].as_str().unwrap_or("")));
+                }
+                base["probes"] = json!(probes);
+            }
+        }
     }
     // Outputs of the environment, for consumers, the link step and frontend builds.
     match write_outputs(p, env, &target, &imports, destroy) {
@@ -1090,18 +1120,88 @@ mod tests {
         assert!(!dir.path().join(".axiom/infrastructure/state").exists(), "status creates no state folder");
     }
 
+    const AWS_DB: &str = "project(id: \"fixture.db\", version: \"0.1.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\n\
+         sqlDatabase main(project: \"database\", engine: SqlEngine.postgres17, removal: RemovalPolicy.destroy)\n\
+         environment dev(mode: EnvironmentMode.emulated)\n";
+    const LOCAL_DB: &str = "project(id: \"fixture.localdb\", version: \"0.1.0\")\nprovider dev(kind: ProviderKind.local, default: true)\n\
+         sqlDatabase main(project: \"database\", engine: SqlEngine.postgres17)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n";
+
     #[tokio::test]
-    async fn sql_databases_wait_for_the_local_engine() {
-        let dir = tempfile::tempdir().unwrap();
-        project(
-            dir.path(),
-            "project(id: \"fixture.db\", version: \"0.1.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\n\
-             sqlDatabase main(engine: SqlEngine.postgres17)\nenvironment dev(mode: EnvironmentMode.emulated)\n",
-        );
-        match dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false }).await {
-            // Refused before any sandbox is looked for.
-            Err(f) => assert_ne!(f.code, "AXINFRA_SANDBOX_NOT_READY", "{}", f.message),
-            Ok(_) => panic!("a sqlDatabase plan must not run without the local engine"),
+    async fn sql_databases_plan_on_the_local_engine_without_a_sandbox() {
+        for source in [AWS_DB, LOCAL_DB] {
+            let dir = tempfile::tempdir().unwrap();
+            db_project(dir.path(), source);
+            let done = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false })
+                .await
+                .unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+            let actions = done.json["actions"].as_array().unwrap();
+            assert_eq!(actions.len(), 1, "{}", done.json);
+            assert_eq!(actions[0]["resource"], "sqlDatabase.main");
+            assert_eq!(actions[0]["action"], "create");
+            assert!(!dir.path().join(".axiom/infrastructure/local-engine").exists(), "plan starts no database");
+        }
+    }
+
+    /// A project whose `sqlDatabase(project: "database")` alias is declared.
+    fn db_project(dir: &Path, source: &str) {
+        project(dir, source);
+        std::fs::write(
+            dir.join("AxiomDeps.toml"),
+            "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[projects.database]\npath = \"database\"\nkind = \"database\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("database")).unwrap();
+    }
+
+    fn fail(f: Fail) -> Done {
+        panic!("{}: {}", f.code, f.message)
+    }
+
+    /// PostgreSQL processes serving a data folder under `root`.
+    fn servers_under(root: &Path) -> Vec<String> {
+        let out = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output().unwrap();
+        let root = root.canonicalize().unwrap_or(root.to_path_buf());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains("postgres") && l.contains(root.to_str().unwrap()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Create, probe, drift, destroy through the engine, on `local` and on
+    /// emulated `aws`; no PostgreSQL process is left. Skipped where
+    /// PostgreSQL 17 is not installed.
+    #[tokio::test]
+    async fn sql_databases_round_trip_on_the_local_engine() {
+        if infra_local::LocalDriver::tools_available(17).is_none() {
+            eprintln!("skipped: PostgreSQL 17 is not installed");
+            return;
+        }
+        for (source, env, retained) in [(LOCAL_DB, "sandbox", true), (AWS_DB, "dev", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            db_project(&root, source);
+            let done = dispatch(&root, EngineCommand::Apply { env: Some(env), plan: None, allow: AllowFlags::default() }).await.unwrap_or_else(fail);
+            assert_eq!(done.json["complete"], true, "{}", done.json);
+            assert_eq!(done.json["probes"][0]["probe"], "passed", "{}", done.json);
+            assert_eq!(servers_under(&root).len(), 1, "one postmaster: {:?}", servers_under(&root));
+            let outputs = std::fs::read_to_string(root.join(format!(".axiom/infrastructure/{env}/outputs.json"))).unwrap();
+            assert!(outputs.contains("databaseName") && outputs.contains("127.0.0.1"), "{outputs}");
+            let drift = dispatch(&root, EngineCommand::Drift { env: Some(env) }).await.unwrap_or_else(fail);
+            assert_eq!(drift.exit, exit::OK, "{}", drift.json);
+            let again = dispatch(&root, EngineCommand::Plan { env: Some(env), out: None, refresh: false }).await.unwrap_or_else(fail);
+            assert_eq!(again.json["actions"].as_array().map(|a| a.iter().filter(|x| x["action"] != "noop").count()), Some(0), "{}", again.json);
+            let gone = dispatch(&root, EngineCommand::Destroy { env: Some(env), allow: AllowFlags::default() }).await.unwrap_or_else(fail);
+            assert_eq!(gone.json["complete"], true, "{}", gone.json);
+            assert!(servers_under(&root).is_empty(), "no postmaster after destroy: {:?}", servers_under(&root));
+            let kept = root.join(".axiom/infrastructure/local-engine/sqlDatabase");
+            let left = std::fs::read_dir(&kept).map(|d| d.count()).unwrap_or(0);
+            if retained {
+                assert_eq!(gone.json["localStopped"].as_array().map(Vec::len), Some(1), "{}", gone.json);
+                assert_eq!(left, 1, "retained data stays");
+            } else {
+                assert_eq!(left, 0, "removal destroy removes the data folder");
+            }
         }
     }
 }

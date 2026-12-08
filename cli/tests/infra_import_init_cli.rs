@@ -111,17 +111,13 @@ fn check(ws: &Ws, project: &str) -> Output {
     ws.axiom(&["infra", "check", "--project", project])
 }
 
-/// Every commented-out declaration line, uncommented (trailing note dropped).
-///
-/// A resource inside a counted module (`module.site[0]`) stays commented:
-/// the compiler's reference resolver looks such resources up by their
-/// configuration address, while the IR keys them per module instance, so
-/// the reference is refused with `AIN463` today (reported to the compiler
-/// owners). The generated line itself is asserted below.
+/// Every commented-out declaration line, uncommented (trailing note dropped),
+/// including the resource inside the counted module (`module.site[0]`): the
+/// resolver addresses module resources per module instance.
 fn uncommented(main: &str) -> String {
     main.lines()
         .map(|l| match l.strip_prefix("// ") {
-            Some(d) if d.contains("(from: ") && !d.contains("module.site[") => d.split("  //").next().unwrap().to_string(),
+            Some(d) if d.contains("(from: ") => d.split("  //").next().unwrap().to_string(),
             _ => l.to_string(),
         })
         .collect::<Vec<_>>()
@@ -175,6 +171,7 @@ fn amends_project_lists_promotable_instances_and_compiles() {
     assert!(o.status.success(), "generated project compiles: {}", text(&o));
 
     // Every generated address and selector resolves when uncommented.
+    assert!(uncommented(&main).contains("\nbucket assets0(from: Terraform.module.site[0].aws_s3_bucket.assets)\n"));
     std::fs::write(ws.base.join("apps/infra/main.acore"), uncommented(&main)).unwrap();
     let o = check(&ws, "apps/infra");
     assert!(o.status.success(), "uncommented promotions compile: {}\n{}", text(&o), uncommented(&main));

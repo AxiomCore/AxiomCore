@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 pub struct ImportArgs {
     #[command(subcommand)]
     pub action: ImportAction,
+    #[command(flatten)]
+    pub grants: super::infra_import_grants::GrantsArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -201,6 +203,11 @@ fn out(text: impl std::fmt::Display) -> Result<()> {
 
 pub fn execute(args: &ImportArgs, project: Option<&Path>, entry: Option<&str>, as_json: bool) -> Result<()> {
     let start = project.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let g = &args.grants;
+    if !matches!(args.action, ImportAction::Report { .. }) && (g.env.is_some() || !g.links.is_empty() || !g.principals.is_empty()) {
+        return Err(failed("--env, --link and --principal apply to `axiom infra import report` only"));
+    }
+    super::infra_import_grants::set(g);
     match &args.action {
         ImportAction::Capture(c) => capture(c, &start, entry, as_json),
         ImportAction::Status { root } => status(&start, entry, root.as_deref(), as_json),
@@ -831,6 +838,7 @@ fn report(start: &Path, entry: Option<&str>, selector: Option<&str>, as_json: bo
     let loaded = load(start, entry)?;
     let roots: Vec<RootRead> = select(&loaded, selector)?.into_iter().cloned().collect();
     let report = tf::report(&roots);
+    let report = super::infra_import_grants::with_grants(&loaded.compiled.root, loaded.compiled.output.plan.as_ref(), &roots, report)?;
     if as_json {
         out(format_args!("{}\n", String::from_utf8_lossy(&report.canonical_bytes())))?;
         return Ok(());
@@ -851,6 +859,7 @@ fn report(start: &Path, entry: Option<&str>, selector: Option<&str>, as_json: bo
         for t in &r.by_type {
             text.push_str(&format!("    {:<48} {:>4}  {}{}\n", t.ty, t.count, t.result, t.kind.as_ref().map(|k| format!(" → {k}")).unwrap_or_default()));
         }
+        text.push_str(&super::infra_import_grants::root_line(r));
     }
     let t = &report.totals;
     text.push_str(&format!(
@@ -863,6 +872,7 @@ fn report(start: &Path, entry: Option<&str>, selector: Option<&str>, as_json: bo
         t.decided_with_defaults,
         t.conditional
     ));
+    text.push_str(&super::infra_import_grants::tail_text());
     out(text)
 }
 

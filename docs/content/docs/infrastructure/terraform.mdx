@@ -229,8 +229,11 @@ output assets(value: Terraform.module.site.aws_s3_bucket.assets.bucket)
   resource. Bracket selectors work only under `Terraform` or a
   `use terraform` name (`AIN143`).
 - A resource inside a module is `Terraform.module.<name>.<type>.<name>`.
-  Resources inside a module called with `count` or `for_each` cannot be
-  referenced yet.
+  When the module is called with `count` or `for_each`, select the module
+  instance first: `Terraform.module.site[0].aws_s3_bucket.assets` or
+  `Terraform.module.regional["eu"].aws_s3_bucket.assets`. A missing selector,
+  or a key the module does not have, is `AIN463`. A module called without
+  `count` or `for_each` takes no selector.
 - A value known at the root's tier is used as a literal. A value the tier does
   not know is `AIN496`; capture evidence for a higher tier, or use a value that
   is in source.
@@ -285,6 +288,31 @@ terraform/main  tier declared, evidence missing
 | --- | --- |
 | `--root <DIR>` | Only this root: its directory as written, its path or its alias. |
 | `--json` | Print the `axiom-terraform-report/v1` document. |
+| `--env <ENV>` | Compare Terraform's grants with the access the environment's workloads need (the link records `axiom infra link` wrote). |
+| `--link <FILE>` | Compare with the access named in this link record. Repeatable. |
+| `--principal <WORKLOAD>=<WHO>` | Who a workload runs as: a Terraform resource (`Terraform.google_service_account.api`) or a member (`serviceAccount:…`, an AWS role ARN). Repeatable. Without it, the workload runs as an identity Axiom manages. |
+
+### Compare grants
+
+With `--env` or `--link`, the report compares each access a workload needs on
+a promoted resource with the grants Terraform already holds on it:
+
+| Result | Meaning |
+| --- | --- |
+| `satisfied` | An unconditional grant for the workload's principal already allows the action. |
+| `missing` | No grant allows it. The report prints a Terraform snippet that adds it (`AIN472`). |
+| `unknownExisting` | A grant on the resource has a principal or role that is unknown at the root's tier, so it might allow the action. The snippet is printed and marked as a possible duplicate. Capture `plan` or `state` evidence to decide. |
+| `excess` | A grant no workload needs (`AIN473`). It is reported, never removed. |
+
+```bash title="Terminal: apps/infra"
+axiom infra import report --env dev --principal api=Terraform.google_service_account.api
+```
+
+Axiom never writes to a Terraform-owned resource: you review the snippet and
+add it to your Terraform root. When Terraform holds an authoritative binding
+for the role (`*_iam_binding`, `*_iam_policy`), the snippet says so, because a
+separate member would be removed at Terraform's next apply (`AIN470`). Access
+on resources Axiom owns is not part of the comparison.
 
 The counts of instances decided `strict` exclude instances that depend on a
 variable default. A `conditional` resource has instances that depend on

@@ -731,7 +731,9 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             if let Some(r) = &run {
                 let _ = r.sup.set_status(SandboxStatus::Ready, None);
             }
-            return Err(Fail::from(e).data(base));
+            let fail = Fail::from(e);
+            apply_event(p, env, &change, &sha, Some(&fail));
+            return Err(fail.data(base));
         }
     };
     let results: Vec<Value> = summary
@@ -775,8 +777,11 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             let _ = r.sup.set_status(SandboxStatus::Ready, None);
         }
         eprint!("{human}");
-        return Err(Fail::new(e.code, e.message).data(base));
+        let fail = Fail::new(e.code, e.message);
+        apply_event(p, env, &change, &sha, Some(&fail));
+        return Err(fail.data(base));
     }
+    apply_event(p, env, &change, &sha, None);
     // Local servers of resources that have no row any more (retained) stop.
     {
         let state = store.read(&cx.env_key).ok().flatten();
@@ -823,6 +828,29 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
         }
     }
     Ok(Done::ok(base, human))
+}
+
+/// One `events.jsonl` line for an apply in a sandbox (DC5-5): `apply` with
+/// the actions (resources only), or `error` with the code. Watch writes its
+/// own apply and error lines, with what is kept and lost, so it is skipped here.
+fn apply_event(p: &Project, env: &str, change: &ChangeSet, sha: &str, failed: Option<&Fail>) {
+    use infra_sandbox::events::{EventActor, EventKind};
+    if super::infra_sandbox::actor() == EventActor::Watch {
+        return;
+    }
+    let actions: Vec<String> = change
+        .actions
+        .iter()
+        .filter(|a| !matches!(a.action, infra_model::change::ActionKind::Noop | infra_model::change::ActionKind::Read))
+        .map(|a| format!("{} {}", a.action.as_str(), a.resource))
+        .collect();
+    match failed {
+        Some(f) => super::infra_sandbox::record(p.root(), env, EventKind::Error, format!("apply failed: {}", f.code), Some(sha)),
+        None => {
+            let summary = if actions.is_empty() { "nothing to apply".to_owned() } else { format!("applied: {}", actions.join(", ")) };
+            super::infra_sandbox::record(p.root(), env, EventKind::Apply, summary, Some(sha));
+        }
+    }
 }
 
 /// Write `outputs.json` after a complete apply (removed after a destroy

@@ -38,6 +38,7 @@ use infra_model::value::TypedValue;
 use infra_sandbox::classes::{self, PlannedResource};
 use infra_sandbox::config::{EngineConfig, Mode as SandboxMode, SandboxPaths, DEFAULT_REGION};
 use infra_sandbox::engine::{ProviderKind as SbProvider, SandboxEngine};
+use infra_sandbox::events::{self, EventActor, EventKind, SandboxEvent};
 use infra_sandbox::floci::FlociEngine;
 use infra_sandbox::install::{self, Installer};
 use infra_sandbox::manifest::{self, Manifest, Platform};
@@ -291,6 +292,49 @@ pub(super) fn refuse_stale(project: &Path, env: &str) -> std::result::Result<(),
             ),
         )),
         None => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox events (`events.jsonl`, IF5 DC5-5)
+
+/// Who is acting for the events this process writes: `cli` unless `axiom
+/// run` or watch said otherwise at its start.
+static ACTOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(super) fn set_actor(actor: EventActor) {
+    let n = match actor {
+        EventActor::Cli => 0,
+        EventActor::Run => 1,
+        EventActor::Watch => 2,
+        EventActor::Test => 3,
+    };
+    ACTOR.store(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(super) fn actor() -> EventActor {
+    match ACTOR.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => EventActor::Run,
+        2 => EventActor::Watch,
+        3 => EventActor::Test,
+        _ => EventActor::Cli,
+    }
+}
+
+/// Append one event to the sandbox of `env`, as the current actor. Only
+/// where a sandbox folder exists: a live environment, or one never brought
+/// up, gets no folder for an event. Never fails the command (a warning).
+pub(super) fn record(project: &Path, env: &str, kind: EventKind, summary: impl Into<String>, change: Option<&str>) {
+    let paths = sandbox_paths(project, env);
+    if !paths.root.is_dir() {
+        return;
+    }
+    let mut e = SandboxEvent::new(env, kind, actor(), summary);
+    if let Some(sha) = change {
+        e = e.with_change(sha);
+    }
+    if let Err(err) = events::append(&paths, &e) {
+        eprintln!("warning: could not write {}: {}", paths.events().display(), err.message);
     }
 }
 
@@ -585,6 +629,11 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
             }
         }
     }
+    let summary: Vec<String> = engines
+        .iter()
+        .map(|e| format!("{} {} on port {}", e["engine"].as_str().unwrap_or(""), if e["reused"] == true { "reused" } else { "started" }, e["port"]))
+        .collect();
+    record(p.root(), env, EventKind::Up, format!("sandbox up: {}", summary.join(", ")), None);
     Ok(Done::ok(j, format!("Sandbox `{env}` is ready.\n{}", human.join("\n"))))
 }
 
@@ -793,6 +842,7 @@ async fn reset(p: &Project, env: &str, apply: bool) -> Res {
         sup.set_status(SandboxStatus::Ready, None)?;
         retired
     };
+    record(p.root(), env, EventKind::Reset, "sandbox data wiped, keys minted again", None);
     let mut j = json!({"environment": env, "reset": true, "stateRetiredTo": retired});
     let mut human = format!(
         "Sandbox `{env}` reset; keys minted again{}",
@@ -865,6 +915,7 @@ async fn down(place: &Place) -> Res {
     if !local.is_empty() {
         human.push_str(&format!("\nLocal database server(s) stopped, data kept: {}", local.join(", ")));
     }
+    record(&place.root, env, EventKind::Down, if pids.is_empty() { "sandbox down (was not running); data kept" } else { "sandbox down; data kept" }, None);
     let mut done = Done::ok(json!({"environment": env, "stoppedPids": pids, "ports": ports, "portsHeldByOthers": held, "localStopped": local}), human);
     if !held.is_empty() {
         done.human.push_str("\nAnother program now listens on the sandbox port; the next start picks a new one.");

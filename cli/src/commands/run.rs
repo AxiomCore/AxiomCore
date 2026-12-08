@@ -219,6 +219,7 @@ pub(super) async fn provision_environment(infra_root: &Path, environment: &str) 
     let fail = |f: eng::Fail| anyhow::anyhow!("{}: {}", f.code, f.message);
     let project = eng::Project::load(infra_root).map_err(fail)?;
     project.emulated(environment).map_err(fail)?;
+    super::infra_sandbox::set_actor(infra_sandbox::events::EventActor::Run);
     let plan = project.plan();
     if plan.resources.is_empty() {
         return Ok(());
@@ -266,6 +267,13 @@ pub(super) async fn provision_environment(infra_root: &Path, environment: &str) 
             command.push(' ');
             command.push_str(f);
         }
+        super::infra_sandbox::record(
+            &root,
+            environment,
+            infra_sandbox::events::EventKind::Held,
+            format!("held {} (axiom run applies creates and in-place updates only)", destructive.join(", ")),
+            Some(&planned.change_sha256.to_hex()),
+        );
         bail!(
             "AXINFRA_RUN_DESTRUCTIVE: the infrastructure of `{environment}` has changes `axiom run` does not apply ({}); it applies creates and in-place updates only. Review the plan with `axiom infra plan --env {environment}`, then apply it in {}:\n  {command}",
             destructive.join(", "),

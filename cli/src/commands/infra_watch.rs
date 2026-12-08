@@ -164,8 +164,9 @@ struct Watch {
     env: String,
     paths: SandboxPaths,
     interactive: bool,
-    /// The digest of the last held set announced, so a held set is printed
-    /// once, not after every unrelated save.
+    /// The last held set announced (plan digest and held actions; the
+    /// change digest differs per plan), so a held set is printed once, not
+    /// after every unrelated save.
     last_held: Option<String>,
     files: BTreeSet<String>,
     uses_aws: bool,
@@ -184,6 +185,27 @@ impl Watch {
         if let Err(err) = events::append(&self.paths, &e) {
             eprintln!("warning: could not write {}: {}", self.paths.events().display(), err.message);
         }
+    }
+
+    /// The watcher started (`up`, actor `watch`).
+    fn started(&self, command: &str) {
+        self.event(EventKind::Up, format!("watching started: {command} (pid {})", std::process::id()), None);
+    }
+
+    /// The watcher stopped. The contract has no watch-stop kind; `down` with
+    /// actor `watch` and this summary marks it (the engine keeps running).
+    fn stopped(&self) {
+        self.event(EventKind::Down, format!("watching stopped (pid {}); the sandbox keeps running", std::process::id()), None);
+    }
+
+    /// Announce a held set once per (plan, held actions); true when new.
+    fn announce_held(&mut self, key: String, summary: String, sha: &str) -> bool {
+        if self.last_held.as_deref() == Some(key.as_str()) {
+            return false;
+        }
+        self.event(EventKind::Held, summary, Some(sha));
+        self.last_held = Some(key);
+        true
     }
 
     fn fail(&self, f: &Fail) {
@@ -236,6 +258,11 @@ impl Watch {
             }
         };
         let d = classify(change, &cx);
+        let held_key = format!(
+            "{}:{}",
+            change.plan_sha256.to_hex(),
+            d.hold.iter().map(|h| format!("{} {}", h.action.as_str(), h.resource)).collect::<Vec<_>>().join(",")
+        );
         if !d.is_held() {
             self.last_held = None;
             return self.apply(p, change, &sha, &d, &AllowFlags::default(), EventKind::Apply).await;
@@ -251,7 +278,7 @@ impl Watch {
                 Some(false) => {
                     println!("Nothing applied. Watching for the next change.");
                     self.event(EventKind::Declined, d.summary(), Some(&sha));
-                    self.last_held = Some(sha);
+                    self.last_held = Some(held_key);
                     return Round::Held;
                 }
                 None => {
@@ -260,15 +287,13 @@ impl Watch {
                 }
             }
         }
-        if self.last_held.as_deref() != Some(sha.as_str()) {
+        if self.announce_held(held_key, d.summary(), &sha) {
             print!("{}", held_text(&d));
             println!(
                 "Not applied: watch applies these only after confirmation at a terminal. Review and apply them in {}:\n  {}",
                 self.root.display(),
                 apply_command(change, &env)
             );
-            self.event(EventKind::Held, d.summary(), Some(&sha));
-            self.last_held = Some(sha);
         }
         Round::Held
     }
@@ -295,7 +320,9 @@ impl Watch {
                 for line in &lines {
                     println!("  {line}");
                 }
-                self.event(kind, d.summary(), Some(sha));
+                // What was done (kept/lost/created), not the hold that preceded it.
+                let summary = if lines.is_empty() { format!("applied {} change(s)", pending(change)) } else { lines.join("; ") };
+                self.event(kind, summary, Some(sha));
                 Round::Applied
             }
             Err(f) => {
@@ -564,9 +591,10 @@ async fn watch_loop(p: Project, env: String, command: &str, mut run: Option<RunS
     };
 
     // Start (or reuse) the sandbox, then bring it to the plan.
+    sbx::set_actor(EventActor::Watch);
     let up = sbx::up(&p, &env).await.map_err(to_anyhow)?;
     println!("{}", up.human.trim_end());
-    w.event(EventKind::Up, "sandbox up (watch)", None);
+    w.started(command);
     w.plan_and_apply(&p).await;
     let mut last_good = Some(p);
     if let Some(r) = &mut run {
@@ -606,14 +634,9 @@ async fn watch_loop(p: Project, env: String, command: &str, mut run: Option<RunS
                     continue;
                 }
                 // Debounce: wait for quiet, taking every path that arrives.
-                loop {
-                    match tokio::time::timeout(DEBOUNCE, rx.recv()).await {
-                        Ok(Some(p)) => {
-                            infra |= relevant(&root, &w.files, &p);
-                            backend |= run.as_ref().is_some_and(|r| backend_relevant(&r.backend_root, &root, &p));
-                        }
-                        _ => break,
-                    }
+                while let Ok(Some(p)) = tokio::time::timeout(DEBOUNCE, rx.recv()).await {
+                    infra |= relevant(&root, &w.files, &p);
+                    backend |= run.as_ref().is_some_and(|r| backend_relevant(&r.backend_root, &root, &p));
                 }
                 let mut restarted = false;
                 if infra {
@@ -669,6 +692,7 @@ async fn watch_loop(p: Project, env: String, command: &str, mut run: Option<RunS
     if let Some(r) = &mut run {
         r.backend.stop();
     }
+    w.stopped();
     drop(lock);
     LOCK_FILE.lock().unwrap_or_else(|e| e.into_inner()).take();
     println!("Stopped watching. The sandbox keeps running; stop it with `axiom infra sandbox down --env {env}`.");
@@ -714,6 +738,57 @@ mod tests {
         let t = held_text(&d);
         assert!(t.contains("  replace queue.jobs (replace of a queue)"), "{t}");
         assert!(t.contains("  lost queue.jobs messages (replaced: ordering changed)"), "{t}");
+    }
+
+    /// The events a watch cycle writes: start, an apply, a held set announced
+    /// once though planned twice, a decline, an error, and the stop, each one
+    /// `axiom-sandbox-event/v1` line with actor `watch`.
+    #[test]
+    fn a_watch_cycle_writes_its_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandboxPaths::new(dir.path().join(".axiom/infrastructure/.sandbox/sandbox"));
+        let mut w = Watch {
+            root: dir.path().to_path_buf(),
+            env: "sandbox".into(),
+            paths: paths.clone(),
+            interactive: false,
+            last_held: None,
+            files: BTreeSet::new(),
+            uses_aws: false,
+            deaths: VecDeque::new(),
+            stop: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
+        w.started("axiom infra sandbox up --watch");
+        w.event(EventKind::Apply, "created queue.orders", Some("aa11"));
+        assert!(w.announce_held("plan1:replace queue.orders".into(), "held queue.orders; lost queue.orders messages (replaced)".into(), "bb22"));
+        assert!(!w.announce_held("plan1:replace queue.orders".into(), "held queue.orders".into(), "cc33"), "announced once per plan");
+        w.event(EventKind::Declined, "held queue.orders", Some("bb22"));
+        w.fail(&Fail::new("AIN303", "the infrastructure project does not compile\nmore"));
+        w.stopped();
+        let got = events::read_last(&paths, 50);
+        let kinds: Vec<EventKind> = got.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![EventKind::Up, EventKind::Apply, EventKind::Held, EventKind::Declined, EventKind::Error, EventKind::Down]);
+        assert!(got.iter().all(|e| e.actor == EventActor::Watch && e.environment == "sandbox" && e.format == "axiom-sandbox-event/v1"));
+        assert_eq!(got[1].change_sha256.as_deref(), Some("aa11"));
+        assert_eq!(got[2].change_sha256.as_deref(), Some("bb22"));
+        assert_eq!(got[4].summary, "AIN303: the infrastructure project does not compile");
+        assert!(got[5].summary.starts_with("watching stopped"));
+        let text = std::fs::read_to_string(paths.events()).unwrap();
+        assert_eq!(text.lines().count(), 6);
+    }
+
+    /// CLI writers go only where a sandbox folder exists, as the current actor.
+    #[test]
+    fn record_writes_only_into_an_existing_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        sbx::record(dir.path(), "sandbox", EventKind::Down, "sandbox down; data kept", None);
+        assert!(!sandbox_paths(dir.path(), "sandbox").root.exists(), "no folder made for an event");
+        let paths = sandbox_paths(dir.path(), "sandbox");
+        std::fs::create_dir_all(&paths.root).unwrap();
+        sbx::record(dir.path(), "sandbox", EventKind::Apply, "applied: create queue.orders", Some("dd44"));
+        let got = events::read_last(&paths, 10);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].kind, got[0].change_sha256.as_deref()), (EventKind::Apply, Some("dd44")));
     }
 
     #[test]

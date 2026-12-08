@@ -10,6 +10,10 @@ default = []
 # a release bundle packages this executable as `bin/axiom` and runs it with
 # `server run-bundle`, so production builds must not contain the publisher.
 dev-inspect-ownership = ["axiom-server/dev-inspect-ownership"]
+# IF4 (DC4-3): the GCP driver of the infrastructure engine. Off by default
+# until the GCP sandbox engine exists (probe P8); emulated GCP providers then
+# bind to the emulator named by AXIOM_INFRA_GCP_ENDPOINT.
+infra-gcp = ["dep:infra-gcp"]
 
 [dependencies]
 axiom-lib = { path = "../../axiom-lib" }
@@ -32,6 +36,13 @@ axiom-terraform = { path = "../../acore/crates/axiom-terraform", features = ["ca
 acore-diff = { path = "../../acore-diff" }
 axiom-mock = { path = "../../axiom-mock" }
 axiom-test-runner = { path = "../../axiom-test-runner" }
+# IF4 (DC4-3, DC4-4): the infrastructure engine (`axiom infra plan|apply|drift|destroy|outputs|status`).
+infra-model = { path = "../../axiom-infra/crates/infra-model" }
+infra-engine = { path = "../../axiom-infra/crates/infra-engine" }
+infra-sandbox = { path = "../../axiom-infra/crates/infra-sandbox" }
+infra-aws = { path = "../../axiom-infra/crates/infra-aws" }
+infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
+infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
 
 # UI Core
 ratatui = "0.26"

@@ -59,6 +59,12 @@ enum Commands {
         /// Scaffold a complete project instead: `flutter` creates backend/ and a wired Flutter app/
         #[arg(long, conflicts_with = "module")]
         template: Option<String>,
+        /// With `--module axiom-terraform`: the Terraform or OpenTofu root the new infrastructure project reads
+        #[arg(long, value_name = "DIR", requires = "module", conflicts_with = "template")]
+        from: Option<PathBuf>,
+        /// With `--module axiom-terraform`: read the root through `use terraform` and this AxiomDeps.toml alias
+        #[arg(long, value_name = "ALIAS", requires = "from")]
+        alias: Option<String>,
     },
     /// Inspect local prerequisites without changing files, logging in, or pulling a contract
     Doctor {
@@ -3752,8 +3758,18 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
         }
         Commands::Init {
             entrypoint,
+            module: Some(module),
+            template: None,
+            from,
+            alias,
+        } if module == crate::commands::init_terraform::MODULE || from.is_some() => {
+            crate::commands::init_terraform::handle(entrypoint.as_deref(), module, from.as_deref(), alias.as_deref())
+        }
+        Commands::Init {
+            entrypoint,
             module,
             template: None,
+            ..
         } => crate::commands::init::handle_init(entrypoint.clone(), module.clone()).await,
         Commands::Init {
             entrypoint,

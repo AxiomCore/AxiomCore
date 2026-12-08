@@ -36,6 +36,7 @@ pub mod infra_import;
 pub mod infra_engine;
 pub mod frontend_wiring;
 pub mod init;
+pub mod init_terraform;
 pub mod init_flutter;
 pub mod inspector;
 mod inspector_dashboard;

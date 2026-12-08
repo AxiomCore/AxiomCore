@@ -1,12 +1,13 @@
 ---
 title: axiom infra
-description: Reference for the offline axiom infra commands that check, build, format, inspect and graph an Acore infrastructure project.
+description: Reference for the offline axiom infra commands that check, build, format, inspect, graph, link and lock an Acore infrastructure project.
 pageType: reference
 ---
 
-`axiom infra` checks, builds, formats and inspects infrastructure projects. All
-five subcommands work offline: they read local files, never contact a cloud
-provider and never read cloud credentials or Axiom Cloud login.
+`axiom infra` checks, builds, formats and inspects infrastructure projects,
+and generates a backend's deployment files for an emulated environment. Every
+subcommand works offline: it reads and writes local files, never contacts a
+cloud provider and never reads cloud credentials or Axiom Cloud login.
 
 <StatusNote status="experimental" title="Experimental, not yet released">
 The `axiom infra` commands are Experimental and are not in any released Axiom
@@ -24,6 +25,9 @@ flowchart LR
   P --> I[infra inspect]
   L --> I
   S --> G[infra graph]
+  P --> K[infra link]
+  L --> K
+  K --> D[deployment files]
 ```
 
 ```text title="Usage"
@@ -32,7 +36,8 @@ axiom infra [OPTIONS] <COMMAND>
 
 ## Common options
 
-Every subcommand accepts these options.
+Every subcommand accepts these options. `link` and `lock` do not use
+`--entry`: they build the project from `main.acore`.
 
 | Option | Meaning |
 | --- | --- |
@@ -305,6 +310,177 @@ depends on.
 The text, DOT and JSON shapes are for display only. They are not a versioned
 format; do not build tools on them.
 
+## axiom infra link
+
+Generate the deployment files of the project's workloads for one emulated
+environment. See [Link and run](/infrastructure/link) for what the link step
+decides and what each file holds.
+
+```text title="Usage"
+axiom infra link [OPTIONS]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--env <NAME>` | The environment. Defaults to the single emulated environment. |
+| `--workload <NAME>` | One workload, as `api` or `workload.api`, or `_dev` for the development workload. Defaults to every declared workload. |
+| `--target <TARGET>` | `development` (default), `local-postgres` or `hosted`. See [Targets](/infrastructure/link#targets). |
+| `--dry-run` | Print the derivation and write nothing, not even builds. |
+| `--instance <NAME>` | An environment instance. No environment has instances yet, so this is always `AIN310`. |
+| `--json` | Print one JSON object. |
+
+The command:
+
+1. Builds the infrastructure project, as `axiom infra build` does.
+2. For each workload's backend, which must import this project as a package,
+   rewrites the backend's package lock entry when the package changed, then
+   builds the backend from its `main.acore`.
+3. Checks the projects lock, when the project has one (see
+   [The projects lock](#the-projects-lock)).
+4. Links every selected workload, then writes all files together. Nothing is
+   written when any link fails.
+
+With no workload declared, it links the development workload `_dev` of the
+single `[projects]` backend. With no workload and several backends, name one
+with `--workload`.
+
+```bash title="Terminal: infra/"
+axiom infra link
+```
+
+```text title="Output"
+Updated /work/shop/backend/.axiom/AxiomPackages.lock: package `infra` → artifact sha256 7a0fcbd75286f80017b999e56d94e96541a6fccdf05760be3cb142ef46e70753
+Linked workload.api for sandbox:
+  /work/shop/infra/.axiom/infrastructure/sandbox/api/deployment.json
+  /work/shop/infra/.axiom/infrastructure/sandbox/api/link.json
+```
+
+When a binding needs values you supply, the command lists them after the
+files, as `Values to supply in the environment: APP_...`.
+
+With `--json`, stdout holds one object: `dryRun`, and `links`, one entry per
+workload with `directory`, `environment`, `workload`, `files`,
+`missingAppValues`, `warnings` and `record` (the link record, as in
+`link.json`).
+
+### Live environments and dry runs
+
+Only emulated environments are written. A live environment needs `--dry-run`:
+
+```text title="Output: axiom infra link --env production"
+Error: AIN112: `production` is a live environment; linking a live environment is available in a later release (use --dry-run to see the derivation)
+```
+
+`--dry-run` builds nothing, so it links what is already built. The package and
+the backend's lock entry must match the project as it compiles now; otherwise
+it is `AIN302` and you run `axiom infra link` once without `--dry-run`.
+
+```text title="Output: axiom infra link --env production --dry-run"
+Link of workload.api for production (dry run, nothing written):
+  authority request: avatars.delete, files.delete, orders.send, sessions.delete
+  avatars → awsS3
+  files → awsS3
+  orders → awsSqs
+  sessions → awsDynamoDb
+```
+
+The authority request lists the operations the workload's backend calls, as
+`<resource>.<operation>`. Each binding shows the provider that serves it.
+
+### The projects lock
+
+When the infrastructure project has `.axiom/AxiomProjects.lock` (written by
+[`axiom infra lock`](#axiom-infra-lock)), `axiom infra link` checks it, with
+and without `--dry-run`:
+
+- Before building, the lock must be a valid projects lock that lists exactly
+  the manifest's `backend` and `database` projects, with the same kinds, each
+  artifact under its project's `path`.
+- After building, each sibling's artifact (the backend as just built, and each
+  database project's built artifact) must match its row: the artifact, the
+  contract and, for a backend, the server plan.
+
+Any mismatch is `AIN302` and nothing is written. The message names the
+project and what differs:
+
+```text title="Output (excerpt)"
+AIN302: projects.backend: project `backend` changed (artifact digest differs); run `axiom infra lock`
+```
+
+After you edit a backend or database project, run `axiom infra lock` again.
+A project without the lock links as before: a development link builds the
+siblings from source, so the lock is not needed for it.
+
+### Failures
+
+| Situation | Message |
+| --- | --- |
+| `--env` names no environment | `AIN310: environment `staging` is not declared in shop.infra (declared: production, sandbox)` |
+| `--workload` names no workload | `AIN306: `web` is not a workload of shop.infra (declared: workload.api)` |
+| A workload's backend does not import this project | `AIN301` |
+| The project, a backend or a database project does not compile, or a `[projects]` path is not a project of that kind | `AIN303` |
+| `.axiom/AxiomProjects.lock` does not match the manifest or the built siblings | `AIN302`, naming the project and what differs |
+| A link-step check fails | Each diagnostic as `error[<code>]: <subject>: <message>`, then `infrastructure link failed: <n> errors (<codes>)` |
+
+The link-step codes are listed under
+[Error codes](/reference/error-codes#link-step).
+
+## axiom infra lock
+
+Pin the current artifacts of the project's backend and database siblings in
+`.axiom/AxiomProjects.lock`. Nothing is built.
+
+```text title="Usage"
+axiom infra lock [OPTIONS]
+```
+
+Each `[projects.<alias>]` entry of kind `backend` or `database` gets a row with
+the artifact path, the SHA-256 of the artifact and of the contract inside it,
+and, for a backend, the SHA-256 of its server plan. Frontend entries get no
+row. The file is canonical JSON, readable by its owner only.
+
+```bash title="Terminal: infra/"
+axiom infra lock
+```
+
+```text title="Output"
+Wrote /work/shop/infra/.axiom/AxiomProjects.lock (2 projects)
+```
+
+```json title="infra/.axiom/AxiomProjects.lock"
+{
+  "format": "axiom-infrastructure-projects-lock/v1",
+  "projects": [
+    {
+      "alias": "backend",
+      "artifact": "../backend/.axiom/contracts/backend.axiom",
+      "artifactSha256": "c1ffffaddc1b10f99623057aaa5768bfcd5a99d5b92b4331b71f4cb0a4e13161",
+      "contractSha256": "c1ffffaddc1b10f99623057aaa5768bfcd5a99d5b92b4331b71f4cb0a4e13161",
+      "kind": "backend",
+      "serverPlanSha256": "4904e931d2f68f972d841fdf09fad872f1c9534ae02e3075d79dc300d671de9c"
+    },
+    {
+      "alias": "database",
+      "artifact": "../database/.axiom/contracts/database.axiom",
+      "artifactSha256": "3bd28516b5589626229fe812003cf3ea32145b2a3da108377a33d73ddd0cfbe6",
+      "contractSha256": "e7bdc39cf5c688a4f0cd26468e751ff8261f610a042794be34586ed0233b6144",
+      "kind": "database"
+    }
+  ]
+}
+```
+
+The file is shown indented here. Build each sibling first (`axiom build` in
+the backend and database projects); a missing artifact is refused:
+
+```text title="Output"
+Error: AIN302: project `database` has no built artifact /work/shop/infra/../database/.axiom/contracts/database.axiom; build it first
+```
+
+`axiom infra link` checks this lock when it exists; see
+[The projects lock](#the-projects-lock). With `--json`, the command prints `lock`, `sha256` and `projects` (the row
+count).
+
 ## axiom check and axiom build
 
 `axiom check <file.acore>` and `axiom build <file.acore>` on a file in an
@@ -328,6 +504,10 @@ no error. `axiom build` writes and prints the same two files as
 Error: AIN158: infrastructure declarations require the offline infrastructure compiler; `axiom run` cannot run an infrastructure project. Check and build it with `axiom infra`.
 ```
 
+A backend that imports an infrastructure package is different: `axiom run`
+runs it from the link step's files. See
+[Link and run](/infrastructure/link#run-a-backend-with-axiom-run).
+
 Cloud planning and applying are not available, and `axiom infra` has no
 subcommand for them; see [Limits and availability](/infrastructure/limits).
 
@@ -335,4 +515,5 @@ subcommand for them; see [Limits and availability](/infrastructure/limits).
 
 - [Infrastructure overview](/infrastructure)
 - [Manifest](/infrastructure/manifest)
+- [Link and run](/infrastructure/link)
 - [Error codes](/reference/error-codes#infrastructure-diagnostics-ain)

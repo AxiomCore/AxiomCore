@@ -1,0 +1,197 @@
+---
+title: Cross-project imports
+description: Read resources and outputs of another infrastructure project and instantiate its shared composite kinds through an infrastructure package.
+pageType: guide
+---
+
+One infrastructure project can use another. A platform project exports a
+topic, a bucket, outputs and composite kinds in its contract package; a service
+project imports that package, subscribes to the topic, reads the outputs and
+creates its own instances of the kinds. The service never changes what the
+platform owns.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Cross-project imports and shared composite kinds are Experimental and are not
+in any released Axiom CLI yet. The compiler checks and builds them offline.
+</StatusNote>
+
+## The producer
+
+Nothing special is needed to export. Every resource, output and secret purpose
+is already in the contract. This project also defines a kind other projects
+can instantiate and marks one output public:
+
+```acore title="Acore excerpt: platform/main.acore"
+project(id: "acme.platform", version: "1.0.0")
+
+provider cloud(kind: ProviderKind.aws, default: true)
+parameter productionAccount(type: String)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter productionAccount(value: "123456789012")
+  provider cloud(account: Parameters.productionAccount, region: "us-east-1")
+}
+
+topic events()
+bucket media(versioning: true)
+
+kind UploadPipeline(
+  maxBytes: Size,
+  retention: Duration(default: 7d),
+  access: BucketAccess(default: BucketAccess.private)
+) {
+  bucket files(access: Args.access, expire: [rule(prefix: "tmp/", after: Args.retention)])
+  queue events(visibility: 60s, deadLetter: deadLetter(after: 5))
+  output filesBucket(value: Buckets.files.name)
+}
+
+output cdnOrigin(value: Buckets.media.name, public: true)
+output eventsTopic(value: Topics.events.name)
+```
+
+```bash title="Terminal: platform/"
+axiom infra build
+```
+
+### Shared kinds
+
+A composite kind is shared in the contract when the project has no errors and
+the kind's body is self-contained. A kind is not shared, with the warning
+`AIN187`, when:
+
+- its body holds a URL literal, such as a CORS origin. A contract never
+  carries URLs. Pass the URL as a parameter instead.
+- it instantiates another kind that is not shared.
+
+The project still builds; only the kind stays local.
+
+### Public outputs
+
+`output(public: true)` marks an output as safe to give to frontends. The
+contract records which outputs are public. It does not change the value or
+who can read the plan. A frontend can read a public `String` output as a
+contract's base URL; see [Frontend wiring](/infrastructure/frontend-wiring).
+
+## The consumer
+
+### 1. Declare the package
+
+An infrastructure manifest can declare infrastructure packages. Other package
+kinds are `AIN131`, and a package alias may not repeat a `[projects]` alias
+(`AIN131`).
+
+```toml title="service/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+
+[packages.platform]
+artifact = "../platform/.axiom/contracts/platform.axiom"
+name = "acme.platform"
+kind = "infrastructure"
+version = "1.0.0"
+```
+
+Write the package lock after each build of the producer:
+
+```bash title="Terminal: service/"
+axiom packages resolve
+```
+
+```text title="Output"
+Resolved 1 package alias(es) into .axiom/AxiomPackages.lock.
+```
+
+Without the lock, the import fails:
+
+```text title="Output"
+main.acore:3:34: error[AIN301]: `platform` is not an infrastructure package in AxiomDeps.toml (a path is not accepted); there is no .axiom/AxiomPackages.lock; resolve the package lock
+axiom infra: infrastructure check failed: 1 error (AIN301), 0 warnings
+```
+
+The artifact must be a `.axiom` file in the `.axiom/contracts/` folder of a
+project whose manifest says `type = "infrastructure"`, and its bytes must match
+the lock. Anything else is `AIN301`. The compiler reads no other file outside
+the consumer project.
+
+### 2. Import and use it
+
+```acore title="Acore excerpt: service/main.acore"
+project(id: "acme.service", version: "1.0.0")
+
+use infrastructure Platform from "platform"
+
+provider cloud(kind: ProviderKind.aws, default: true)
+parameter productionAccount(type: String)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter productionAccount(value: "123456789012")
+  provider cloud(account: Parameters.productionAccount, region: "us-east-1")
+  override bucket UploadPipelines.avatars.files(versioning: true)
+}
+
+queue local(visibility: 30s)
+subscription fromPlatform(topic: Platform.Topics.events, queue: Queues.local)
+
+Platform.UploadPipeline avatars(maxBytes: 5Mi, retention: 3d)
+
+output cdn(value: Platform.Outputs.cdnOrigin, public: true)
+output mediaBucket(value: Platform.Buckets.media.name)
+output cdnUrl(value: $"https://{Platform.Outputs.cdnOrigin}/media")
+output avatarsBucket(value: UploadPipelines.avatars.filesBucket)
+```
+
+| Reference | Meaning |
+| --- | --- |
+| `Platform.Topics.events` | A resource the platform owns. Use it where a reference is expected, such as `subscription(topic:)`. |
+| `Platform.Buckets.media.name` | An attribute of an imported resource. |
+| `Platform.Outputs.cdnOrigin` | A platform output, as an output value or inside an interpolation. It is a value, not a resource: where a reference is expected it is `AIN261`. |
+| `Platform.UploadPipeline avatars(...)` | A new instance of a shared kind. The service owns it, so it is reached as `UploadPipelines.avatars.files` and can be overridden per environment. |
+
+```bash title="Terminal: service/"
+axiom infra check
+axiom infra graph
+```
+
+```text title="Output: axiom infra graph"
+bucket.Platform.media (bucket) from import platform
+bucket.avatars.files (bucket) from avatars
+queue.avatars.events (queue) from avatars
+queue.local (queue)
+subscription.fromPlatform (subscription)
+  -> queue.local
+  -> topic.Platform.events
+topic.Platform.events (topic) from import platform
+```
+
+The plan records only the imported resources the project references, marked
+`from import`. The service's contract lists the packages it imports.
+
+## Rules
+
+| Rule | Code |
+| --- | --- |
+| An imported resource is read-only. `override` of it, or `bind(to:)` naming it, is refused. | `AIN265` |
+| An imported resource or output that the package does not export. The message suggests `Alias.<Namespace>.<name>` or `Alias.Outputs.<name>`. | `AIN140` |
+| An imported kind that the package does not share. | `AIN185` |
+| An imported kind instantiated inside a kind body. A body instantiates kinds of its own project only. | `AIN187` |
+| An instance parameter of an imported kind cannot be overridden. | `AIN244` |
+| When the project reads any resource of an import, each of its environments must also exist in the imported project, by name. | `AIN227` |
+| Two `use infrastructure` lines with one alias. | `AIN114` |
+| One package imported under two aliases, a path in place of the alias, or a lock problem. | `AIN301` |
+
+For example, adding `environment preview(mode: EnvironmentMode.emulated)` to
+the service, which the platform does not declare:
+
+```text title="Output"
+main.acore:9:13: error[AIN227]: Platform has no environment preview (and no instance covers it)
+  note: main.acore:3:20: imported here
+axiom infra: infrastructure check failed: 1 error (AIN227), 0 warnings
+```
+
+## Related
+
+- [Composite kinds](/infrastructure/composite-kinds)
+- [Use infrastructure in a backend](/infrastructure/backend-import)
+- [Error codes](/reference/error-codes#workloads-and-cross-project-imports)

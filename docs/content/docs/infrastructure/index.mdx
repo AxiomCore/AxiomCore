@@ -120,8 +120,12 @@ same contract bytes and different plans.
   account.
 - Amazon Web Services (`aws`) and Google Cloud (`gcp`) are the two provider
   kinds the compiler accepts. Each resource is realised by one provider.
-- Only local composite kinds are supported. Kinds cannot yet be shared through
-  packages.
+- Composite kinds can be shared with other infrastructure projects through
+  the contract package. See [Cross-project imports](/infrastructure/cross-project).
+- A backend can import the project and run against an emulated environment.
+  Live environments are not linked yet. See
+  [Use infrastructure in a backend](/infrastructure/backend-import) and
+  [Link and run](/infrastructure/link).
 - Keywords that belong to later releases are recognised and refused with
   `AIN112`, so they never fall through to an "unknown declaration" error. See
   [Limits and availability](/infrastructure/limits).
@@ -134,3 +138,7 @@ same contract bytes and different plans.
   default and range.
 - [Environments and overrides](/infrastructure/environments): live and
   emulated environments, parameters and per-environment changes.
+- [Use infrastructure in a backend](/infrastructure/backend-import): import
+  resources and secrets into a backend with `from:`.
+- [Link and run](/infrastructure/link): workloads, `bind`, generated deployment
+  files and `axiom run`.

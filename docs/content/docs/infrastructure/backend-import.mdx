@@ -1,0 +1,221 @@
+---
+title: Use infrastructure in a backend
+description: Import an infrastructure project into an Acore backend as a package, then declare resources and secrets that come from it with from.
+pageType: guide
+---
+
+A backend can use the buckets, queues, topics, collections, caches and secrets
+an infrastructure project declares. The backend imports the project's contract
+package, then declares each resource it calls with `from:`. The compiler gives
+that resource the operations of its standard interface, so you do not write
+them by hand.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Infrastructure imports in a backend are Experimental and are not in any
+released Axiom CLI yet. Source, messages and generated files can change between
+releases.
+</StatusNote>
+
+## Before you start
+
+You need two sibling projects:
+
+| Folder | Manifest `type` | Holds |
+| --- | --- | --- |
+| `infra/` | `infrastructure` | The resources, built with `axiom infra build`. See [Infrastructure](/infrastructure). |
+| `backend/` | `backend` | The backend that calls them. |
+
+A backend imports one infrastructure project. Running a backend that imports
+two infrastructure packages is refused with `AIN301`.
+
+## 1. Add the package to the backend manifest
+
+Declare the infrastructure contract package under `[packages.<alias>]` with
+`kind = "infrastructure"`. The artifact is the `.axiom` file that
+`axiom infra build` wrote.
+
+```toml title="backend/AxiomDeps.toml"
+type = "backend"
+targets = ["server"]
+
+[packages.infra]
+artifact = "../infra/.axiom/contracts/infra.axiom"
+name = "shop.infra"
+kind = "infrastructure"
+version = "1.0.0"
+```
+
+| Key | Rule |
+| --- | --- |
+| `artifact` | A relative path to a `.axiom` file in the `.axiom/contracts/` folder of a project whose `AxiomDeps.toml` says `type = "infrastructure"`. Other paths, symbolic links that leave that folder, and absolute paths are `AIN301`. |
+| `name` | The infrastructure `project(id:)`. |
+| `kind` | `"infrastructure"`. |
+| `version` | The infrastructure `project(version:)`. |
+
+The backend compiler reads the package through the package lock,
+`backend/.axiom/AxiomPackages.lock`. Write the lock after each infrastructure
+build:
+
+```bash title="Terminal: backend/"
+axiom packages resolve
+```
+
+`axiom run` and `axiom infra link` rebuild the infrastructure project and
+rewrite this lock entry for you when it changed. They print the change:
+
+```text title="Output"
+Updated /work/shop/backend/.axiom/AxiomPackages.lock: package `infra` → artifact sha256 4427ccf4db7cf1419e7a6c843519c0834bfa0e6d009dfe793e5ac44b4874b5fe
+```
+
+A missing lock, a missing entry, or a package whose bytes do not match its
+entry is `AIN301`.
+
+## 2. Import the package in source
+
+`use infrastructure` binds an alias to the package alias from the manifest.
+The string is the manifest alias, never a path.
+
+```acore title="Acore excerpt: backend/main.acore"
+project(id: "shop.backend", version: "1.0.0")
+use infrastructure Infra from "infra"
+```
+
+Exports are then reached as `Infra.<Namespace>.<name>`: `Infra.Buckets.uploads`,
+`Infra.Queues.orders`, `Infra.Secrets.paymentKey`. A resource inside a
+composite-kind instance is reached through the instance, as
+`Infra.UploadPipelines.avatars.files`.
+
+## 3. Declare resources with `from:`
+
+```acore title="Acore excerpt: backend/main.acore"
+model Order { orderId: String file: String }
+model Session { id: String expiresAt: DateTime }
+
+resource files(from: Infra.Buckets.uploads)
+resource orders(from: Infra.Queues.orders, payload: Models.Order)
+resource sessions(from: Infra.Collections.sessions, item: Models.Session)
+```
+
+| Exported kind | Type argument | Interface |
+| --- | --- | --- |
+| `bucket` | none | `bucket/v1` |
+| `cache` | none | `cache/v1` |
+| `queue` | `payload: Models.<T>`, required | `queue/v1` |
+| `topic` | `payload: Models.<T>`, required | `topic/v1` |
+| `collection` | `item: Models.<T>`, required | `collection/v1` |
+
+Rules:
+
+- A `from:` resource has no block. Its operations come from the interface
+  (`AIN320`).
+- The type argument must be present for queues, topics and collections, absent
+  for the other kinds, and name a model (`AIN321`). Any other argument on a
+  `from:` resource is `AXB006`.
+- The collection's item model must have the fields the export's `key`, `sort`
+  and `expiry` name, with the expected types (`AIN327`).
+- A `sqlDatabase` has no standard interface: bind it through a `storage`
+  mapping instead. A `secret` is declared with `secret x(from:)` (both
+  `AIN322`).
+- A name the package does not export is `AIN304`, with the nearest name
+  suggested.
+
+The backend contract records only the operations your actions call. An
+imported resource that nothing calls is dropped. The editor shows it as the
+warning `AIN329`; the CLI accepts it silently.
+
+## 4. Call the operations
+
+Call an operation from a managed flow, or name it in an `effect` of a native
+action, exactly as for a hand-written resource:
+
+```acore title="Acore excerpt: backend/main.acore"
+model FileKey { key: String }
+model Stored { key: String }
+
+action peek(kind: ActionKind.query, input: Models.FileKey, output: Models.Stored) {
+  errors(Failures.forbidden, Failures.invalidKey, Failures.throttled, Failures.tooLarge, Failures.unavailable)
+  managed {
+    let object = await Resources.files.get(input: {key: Input.key})
+    return {key: Input.key}
+  }
+}
+```
+
+An operation the interface does not define is `AIN323`, which lists the
+operations it has.
+
+| Interface | Operations |
+| --- | --- |
+| `bucket/v1` | `delete`, `get`, `head`, `list`, `put`, `signedReadUrl`, `signedWriteUrl`, `store` |
+| `cache/v1` | `delete`, `get`, `increment`, `set` |
+| `collection/v1` | `delete`, `get`, `put`, `query` |
+| `queue/v1` | `send`, `sendBatch` |
+| `topic/v1` | `publish` |
+
+### Interface failures
+
+The interface operations share one failure vocabulary. Each failure an
+operation you call can raise is added to the backend's failures under its code,
+so you name it as `Failures.<code>` in `errors(...)`. An endpoint that exposes
+the failure without its own status answers with the status below.
+
+| Failure | Retryable | HTTP status |
+| --- | --- | --- |
+| `forbidden` | no | 403 |
+| `invalidKey` | no | 400 |
+| `notFound` | no | 404 |
+| `notInteger` | no | 422 |
+| `preconditionFailed` | no | 412 |
+| `throttled` | yes | 429 |
+| `tooLarge` | no | 413 |
+| `unavailable` | yes | 503 |
+| `indeterminate` | no | none: aborts the action |
+
+`indeterminate` means the provider may or may not have applied the call. It is
+not a case your flow handles: it aborts the action as a provider fault. A
+backend failure with the same code as an interface failure must have the same
+declaration (`AIN326`).
+
+Integrations such as `multipart` and `serverCache` cannot use a `from:`
+resource yet (`AIN330`). Declare a separate hand-written resource for them.
+
+## 5. Import secrets with `secret x(from:)`
+
+```acore title="Acore excerpt: backend/main.acore"
+secret payment(from: Infra.Secrets.paymentKey)
+
+resource payments(lifetime: ProviderLifetime.application, secrets: [Secrets.payment]) {
+  operation charge(input: Models.ChargeRequest, output: Models.ChargeReply, effect: EffectKind.networkCall)
+}
+```
+
+The secret takes its purpose from the export. You can repeat `purpose:`, but it
+must match the export's (`AIN341`). A `from:` that names something other than
+a secret is `AIN340`. The secret's value never enters any contract, plan or
+generated file; the link step names where the value is read from. See
+[Secrets](/infrastructure/link#secrets).
+
+## Check and build
+
+`axiom check` and `axiom build` on the backend read the package through the
+lock:
+
+```bash title="Terminal: backend/"
+axiom check main.acore
+```
+
+```text title="Output"
+Valid backend contract: main.acore
+```
+
+To run the backend against the infrastructure, see
+[Link and run](/infrastructure/link).
+
+## Related
+
+- [Link and run](/infrastructure/link): workloads, `bind`, generated files and
+  `axiom run`.
+- [Cross-project imports](/infrastructure/cross-project): one infrastructure
+  project reading another.
+- [Error codes](/reference/error-codes#backend-imports): the `AIN` codes on
+  this page.

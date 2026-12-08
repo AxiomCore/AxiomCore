@@ -7,7 +7,7 @@
 //! against the pins in `cli/engine-manifest.json`) under the engine root
 //! (`AXIOM_INFRA_ENGINE_DIR`, else `~/.axiom/engines`), started in its own
 //! process group with a cleared environment, and recorded in
-//! `<project>/.axiom/infrastructure/sandbox/<env>/engine.json` before and
+//! `<project>/.axiom/infrastructure/.sandbox/<env>/engine.json` before and
 //! after the spawn, so a CLI killed in the middle of `up` leaves a state the
 //! next command recovers from (part 70 §3.9). `engine.lock` serialises `up`,
 //! `apply`, `reset`, `down` and `destroy`; `status`, `env`, `logs` and `show`
@@ -22,6 +22,13 @@
 //!
 //! `show` is deliberately minimal here: a bucket's objects, or a row's
 //! attributes for any other kind.
+//!
+//! The state folder is dot-prefixed (`.sandbox`), so it can never meet a
+//! link folder `.axiom/infrastructure/<env>/<workload>` (an environment name
+//! never starts with a dot). A sandbox left at the earlier place
+//! (`.axiom/infrastructure/sandbox/<env>/engine.json`) is stale: every
+//! command but `destroy` refuses with `AXINFRA_SANDBOX_CONFIG_DRIFT`, and
+//! `destroy` stops and removes it. It is never moved silently.
 use super::infra_engine::{self as eng, AllowFlags, Done, Fail, Project, Res};
 use super::infra_link;
 use anyhow::Result;
@@ -201,6 +208,36 @@ pub(super) fn installer() -> std::result::Result<Installer, Fail> {
     Ok(i)
 }
 
+/// Folder (under the project) holding one sandbox state folder per environment.
+pub(super) const SANDBOX_DIR: &str = ".axiom/infrastructure/.sandbox";
+/// Where earlier CLIs kept it; it overlapped link folders of env `sandbox`.
+const LEGACY_SANDBOX_DIR: &str = ".axiom/infrastructure/sandbox";
+
+/// `<project>/.axiom/infrastructure/.sandbox/<env>`.
+pub(super) fn sandbox_paths(project: &Path, env: &str) -> SandboxPaths {
+    SandboxPaths::new(project.join(SANDBOX_DIR).join(env))
+}
+
+/// A sandbox at the earlier place, when one is recorded there.
+pub(super) fn legacy_paths(project: &Path, env: &str) -> Option<SandboxPaths> {
+    let dir = project.join(LEGACY_SANDBOX_DIR).join(env);
+    (dir.join("engine.json").is_file() && !dir.is_symlink()).then(|| SandboxPaths::new(dir))
+}
+
+/// Refuse while a sandbox from an earlier CLI is recorded at the old place.
+pub(super) fn refuse_stale(project: &Path, env: &str) -> std::result::Result<(), Fail> {
+    match legacy_paths(project, env) {
+        Some(old) => Err(Fail::new(
+            "AXINFRA_SANDBOX_CONFIG_DRIFT",
+            format!(
+                "a sandbox for `{env}` made by an earlier version of the CLI is at {}; it is stale. Run `axiom infra sandbox destroy --env {env}` to stop and remove it, then run the command again",
+                old.root.display()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch
 
@@ -228,32 +265,38 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
         }
         SandboxAction::Status { env } => {
             let (place, _) = Place::find(start, env.as_deref())?;
+            refuse_stale(&place.root, &place.env)?;
             status(&place).await
         }
         SandboxAction::Env { env } => {
             let (place, _) = Place::find(start, env.as_deref())?;
+            refuse_stale(&place.root, &place.env)?;
             env_vars(&place).await
         }
         SandboxAction::Logs { env, lines, .. } => {
             let (place, _) = Place::find(start, env.as_deref())?;
+            refuse_stale(&place.root, &place.env)?;
             logs(&place, *lines)
         }
         SandboxAction::Reset { env, no_apply } => {
             let p = Project::load(start)?;
             let env = p.environment(env.as_deref())?;
+            refuse_stale(p.root(), &env)?;
             reset(&p, &env, !*no_apply).await
         }
         SandboxAction::Down { env } => {
             let (place, _) = Place::find(start, env.as_deref())?;
-            down(&place)
+            refuse_stale(&place.root, &place.env)?;
+            down(&place).await
         }
         SandboxAction::Destroy { env } => {
             let (place, project) = Place::find(start, env.as_deref())?;
-            destroy(&place, project.as_ref())
+            destroy(&place, project.as_ref()).await
         }
         SandboxAction::Show { resource, env, limit } => {
             let p = Project::load(start)?;
             let env = p.environment(env.as_deref())?;
+            refuse_stale(p.root(), &env)?;
             show(&p, &env, resource, *limit).await
         }
     }
@@ -277,7 +320,7 @@ impl Place {
             (Some(n), Err(_)) => n.to_owned(),
             (None, Err(load)) => {
                 // The project does not compile: the single sandbox folder, if any.
-                let dirs: Vec<String> = std::fs::read_dir(root.join(".axiom/infrastructure/sandbox"))
+                let dirs: Vec<String> = std::fs::read_dir(root.join(SANDBOX_DIR))
                     .map(|rd| {
                         rd.flatten()
                             .filter(|e| e.path().join("engine.json").is_file())
@@ -297,7 +340,7 @@ impl Place {
     }
 
     fn supervisor(&self) -> Supervisor {
-        Supervisor::new(SandboxPaths::for_environment(&self.root, &self.env), &self.root, &self.env, SandboxMode::Local, eng::CLI_VERSION)
+        Supervisor::new(sandbox_paths(&self.root, &self.env), &self.root, &self.env, SandboxMode::Local, eng::CLI_VERSION)
     }
 }
 
@@ -331,7 +374,7 @@ fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedResource>, F
 pub(super) fn check_classes(resources: &[PlannedResource]) -> std::result::Result<Vec<(String, classes::SandboxClass)>, Fail> {
     classes::check_plan(resources, false).map_err(|e| {
         let class = classes::SandboxClass::Unsupported.as_str();
-        Fail::new(e.code, format!("{} (sandbox class: {class})", e.message))
+        Fail::new(e.code, format!("{} (sandbox class: {class})", eng::sandbox_message(e.code, &e.message)))
     })
 }
 
@@ -358,7 +401,7 @@ fn warn_unignored(root: &Path) {
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["check-ignore", "-q", ".axiom/infrastructure/sandbox"])
+        .args(["check-ignore", "-q", SANDBOX_DIR])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -396,8 +439,9 @@ async fn gcp_engine(env: &str) -> std::result::Result<Value, Fail> {
     Ok(json!({"provider": "gcp", "engine": "external", "endpoint": endpoint, "running": true}))
 }
 
-async fn up(p: &Project, env: &str) -> Res {
+pub(super) async fn up(p: &Project, env: &str) -> Res {
     let penv = p.emulated(env)?;
+    refuse_stale(p.root(), env)?;
     let plan = p.plan();
     // Classes first: a resource the sandbox cannot realise fails before any
     // engine is installed or started.
@@ -453,7 +497,7 @@ async fn up(p: &Project, env: &str) -> Res {
     // The fidelity report once something is applied (probes are read-only).
     let mut j = json!({
         "environment": env,
-        "sandboxDir": SandboxPaths::for_environment(p.root(), env).root,
+        "sandboxDir": sandbox_paths(p.root(), env).root,
         "engines": engines,
         "classes": class_map,
         "deployerKey": if minted { "minted" } else { "none" },
@@ -587,7 +631,7 @@ fn log_files(paths: &SandboxPaths) -> Vec<PathBuf> {
 }
 
 fn logs(place: &Place, lines: usize) -> Res {
-    let paths = SandboxPaths::for_environment(&place.root, &place.env);
+    let paths = sandbox_paths(&place.root, &place.env);
     let files = log_files(&paths);
     if files.is_empty() {
         return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("sandbox `{}` has no logs yet; run `axiom infra sandbox up`", place.env)));
@@ -606,7 +650,7 @@ async fn follow_logs(start: &Path, env: Option<&str>, lines: usize) -> std::resu
     let (place, _) = Place::find(start, env)?;
     let done = logs(&place, lines)?;
     println!("{}", done.human.trim_end());
-    let paths = SandboxPaths::for_environment(&place.root, &place.env);
+    let paths = sandbox_paths(&place.root, &place.env);
     let mut offsets: BTreeMap<PathBuf, u64> = log_files(&paths).into_iter().map(|f| (f.clone(), std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0))).collect();
     loop {
         tokio::select! {
@@ -725,30 +769,57 @@ fn stop_and_check(place: &Place, destroy: bool) -> std::result::Result<Stopped, 
     Ok(Stopped { pids, ports, held })
 }
 
-fn down(place: &Place) -> Res {
+/// Stop the local database servers of the environment (data kept), so
+/// `down` and `destroy` leave no process (part 70 §3.9, phased plan §6.6).
+async fn stop_local(place: &Place) -> std::result::Result<Vec<String>, Fail> {
+    let env_key = infra_model::identity::environment_key(&place.env, None);
+    super::infra_local::stop_environment(&place.root, &env_key)
+        .await
+        .map_err(|e| Fail::new("AXINFRA_SANDBOX_IDENTITY", format!("a local database server did not stop: {e}")))
+}
+
+async fn down(place: &Place) -> Res {
     let Stopped { pids, ports, held } = stop_and_check(place, false)?;
+    let local = stop_local(place).await?;
     let env = &place.env;
-    let human = if pids.is_empty() {
+    let mut human = if pids.is_empty() {
         format!("Sandbox `{env}` was not running; data kept")
     } else {
         format!("Sandbox `{env}` stopped; data kept (port {} is kept for the next start)", ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", "))
     };
-    let mut done = Done::ok(json!({"environment": env, "stoppedPids": pids, "ports": ports, "portsHeldByOthers": held}), human);
+    if !local.is_empty() {
+        human.push_str(&format!("\nLocal database server(s) stopped, data kept: {}", local.join(", ")));
+    }
+    let mut done = Done::ok(json!({"environment": env, "stoppedPids": pids, "ports": ports, "portsHeldByOthers": held, "localStopped": local}), human);
     if !held.is_empty() {
         done.human.push_str("\nAnother program now listens on the sandbox port; the next start picks a new one.");
     }
     Ok(done)
 }
 
-fn destroy(place: &Place, project: Option<&Project>) -> Res {
+async fn destroy(place: &Place, project: Option<&Project>) -> Res {
     let env = &place.env;
-    let Stopped { pids, .. } = stop_and_check(place, true)?;
+    // A stale sandbox at the earlier place is stopped and removed too.
+    let mut legacy_pids: Vec<i32> = Vec::new();
+    let legacy = legacy_paths(&place.root, env);
+    if let Some(old) = &legacy {
+        let sup = Supervisor::new(old.clone(), &place.root, env, SandboxMode::Local, eng::CLI_VERSION);
+        legacy_pids = sup.read_state()?.map(|s| s.engines.iter().filter_map(|r| r.pid).collect()).unwrap_or_default();
+        sup.destroy(&Stderr)?;
+        let alive: Vec<i32> = legacy_pids.iter().copied().filter(|pid| process::alive(*pid)).collect();
+        if !alive.is_empty() {
+            return Err(Fail::new("AXINFRA_SANDBOX_IDENTITY", format!("engine process(es) {alive:?} of the stale sandbox are still running after the stop")));
+        }
+    }
+    let Stopped { mut pids, .. } = stop_and_check(place, true)?;
+    pids.extend(legacy_pids);
+    let local = stop_local(place).await?;
     let retired = match project {
         Some(p) => retire_state(p, env)?,
         None => None,
     };
     Ok(Done::ok(
-        json!({"environment": env, "stoppedPids": pids, "stateRetiredTo": retired}),
+        json!({"environment": env, "stoppedPids": pids, "stateRetiredTo": retired, "localStopped": local, "staleRemoved": legacy.as_ref().map(|l| l.root.clone())}),
         format!(
             "Sandbox `{env}` destroyed (folder, data and keys removed){}",
             retired.map(|r| format!("; state moved to {}", r.display())).unwrap_or_default()
@@ -844,7 +915,28 @@ mod tests {
         let fail = dispatch(dir.path(), &SandboxAction::Up { env: None }).await.err().expect("refused");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_CLASS", "{}", fail.message);
         assert!(fail.message.contains("cache"), "{}", fail.message);
-        assert!(!dir.path().join(".axiom/infrastructure/sandbox").exists());
+        assert!(fail.message.contains("cannot run in a sandbox") && fail.message.contains("(sandbox class: unsupported)"), "{}", fail.message);
+        assert!(!fail.message.contains("opt Docker in"), "{}", fail.message);
+        assert!(!dir.path().join(SANDBOX_DIR).exists());
+    }
+
+    /// A sandbox recorded at the earlier place is refused as stale (with the
+    /// destroy command), never moved, and never mistaken for the new place.
+    #[tokio::test]
+    async fn a_sandbox_at_the_old_place_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), "provider cloud(kind: ProviderKind.aws, default: true)\nbucket files()\nenvironment sandbox(mode: EnvironmentMode.emulated)\n");
+        let old = dir.path().join(".axiom/infrastructure/sandbox/sandbox");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("engine.json"), "{}").unwrap();
+        for action in [SandboxAction::Status { env: None }, SandboxAction::Up { env: None }, SandboxAction::Down { env: None }] {
+            let fail = dispatch(dir.path(), &action).await.err().expect("refused");
+            assert_eq!(fail.code, "AXINFRA_SANDBOX_CONFIG_DRIFT", "{}", fail.message);
+            assert!(fail.message.contains("axiom infra sandbox destroy --env sandbox"), "{}", fail.message);
+        }
+        assert!(old.join("engine.json").is_file(), "never moved silently");
+        assert!(!dir.path().join(SANDBOX_DIR).exists());
+        assert_eq!(sandbox_paths(dir.path(), "sandbox").root, dir.path().join(".axiom/infrastructure/.sandbox/sandbox"));
     }
 
     #[tokio::test]

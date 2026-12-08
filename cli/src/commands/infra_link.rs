@@ -19,7 +19,7 @@ use axiom_lib::backend::{Deployment, ServerPlan};
 use axiom_lib::contract::AxiomFile;
 use axiom_lib::database::DatabaseContractIR;
 use axiom_lib::deps_manifest::{parse_axiom_deps_v2, AxiomDepsManifestV2, INFRASTRUCTURE_CONTRACT_TYPE};
-use axiom_lib::infrastructure::link::record::{ConfigurationSource, Generated, TargetClass};
+use axiom_lib::infrastructure::link::record::{BindingVia, ConfigurationSource, Generated, TargetClass};
 use axiom_lib::infrastructure::link::{
     self, Approval, BackendInput, LinkDiagnostic, LinkOutput, LinkRecord, LinkSeverity, SiblingInput, WorkloadSelector,
     IMPLICIT_DEV_WORKLOAD,
@@ -455,6 +455,12 @@ fn sibling_contracts(infra: &InfraProject, backend: &BackendBuilt) -> Result<Vec
 
 /// Run the link step for `job`. Errors are printed and fail; nothing is written.
 pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
+    let outputs = read_outputs(&environment_dir(&job.infra.root, job.environment, job.instance))?;
+    link_job_with(job, outputs.as_ref())
+}
+
+/// `link_job` with the outputs given (`None`: link as if none were applied).
+fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>) -> Result<Linked> {
     let siblings_owned = sibling_contracts(job.infra, job.backend)?;
     let siblings: Vec<SiblingInput<'_>> = siblings_owned
         .iter()
@@ -462,7 +468,6 @@ pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
         .collect();
     let env_dir = environment_dir(&job.infra.root, job.environment, job.instance);
     let dir = env_dir.join(workload_dir_name(&job.workload));
-    let outputs = read_outputs(&env_dir)?;
     let previous = std::fs::read(dir.join("link.json")).ok().and_then(|b| LinkRecord::from_canonical_bytes(&b).ok());
     let contract_sha256 = Sha256Digest::parse(&job.backend.plan.contract_sha256)
         .ok_or_else(|| anyhow!("the backend plan's contractSha256 is not a digest"))?;
@@ -481,7 +486,7 @@ pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
             lock_entry: job.backend.lock_entry.as_ref(),
         },
         siblings: &siblings,
-        outputs: outputs.as_ref(),
+        outputs,
         target: job.target,
         approval: if job.plan_mode { Approval::PlanMode } else { Approval::Auto },
         previous: previous.as_ref(),
@@ -627,6 +632,35 @@ impl DevSession {
         self.values(&linked).map(drop)
     }
 
+    /// `check` without the values: link errors and adapters the development
+    /// host lacks. `axiom run` runs it before the sandbox starts, because
+    /// `INFRA_` values exist only once the environment is applied.
+    /// Outputs are not read: the environment is applied right after, which
+    /// writes them again (they may be stale or absent before).
+    pub fn check_link(&self, backend: &BackendBuilt) -> Result<()> {
+        let linked = link_job_with(&self.job(backend), None)?;
+        if let Some(deployment) = &linked.output.deployment {
+            check_providers(deployment)?;
+        }
+        Ok(())
+    }
+
+    /// Backend resource → `sqlDatabase` logical id, for each storage
+    /// resource the link binds to a declared `sqlDatabase` (DC2-8, `via`
+    /// storage or bind).
+    pub fn database_exports(&self, backend: &BackendBuilt) -> Result<BTreeMap<String, String>> {
+        let linked = link_job(&self.job(backend))?;
+        Ok(linked
+            .output
+            .record
+            .bindings
+            .iter()
+            .filter(|b| matches!(b.via, BindingVia::Storage | BindingVia::Bind) && b.interface.is_none())
+            .filter_map(|b| b.export.clone().map(|e| (b.resource.clone(), e)))
+            .filter(|(_, e)| e.starts_with("sqlDatabase."))
+            .collect())
+    }
+
     /// Link with the plan the server runs, write the files, and set the
     /// `INFRA_` values from the workload's `outputs.json`. Returns the
     /// workload directory.
@@ -673,16 +707,18 @@ impl DevSession {
         }
         if !absent.is_empty() {
             return Err(failed(format!(
-                "AIN311: no outputs for {} provide {}; applying an environment is not available yet, so bind the resource to values you supply",
+                "AIN311: no outputs for {} provide {}; run `axiom infra apply --env {}` in {} to apply the environment",
                 self.environment,
-                absent.into_iter().collect::<Vec<_>>().join(", ")
+                absent.into_iter().collect::<Vec<_>>().join(", "),
+                self.environment,
+                self.import.infra_root.display()
             )));
         }
         Ok(values)
     }
 }
 
-fn scalar(value: &TypedValue) -> String {
+pub(crate) fn scalar(value: &TypedValue) -> String {
     match value {
         TypedValue::String(s) | TypedValue::Int(s) | TypedValue::Enum(s) => s.clone(),
         TypedValue::Bool(b) => b.to_string(),

@@ -250,8 +250,9 @@ is not listed in it: it keeps its own binding in the backend's
 Outputs are the values an applied environment produces, such as a bucket's
 real name. [`axiom infra apply`](/infrastructure/plan-and-apply) writes them
 for an emulated environment. A binding whose `INFRA_` values need outputs
-still links before the environment is applied; running it then is refused
-with `AIN311`.
+still links before the environment is applied. `axiom run` applies the
+environment first; `axiom infra link` does not, and running a backend from
+its files before an apply is refused with `AIN311`.
 
 ## Run a backend with `axiom run`
 
@@ -340,10 +341,16 @@ What `axiom run` does for a backend that imports infrastructure:
 3. Builds the backend and links it with the workload that names this backend,
    or with `_dev`. The backend folder must be a `[projects.<alias>]` entry with
    `kind = "backend"` in the infrastructure manifest (`AIN306`).
-4. Refuses to start, before any database work, when a binding needs a
-   provider this development host does not include (`AIN362`), when an `APP_`
-   value is not set, or when an `INFRA_` value has no outputs (`AIN311`).
-5. Applies the database schema, writes the generated files and starts the
+4. Refuses to start, before anything else starts, when the link has an error
+   or a binding needs a provider this development host does not include
+   (`AIN362`).
+5. Brings the emulated environment up: starts or reuses the sandbox and the
+   local database servers, and applies creates and in-place updates. A
+   replace or delete stops here with `AXINFRA_RUN_DESTRUCTIVE`. See
+   [Local development](/infrastructure/local-development#run-the-backend).
+6. Refuses to start when an `APP_` value is not set, or when an `INFRA_`
+   value has no outputs (`AIN311`).
+7. Applies the database schema, writes the generated files and starts the
    backend from them.
 
 The development host serves storage resources and resources bound to your own

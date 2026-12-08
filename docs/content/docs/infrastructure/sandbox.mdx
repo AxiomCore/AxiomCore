@@ -115,12 +115,12 @@ before any emulator is installed or started.
 | `unsupported` | The sandbox cannot run the resource; plans that use it are refused. |
 
 ```text title="Output: a project with a cache"
-axiom infra: AXINFRA_SANDBOX_CLASS: cache.sessions (cache on aws) cannot run in a sandbox: it needs Docker; opt Docker in for this sandbox, or pin the resource to a live environment (sandbox class: unsupported)
+axiom infra: AXINFRA_SANDBOX_CLASS: cache.sessions (cache on aws) cannot run in a sandbox: it needs Docker, which the sandbox does not run; pin the resource to a live environment (sandbox class: unsupported)
 ```
 
-The sandbox has no Docker option yet, so remove the resource from the
-emulated environment's plan, or keep the cache in a project you do not run
-in a sandbox.
+The sandbox does not run Docker, so remove the resource from the emulated
+environment's plan, or keep the cache in a project you do not run in a
+sandbox.
 
 ## axiom infra sandbox up
 
@@ -166,7 +166,7 @@ Once the environment has been applied, `up` also prints the
   "environment": "sandbox",
   "exitCode": 0,
   "ok": true,
-  "sandboxDir": "/work/shop/infra/.axiom/infrastructure/sandbox/sandbox"
+  "sandboxDir": "/work/shop/infra/.axiom/infrastructure/.sandbox/sandbox"
 }
 ```
 
@@ -263,14 +263,22 @@ left and that the sandbox port is free.
 Sandbox `sandbox` stopped; data kept (port 63001 is kept for the next start)
 ```
 
-The next `up` starts the same sandbox with its data and resources. `down`
-waits for a running apply to finish.
+`down` also stops the environment's
+[local database servers](/infrastructure/local-development#how-a-local-database-runs)
+and keeps their data, adding a line such as
+`Local database server(s) stopped, data kept: shop_infra_main_sandbox_7p47kb`.
+
+The next `up` starts the same sandbox with its data and resources; the next
+`axiom run` starts the local database servers again. `down` waits for a
+running apply to finish.
 
 ## axiom infra sandbox destroy
 
 Stop the sandbox and delete its folder, data and keys. The environment's
-state is moved aside, as for `reset`. Use it when you are done with an
-environment, or to start from nothing.
+state is moved aside, as for `reset`. The environment's local database
+servers are stopped, and their data is kept. Use it when you are done with an
+environment, or to start from nothing. It also removes a
+[sandbox made by an earlier CLI](#a-sandbox-made-by-an-earlier-cli).
 
 ```text title="Output: axiom infra sandbox destroy"
 Sandbox `sandbox` destroyed (folder, data and keys removed); state moved to /work/shop/infra/.axiom/infrastructure/state/sandbox.state.json.retired-1796740291
@@ -295,7 +303,7 @@ Sandbox "sandbox" is ready  (Axiom sandbox · AWS emulator 2.6.0 under Rosetta 2
 Resources are grouped by class. A resource whose probe failed is listed on a
 `FAILED` line with the reason, and the first line says
 `is running with problems`. The report is
-`.axiom/infrastructure/sandbox/<env>/fidelity.json`
+`.axiom/infrastructure/.sandbox/<env>/fidelity.json`
 (`axiom-sandbox-fidelity/v1`).
 
 The sandbox enforces permissions with the policy derived for each key it
@@ -319,24 +327,63 @@ run.
 Installing needs 1 GB free on that volume; otherwise `up` fails with
 `AXINFRA_ENGINE_DISK`.
 
-`axiom doctor` reports on the emulator: the platform and Rosetta 2, the
-install and its digest, the warm-up, quarantined installs, the install
-folder's free space, running sandboxes and their memory, sandbox ports,
-Docker (not used), whether `.axiom/` is ignored by git, log sizes and any
-emulator data written outside Axiom. A damaged install is moved to
-quarantine, and the next `up` installs it again.
+`axiom doctor` has an infrastructure section with one row per check:
+
+| Row | Checks |
+| --- | --- |
+| `infra_engine_platform` | The platform has an emulator build. |
+| `infra_rosetta` | Rosetta 2 is installed, on Apple silicon. |
+| `infra_engine_install` | The emulator install and its digest. |
+| `infra_engine_signature` | The install's signature status. The SHA-256 pin is what is enforced. |
+| `infra_engine_warmup` | The first start, which Rosetta 2 makes slower, has run. |
+| `infra_engine_quarantine` | Quarantined emulator versions. |
+| `infra_engine_root` | The install folder and its free space. |
+| `infra_sandboxes` | Running sandboxes and whether their processes are the recorded ones. |
+| `infra_memory` | Memory used by the running emulators. |
+| `infra_sticky_ports` | Recorded sandbox ports that another process now holds. |
+| `infra_docker` | Docker: not used. |
+| `infra_gitignore` | `.axiom/` is ignored by git. |
+| `infra_sandbox_location` | A sandbox made by an earlier CLI at the old place. See [Files](#a-sandbox-made-by-an-earlier-cli). |
+| `infra_logs` | Sandbox logs over 50 MB. |
+| `infra_upstream_defaults` | Emulator data written by an emulator started outside Axiom. |
+| `infra_opentofu` | The OpenTofu install, installed when an import needs it. |
+
+A damaged install is moved to quarantine, and the next `up` installs it
+again. A version quarantined on purpose is refused with
+`AXINFRA_ENGINE_QUARANTINED`: use a CLI that pins another version.
 
 ## Files
 
 | Path, under the project | Contents |
 | --- | --- |
-| `.axiom/infrastructure/sandbox/<env>/engine.json` | The sandbox's record: emulator, process, port and status. |
-| `.axiom/infrastructure/sandbox/<env>/credentials.json` | The minted keys, readable by its owner only. |
-| `.axiom/infrastructure/sandbox/<env>/fidelity.json` | The last fidelity report. |
-| `.axiom/infrastructure/sandbox/<env>/logs/` | The emulator's logs. |
-| `.axiom/infrastructure/sandbox/<env>/aws/` | The emulator's data, kept across `down` and `up`. |
+| `.axiom/infrastructure/.sandbox/<env>/engine.json` | The sandbox's record: emulator, process, port and status. |
+| `.axiom/infrastructure/.sandbox/<env>/credentials.json` | The minted keys, readable by its owner only. |
+| `.axiom/infrastructure/.sandbox/<env>/fidelity.json` | The last fidelity report. |
+| `.axiom/infrastructure/.sandbox/<env>/logs/` | The emulator's logs. |
+| `.axiom/infrastructure/.sandbox/<env>/aws/` | The emulator's data, kept across `down` and `up`. |
 
-Add `.axiom/` to `.gitignore`.
+Add `.axiom/` to `.gitignore`. The sandbox folder is separate from
+`.axiom/infrastructure/<env>/`, which holds the environment's outputs and the
+link step's files.
+
+### A sandbox made by an earlier CLI
+
+Earlier builds of the CLI kept the sandbox in
+`.axiom/infrastructure/sandbox/<env>/`, the folder the link step writes to.
+The CLI never moves that folder. While a sandbox is there, every
+`axiom infra sandbox` command, `plan`, `apply` and `axiom run` for that
+environment stops:
+
+```text title="Output: axiom infra sandbox up"
+axiom infra: AXINFRA_SANDBOX_CONFIG_DRIFT: a sandbox for `sandbox` made by an earlier version of the CLI is at /work/shop/infra/.axiom/infrastructure/sandbox/sandbox; it is stale. Run `axiom infra sandbox destroy --env sandbox` to stop and remove it, then run the command again
+```
+
+`axiom infra sandbox destroy --env <env>` stops the stale emulator and
+deletes the stale folder with its data and keys, then destroys the sandbox at
+the new place if there is one. The link step's other folders under
+`.axiom/infrastructure/<env>/` are kept. Run `axiom infra apply` again
+afterwards: the environment's state is moved aside, as for `reset`.
+`axiom doctor` reports a stale sandbox on its `infra_sandbox_location` row.
 
 ## Related
 

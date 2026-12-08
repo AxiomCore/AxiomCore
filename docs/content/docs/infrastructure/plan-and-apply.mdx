@@ -46,7 +46,12 @@ axiom infra status [OPTIONS]
    [Environments](/infrastructure/environments).
 2. Start its sandbox with `axiom infra sandbox up`. `plan`, `apply`, `drift`
    and `destroy` read and change the sandbox, so they need it running. See
-   [Sandbox](/infrastructure/sandbox).
+   [Sandbox](/infrastructure/sandbox). A sandbox left at the old place by an
+   earlier CLI stops every command with `AXINFRA_SANDBOX_CONFIG_DRIFT`; see
+   [A sandbox made by an earlier CLI](/infrastructure/sandbox#a-sandbox-made-by-an-earlier-cli).
+
+`axiom run` in a backend that imports the project does both steps for you and
+applies part of the plan: see [Apply from `axiom run`](#apply-from-axiom-run).
 
 Each command compiles the project from source first, so you do not need to
 run `axiom infra build` before it. A project with an error stops the command
@@ -283,6 +288,22 @@ and `status` reports that an apply was interrupted.
 An `apply` holds the sandbox lock, so `axiom infra sandbox up`, `reset`,
 `down` and `destroy` wait for it to finish, and it waits for them.
 
+### Apply from `axiom run`
+
+`axiom run` in a backend that imports the infrastructure project plans its
+emulated environment and applies **creates and in-place updates only**. When
+the plan replaces or deletes a resource, `axiom run` applies nothing, stops
+before the backend starts and prints the `axiom infra apply` command, with
+the switches the change set needs:
+
+```text title="Output: axiom run main.acore"
+Error: AXINFRA_RUN_DESTRUCTIVE: the infrastructure of `sandbox` has changes `axiom run` does not apply (replace sqlDatabase.main); it applies creates and in-place updates only. Review the plan with `axiom infra plan --env sandbox`, then apply it in /work/shop/infra:
+  axiom infra apply --env sandbox --allow-data-loss --allow-replace
+```
+
+Run `axiom infra plan` to see the change, apply it yourself, then run the
+backend again. See [Local development](/infrastructure/local-development#run-the-backend).
+
 ## axiom infra drift
 
 Compare the sandbox with state, resource by resource. `drift` changes
@@ -386,6 +407,7 @@ and remove its data, use [`axiom infra sandbox destroy`](/infrastructure/sandbox
 | --- | --- |
 | `.axiom/infrastructure/state/` | The state of each environment: one row per resource with its physical name, status and attributes. |
 | `.axiom/infrastructure/<env>/outputs.json` | The outputs of the last complete apply. |
+| `.axiom/infrastructure/.sandbox/<env>/` | The environment's sandbox. See [Sandbox files](/infrastructure/sandbox#files). |
 
 Keep `.axiom/` out of version control: it holds state, outputs and the
 sandbox's keys.

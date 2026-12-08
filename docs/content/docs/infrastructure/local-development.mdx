@@ -85,25 +85,63 @@ of the declared engine version, owned by the project:
   differs). See [Link and run](/infrastructure/link).
 
 `axiom infra sandbox up` does not start local databases: they run beside the
-sandbox, not in it. Run `axiom infra destroy` before
-`axiom infra sandbox destroy` when you want them removed too.
+sandbox, not in it. `axiom infra sandbox down` and `destroy` stop them and
+keep their data, and the next `axiom run` starts them again. Run
+`axiom infra destroy` before `axiom infra sandbox destroy` when you want them
+removed too.
 
 A workload on the `local` provider is recorded in state only. Its process is
 the backend that `axiom run` starts.
 
 ## Run the backend
 
-{/* TODO: document `axiom run` starting the sandbox, applying and linking an emulated environment, once it ships. */}
+`axiom run` in a backend that imports the infrastructure project brings the
+emulated environment up before the backend starts. It does each step only
+when needed, so a second run reuses everything the first one started:
 
-`axiom run` in a backend that imports the infrastructure project links the
-emulated environment and runs the backend from the link step's files, as
-described in [Link and run](/infrastructure/link#run-a-backend-with-axiom-run).
+1. Checks the link first. A link error or a missing adapter stops the run
+   before anything starts.
+2. Starts the environment's local database servers that are in state and
+   not running, for example after `axiom infra sandbox down` or a restart.
+3. Starts the [sandbox](/infrastructure/sandbox), or reuses the running one,
+   when a resource needs the emulator. A project whose resources are all
+   local starts no emulator.
+4. Plans the environment and applies **creates and in-place updates only**.
+5. Links the environment and starts the backend, as described in
+   [Link and run](/infrastructure/link#run-a-backend-with-axiom-run). A
+   storage resource bound to an `sqlDatabase` uses its local server, unless
+   you pass database flags or set `DATABASE_URL`.
 
-When `axiom run` brings an emulated environment up for you, it applies only
-creates and in-place updates. If the environment's plan replaces or deletes
-a resource, `axiom run` stops and prints the `axiom infra apply` command to
-run, so data is never removed without your say. The sandbox it starts is left
-running when the backend stops, like the development database: stop it with
+```text title="Output: axiom run main.acore (excerpt, first run)"
+Sandbox `sandbox` is ready.
+AWS: started aws-emulator at http://127.0.0.1:61042 (pid 10928, port 61042, ready in 15130 ms)
+Classes: bucket.uploads emulated, secret.paymentKey emulated, sqlDatabase.main localEngine
+The sandbox keeps running after this command; stop it with `axiom infra sandbox down --env sandbox` in /work/shop/infra.
+Change set for `sandbox` (5058f254a985):
+  create   bucket.uploads
+  create   secret.paymentKey
+  create   sqlDatabase.main
+  → bucket.uploads applied
+  → secret.paymentKey applied
+  → sqlDatabase.main applied
+Outputs: /work/shop/infra/.axiom/infrastructure/sandbox/outputs.json
+...
+Database for tasks: sqlDatabase.main on 127.0.0.1:61305 (shop_infra_main_sandbox_7p47kb)
+Linked backend for sandbox (workload _dev): /work/shop/infra/.axiom/infrastructure/sandbox/_dev/deployment.json
+```
+
+When the plan replaces or deletes a resource, `axiom run` applies nothing and
+stops before the backend starts, so data is never removed without your say.
+It prints the `axiom infra apply` command to run, with the switches the
+change needs:
+
+```text title="Output: axiom run main.acore"
+Error: AXINFRA_RUN_DESTRUCTIVE: the infrastructure of `sandbox` has changes `axiom run` does not apply (replace sqlDatabase.main); it applies creates and in-place updates only. Review the plan with `axiom infra plan --env sandbox`, then apply it in /work/shop/infra:
+  axiom infra apply --env sandbox --allow-data-loss --allow-replace
+```
+
+The sandbox and the local database servers keep running when the backend
+stops, like the development database. Stop them with
 `axiom infra sandbox down`.
 
 ## Related

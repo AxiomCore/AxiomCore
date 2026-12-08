@@ -33,6 +33,8 @@ pub mod ownership_session;
 pub mod infra;
 pub mod infra_link;
 pub mod infra_engine;
+pub mod infra_sandbox;
+pub mod engine_manifest;
 pub mod frontend_wiring;
 pub mod init;
 pub mod init_flutter;

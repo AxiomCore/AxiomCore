@@ -35,11 +35,10 @@ use infra_model::identity::InstanceIdGenerator;
 use infra_model::outputs::{ImportedOutputs, Outputs};
 use infra_model::plan::Plan;
 use infra_model::state::{ResourceStatus, State};
-use infra_sandbox::classes::{self, PlannedResource, SandboxClass};
+use infra_sandbox::classes::{PlannedResource, SandboxClass};
 use infra_sandbox::config::{Mode as SandboxMode, Permissions, SandboxPaths};
 use infra_sandbox::engine::{EngineNote, ProviderKind as SbProvider};
 use infra_sandbox::fidelity::{self, EngineInput, ProbeFailure, ProbeOutcome, ReportInput, ResourceInput};
-use infra_sandbox::floci::FlociEngine;
 use infra_sandbox::sigv4::AccessKey;
 use infra_sandbox::supervisor::{EngineRecord, Liveness, SandboxStatus, Supervisor};
 use serde_json::{json, Value};
@@ -62,7 +61,7 @@ pub mod exit {
 }
 
 /// The CLI version recorded in change sets and sandbox records.
-const CLI_VERSION: &str = concat!("axiom ", env!("CARGO_PKG_VERSION"));
+pub(super) const CLI_VERSION: &str = concat!("axiom ", env!("CARGO_PKG_VERSION"));
 /// Environment variable naming a GCP emulator base URL (loopback only).
 pub const GCP_ENDPOINT_ENV: &str = "AXIOM_INFRA_GCP_ENDPOINT";
 /// Environment variable naming the GCP project id used in emulated environments.
@@ -85,7 +84,7 @@ pub struct Done {
 }
 
 impl Done {
-    fn ok(json: Value, human: impl Into<String>) -> Self {
+    pub(super) fn ok(json: Value, human: impl Into<String>) -> Self {
         Self { exit: exit::OK, json, human: human.into() }
     }
 }
@@ -100,22 +99,22 @@ pub struct Fail {
 }
 
 impl Fail {
-    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         let code = code.into();
         let exit = if code == infra_engine::codes::DRIFT_INTERRUPTED { exit::INTERRUPTED } else { exit::ERROR };
         Self { code, message: message.into(), exit, data: Value::Null }
     }
-    fn exit(mut self, code: i32) -> Self {
+    pub(super) fn exit(mut self, code: i32) -> Self {
         self.exit = code;
         self
     }
-    fn data(mut self, data: Value) -> Self {
+    pub(super) fn data(mut self, data: Value) -> Self {
         self.data = data;
         self
     }
     /// An `anyhow` failure from the shared CLI code (compile, link): its
     /// message usually starts with an `AINnnn:` code.
-    fn cli(error: anyhow::Error) -> Self {
+    pub(super) fn cli(error: anyhow::Error) -> Self {
         if let Some(exit) = error.downcast_ref::<super::auth::Exit>() {
             let (code, message) = split_code(&exit.message);
             return Fail::new(code, message).exit(exit.code);
@@ -158,11 +157,11 @@ impl From<infra_model::error::ModelError> for Fail {
     }
 }
 
-type Res = std::result::Result<Done, Fail>;
+pub(super) type Res = std::result::Result<Done, Fail>;
 
 /// Print a result (one JSON object with `--json`) and turn a non-zero exit
 /// into the CLI's exit error (`axiom infra: <message>` on stderr).
-fn emit(command: &str, as_json: bool, result: Res) -> Result<()> {
+pub(super) fn emit(command: &str, as_json: bool, result: Res) -> Result<()> {
     let (code, message) = match result {
         Ok(done) => {
             if as_json {
@@ -303,13 +302,13 @@ async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
 // Project
 
 /// The compiled infrastructure project.
-struct Project {
+pub(super) struct Project {
     infra: InfraProject,
 }
 
 impl Project {
     /// Find, compile and check the project that owns `start`. Nothing is written.
-    fn load(start: &Path) -> std::result::Result<Self, Fail> {
+    pub(super) fn load(start: &Path) -> std::result::Result<Self, Fail> {
         let root = infra_link::owning_root(start)
             .ok_or_else(|| Fail::new("AIN303", format!("no AxiomDeps.toml at or above {}", start.display())))?;
         let infra = infra_link::load_infra(&root, false).map_err(Fail::cli)?;
@@ -317,22 +316,22 @@ impl Project {
         Ok(Self { infra })
     }
 
-    fn plan(&self) -> &Plan {
+    pub(super) fn plan(&self) -> &Plan {
         &self.infra.plan
     }
 
-    fn root(&self) -> &Path {
+    pub(super) fn root(&self) -> &Path {
         &self.infra.root
     }
 
     /// The environment named, else the single emulated one.
-    fn environment(&self, named: Option<&str>) -> std::result::Result<String, Fail> {
+    pub(super) fn environment(&self, named: Option<&str>) -> std::result::Result<String, Fail> {
         infra_link::select_environment(self.plan(), named, "--env").map_err(Fail::cli)
     }
 
     /// The environment, refused with `AIN112` when it is live (DC4-8). Runs
     /// before any credential, sandbox or cloud is read.
-    fn emulated(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
+    pub(super) fn emulated(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
         let e = self.plan().environment(env).ok_or_else(|| Fail::new("AIN310", format!("environment `{env}` is not declared")))?;
         if e.mode != PlanMode::Emulated {
             return Err(Fail::new(
@@ -343,7 +342,7 @@ impl Project {
         Ok(e)
     }
 
-    fn store(&self) -> std::result::Result<LocalStateStore, Fail> {
+    pub(super) fn store(&self) -> std::result::Result<LocalStateStore, Fail> {
         Ok(LocalStateStore::new(self.root().join(".axiom/infrastructure/state"))?)
     }
 
@@ -354,7 +353,7 @@ impl Project {
         }
     }
 
-    fn supervisor(&self, env: &str) -> Supervisor {
+    pub(super) fn supervisor(&self, env: &str) -> Supervisor {
         Supervisor::new(SandboxPaths::for_environment(self.root(), env), self.root(), env, SandboxMode::Local, CLI_VERSION)
     }
 
@@ -394,15 +393,15 @@ impl Project {
 // Target
 
 /// A running sandbox: its engine record, the deployer key, its supervisor.
-struct Running {
-    record: EngineRecord,
-    deployer: AccessKey,
-    sup: Supervisor,
+pub(super) struct Running {
+    pub(super) record: EngineRecord,
+    pub(super) deployer: AccessKey,
+    pub(super) sup: Supervisor,
 }
 
-async fn running(p: &Project, env: &str) -> std::result::Result<Running, Fail> {
+pub(super) async fn running(p: &Project, env: &str) -> std::result::Result<Running, Fail> {
     let sup = p.supervisor(env);
-    let engine = FlociEngine::pinned();
+    let engine = super::infra_sandbox::aws_engine()?;
     let status = sup.status(&engine).await?;
     let Some((record, live)) = status.into_iter().next() else {
         return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("no sandbox is running for `{env}`; start it first")));
@@ -432,7 +431,7 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
         };
         resources.push(PlannedResource { resource: r.id.clone(), kind: r.kind.as_str().to_owned(), provider });
     }
-    let classes = classes::check_plan(&resources, false)?;
+    let classes = super::infra_sandbox::check_classes(&resources)?;
     let local: Vec<String> = classes
         .iter()
         .filter(|(id, class)| *class == SandboxClass::LocalEngine && resources.iter().any(|r| &r.resource == id && r.kind == "sqlDatabase"))
@@ -448,7 +447,7 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
 }
 
 /// The engine target of an emulated environment.
-async fn target(p: &Project, env: &str) -> std::result::Result<(Target, Option<Running>), Fail> {
+pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Target, Option<Running>), Fail> {
     let penv = p.emulated(env)?;
     let plan = p.plan();
     check_classes(plan)?;
@@ -620,8 +619,14 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
     Ok(Done::ok(j, human))
 }
 
-async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
+pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
     let (target, run) = target(p, env).await?;
+    // Part 70 §3.3: an apply holds the sandbox lock, so `up`, `reset`,
+    // `down` and `destroy` wait for it (and it waits for them).
+    let _sandbox_lock = match &run {
+        Some(r) => Some(r.sup.lock(if destroy { "infra destroy" } else { "infra apply" }, &super::infra_sandbox::Stderr)?),
+        None => None,
+    };
     let plan_doc = p.plan();
     let imports = p.imports(env)?;
     let (change, notes) = match change_file {
@@ -812,7 +817,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<(), Fail> {
 }
 
 /// Probe every ready row and write the fidelity report beside the sandbox.
-async fn fidelity_report(p: &Project, env: &str, target: &Target, run: &Running) -> std::result::Result<(Value, String), Fail> {
+pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run: &Running) -> std::result::Result<(Value, String), Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
@@ -968,7 +973,7 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
         let current = applied == Some(plan_sha);
         let sup = p.supervisor(name);
         let sandbox: Vec<Value> = sup
-            .status(&FlociEngine::pinned())
+            .status(&super::infra_sandbox::aws_engine()?)
             .await
             .map(|st| {
                 st.iter()

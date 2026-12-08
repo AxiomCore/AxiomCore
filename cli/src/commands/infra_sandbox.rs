@@ -1,0 +1,865 @@
+//! `axiom infra sandbox up | status | env | logs | reset | down | destroy | show`:
+//! the local sandbox of an emulated environment (IF4 design contract §2.4,
+//! part 70 §2–§3).
+//!
+//! The sandbox is one detached emulator process per cloud the project uses,
+//! supervised through `infra-sandbox`: the engine is installed (and verified
+//! against the pins in `cli/engine-manifest.json`) under the engine root
+//! (`AXIOM_INFRA_ENGINE_DIR`, else `~/.axiom/engines`), started in its own
+//! process group with a cleared environment, and recorded in
+//! `<project>/.axiom/infrastructure/sandbox/<env>/engine.json` before and
+//! after the spawn, so a CLI killed in the middle of `up` leaves a state the
+//! next command recovers from (part 70 §3.9). `engine.lock` serialises `up`,
+//! `apply`, `reset`, `down` and `destroy`; `status`, `env`, `logs` and `show`
+//! take no lock. Each project and environment has its own directory, port,
+//! data, logs and lease, so two projects side by side share nothing but the
+//! read-only engine install.
+//!
+//! No Docker and no cloud credentials: the engine runs with minted keys
+//! only, and every call goes to a loopback endpoint. The managed GCP engine
+//! is not available yet; a GCP plan uses the emulator named by
+//! `AXIOM_INFRA_GCP_ENDPOINT` (builds with the `infra-gcp` feature).
+//!
+//! `show` is deliberately minimal here: a bucket's objects, or a row's
+//! attributes for any other kind.
+use super::infra_engine::{self as eng, AllowFlags, Done, Fail, Project, Res};
+use super::infra_link;
+use anyhow::Result;
+use clap::Subcommand;
+use infra_model::enums::{ProviderKind, ResourceKind};
+use infra_model::plan::{Plan, PlanEnvironment};
+use infra_model::value::TypedValue;
+use infra_sandbox::classes::{self, PlannedResource};
+use infra_sandbox::config::{EngineConfig, Mode as SandboxMode, SandboxPaths, DEFAULT_REGION};
+use infra_sandbox::engine::{ProviderKind as SbProvider, SandboxEngine};
+use infra_sandbox::floci::FlociEngine;
+use infra_sandbox::inspect::Page;
+use infra_sandbox::install::{self, Installer};
+use infra_sandbox::manifest::{self, Manifest, Platform};
+use infra_sandbox::supervisor::{EngineRecord, Liveness, SandboxStatus, Supervisor};
+use infra_sandbox::{process, Progress};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use infra_engine::{EnvContext, StateStore};
+
+/// The sandbox subcommands.
+#[derive(Debug, Subcommand)]
+pub enum SandboxAction {
+    /// Start the environment's sandbox, installing the emulator on first use.
+    ///
+    /// Reuses a running sandbox with the same configuration; recovers one
+    /// left behind by an interrupted command. Prints the endpoint, the
+    /// sandbox class of every resource and, once applied, the fidelity
+    /// report. Refuses resources the sandbox cannot realise before starting
+    /// anything.
+    Up {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Show whether the sandbox is running, where, and its last fidelity report.
+    ///
+    /// Reads the state file and asks the engine who it is; takes no lock.
+    Status {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Print `export` lines for a local process to reach the sandbox.
+    ///
+    /// The values include the sandbox deployer key (minted for this sandbox
+    /// only; it is not a cloud credential).
+    Env {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Print the end of the emulator's logs.
+    Logs {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// Lines from the end of each log.
+        #[arg(long, default_value_t = 40, value_name = "N")]
+        lines: usize,
+        /// Keep printing new lines until interrupted.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Wipe the sandbox's data in place, mint new keys and apply the project again.
+    ///
+    /// The emulator keeps running on the same port. The environment's old
+    /// state document is moved aside.
+    Reset {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// Do not apply the project after the reset.
+        #[arg(long)]
+        no_apply: bool,
+    },
+    /// Stop the sandbox and keep its data.
+    Down {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Stop the sandbox and delete its folder, data and keys.
+    ///
+    /// The environment's state document is moved aside, because the
+    /// resources it describes are gone.
+    Destroy {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Show one resource's data in the sandbox (a bucket's objects), read-only.
+    Show {
+        /// Resource id, for example `bucket.uploads`.
+        #[arg(value_name = "RESOURCE")]
+        resource: String,
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// Most items to list.
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        limit: u32,
+    },
+}
+
+impl SandboxAction {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Up { .. } => "sandbox up",
+            Self::Status { .. } => "sandbox status",
+            Self::Env { .. } => "sandbox env",
+            Self::Logs { .. } => "sandbox logs",
+            Self::Reset { .. } => "sandbox reset",
+            Self::Down { .. } => "sandbox down",
+            Self::Destroy { .. } => "sandbox destroy",
+            Self::Show { .. } => "sandbox show",
+        }
+    }
+}
+
+/// Progress lines to stderr (stdout carries the result).
+pub struct Stderr;
+
+impl Progress for Stderr {
+    fn update(&self, message: &str) {
+        eprintln!("{message}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine manifest, installer, engines
+
+/// The CLI version the engine manifest's `minCli` gate is checked against.
+///
+/// A release build presents its own version. A development build presents
+/// at least the highest `minCli` of the embedded manifest, so a CLI built
+/// between releases can run the engines it embeds (the release that ships
+/// this manifest carries a version that satisfies it).
+pub(super) fn engine_cli_version(manifest: &Manifest) -> String {
+    let own = env!("CARGO_PKG_VERSION").to_owned();
+    if !cfg!(debug_assertions) {
+        return own;
+    }
+    manifest.engines.iter().map(|e| e.min_cli.clone()).fold(own, |v, min| if manifest::version_lt(&v, &min) { min } else { v })
+}
+
+/// The embedded engine manifest.
+pub(super) fn embedded_manifest() -> std::result::Result<Manifest, Fail> {
+    super::engine_manifest::manifest().map_err(Fail::from)
+}
+
+/// The AWS emulator at the version this CLI pins.
+pub(super) fn aws_engine() -> std::result::Result<FlociEngine, Fail> {
+    let m = embedded_manifest()?;
+    let version = m
+        .engine(infra_sandbox::floci::ENGINE_ID)
+        .map(|e| e.version.clone())
+        .ok_or_else(|| Fail::new("AXINFRA_ENGINE_PLATFORM", "the engine manifest has no AWS emulator"))?;
+    Ok(FlociEngine::new(version))
+}
+
+/// The installer: the embedded manifest, this platform, the engine root
+/// (part 70 §2.1; `AXIOM_INFRA_ENGINE_DIR` in every build), and the bundled
+/// lookup roots after it.
+pub(super) fn installer() -> std::result::Result<Installer, Fail> {
+    let manifest = embedded_manifest()?;
+    if let Err(message) = super::engine_manifest::release_guard(&manifest) {
+        return Err(Fail::new("AXINFRA_ENGINE_SIGNATURE", message));
+    }
+    let root = install::engine_root()?;
+    let version = engine_cli_version(&manifest);
+    let mut i = Installer::new(root.clone(), manifest, Platform::current()?, version)?;
+    i.extra_roots = install::lookup_roots().into_iter().filter(|r| r != &root).collect();
+    Ok(i)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+
+/// Run one sandbox command for the project that owns `start`.
+pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<()> {
+    let name = action.name();
+    if let SandboxAction::Logs { env, lines, follow: true } = action {
+        if !as_json {
+            return match follow_logs(start, env.as_deref(), *lines).await {
+                Ok(()) => Ok(()),
+                Err(fail) => eng::emit(name, false, Err(fail)),
+            };
+        }
+    }
+    let result = dispatch(start, action).await;
+    eng::emit(name, as_json, result)
+}
+
+async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
+    match action {
+        SandboxAction::Up { env } => {
+            let p = Project::load(start)?;
+            let env = p.environment(env.as_deref())?;
+            up(&p, &env).await
+        }
+        SandboxAction::Status { env } => {
+            let (place, _) = Place::find(start, env.as_deref())?;
+            status(&place).await
+        }
+        SandboxAction::Env { env } => {
+            let (place, _) = Place::find(start, env.as_deref())?;
+            env_vars(&place).await
+        }
+        SandboxAction::Logs { env, lines, .. } => {
+            let (place, _) = Place::find(start, env.as_deref())?;
+            logs(&place, *lines)
+        }
+        SandboxAction::Reset { env, no_apply } => {
+            let p = Project::load(start)?;
+            let env = p.environment(env.as_deref())?;
+            reset(&p, &env, !*no_apply).await
+        }
+        SandboxAction::Down { env } => {
+            let (place, _) = Place::find(start, env.as_deref())?;
+            down(&place)
+        }
+        SandboxAction::Destroy { env } => {
+            let (place, project) = Place::find(start, env.as_deref())?;
+            destroy(&place, project.as_ref())
+        }
+        SandboxAction::Show { resource, env, limit } => {
+            let p = Project::load(start)?;
+            let env = p.environment(env.as_deref())?;
+            show(&p, &env, resource, *limit).await
+        }
+    }
+}
+
+/// Where a sandbox lives. `status`, `env`, `logs`, `down` and `destroy`
+/// work from this alone, so a project whose sources no longer compile can
+/// still stop its sandbox.
+struct Place {
+    root: PathBuf,
+    env: String,
+}
+
+impl Place {
+    fn find(start: &Path, named: Option<&str>) -> std::result::Result<(Self, Option<Project>), Fail> {
+        let root = infra_link::owning_root(start)
+            .ok_or_else(|| Fail::new("AIN303", format!("no AxiomDeps.toml at or above {}", start.display())))?;
+        let project = Project::load(start);
+        let env = match (named, &project) {
+            (_, Ok(p)) => p.environment(named)?,
+            (Some(n), Err(_)) => n.to_owned(),
+            (None, Err(load)) => {
+                // The project does not compile: the single sandbox folder, if any.
+                let dirs: Vec<String> = std::fs::read_dir(root.join(".axiom/infrastructure/sandbox"))
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter(|e| e.path().join("engine.json").is_file())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .filter(|n| !n.starts_with('.'))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match dirs.as_slice() {
+                    [one] => one.clone(),
+                    _ => return Err(Fail::new(load.code.clone(), format!("{} (pass --env to name the sandbox)", load.message))),
+                }
+            }
+        };
+        let root = project.as_ref().map(|p| p.root().to_path_buf()).unwrap_or(root);
+        Ok((Self { root, env }, project.ok()))
+    }
+
+    fn supervisor(&self) -> Supervisor {
+        Supervisor::new(SandboxPaths::for_environment(&self.root, &self.env), &self.root, &self.env, SandboxMode::Local, eng::CLI_VERSION)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// up
+
+/// Each resource with the sandbox engine of its provider.
+fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedResource>, Fail> {
+    let mut out = Vec::new();
+    for r in &plan.resources {
+        let provider = match plan.provider(&r.provider).map(|x| x.kind) {
+            Some(ProviderKind::Aws) => SbProvider::Aws,
+            Some(ProviderKind::Gcp) => SbProvider::Gcp,
+            // `local` resources run beside the sandbox, not in it.
+            Some(ProviderKind::Local) => continue,
+            other => {
+                return Err(Fail::new(
+                    "AXINFRA_PROVIDER_UNBOUND",
+                    format!("{}: provider `{}` ({}) has no sandbox engine", r.id, r.provider, other.map(|k| k.as_str()).unwrap_or("unknown")),
+                ))
+            }
+        };
+        out.push(PlannedResource { resource: r.id.clone(), kind: r.kind.as_str().to_owned(), provider });
+    }
+    Ok(out)
+}
+
+/// The sandbox class of every resource (no Docker). A resource the sandbox
+/// cannot realise is refused with `AXINFRA_SANDBOX_CLASS`, naming its kind
+/// and class, before any engine is installed or started.
+pub(super) fn check_classes(resources: &[PlannedResource]) -> std::result::Result<Vec<(String, classes::SandboxClass)>, Fail> {
+    classes::check_plan(resources, false).map_err(|e| {
+        let class = classes::SandboxClass::Unsupported.as_str();
+        Fail::new(e.code, format!("{} (sandbox class: {class})", e.message))
+    })
+}
+
+/// The region of the environment's first AWS provider that sets one, else
+/// the emulator's default.
+fn aws_region(plan: &Plan, penv: &PlanEnvironment) -> String {
+    let params = infra_engine::resolve::parameter_values(plan, penv);
+    for prov in plan.providers.iter().filter(|p| p.kind == ProviderKind::Aws) {
+        let setting = penv.providers.iter().find(|x| x.provider == prov.id).and_then(|x| x.settings.iter().find(|s| s.name == "region"));
+        let value = match setting.map(|s| &s.value) {
+            Some(TypedValue::Parameter(id)) => params.get(id).cloned(),
+            Some(v) => Some(v.clone()),
+            None => None,
+        };
+        if let Some(TypedValue::String(region)) = value {
+            return region;
+        }
+    }
+    DEFAULT_REGION.to_owned()
+}
+
+/// Warn once per `up` when `.axiom/` would be committed (it holds minted keys).
+fn warn_unignored(root: &Path) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-q", ".axiom/infrastructure/sandbox"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if status.is_ok_and(|s| s.code() == Some(1)) {
+        eprintln!("Warning: .axiom/ is not ignored by git; it holds the sandbox keys and data. Add `.axiom/` to .gitignore.");
+    }
+}
+
+/// The external GCP emulator of a GCP plan, or why there is none.
+async fn gcp_engine(env: &str) -> std::result::Result<Value, Fail> {
+    let unavailable = || {
+        Fail::new(
+            "AXINFRA_ENGINE_PLATFORM",
+            format!("`{env}` uses Google Cloud, and the managed GCP sandbox engine is not available on this platform yet"),
+        )
+    };
+    if !cfg!(feature = "infra-gcp") {
+        return Err(unavailable());
+    }
+    let Some(endpoint) = std::env::var(eng::GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()) else {
+        return Err(unavailable());
+    };
+    let url = reqwest::Url::parse(&endpoint).map_err(|e| Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("{}: {e}", eng::GCP_ENDPOINT_ENV)))?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1"));
+    if !loopback {
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("{} must name a loopback address, not {endpoint}", eng::GCP_ENDPOINT_ENV)));
+    }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().map_err(|e| Fail::new("AXINFRA_SANDBOX_IO", e.to_string()))?;
+    client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the GCP emulator at {endpoint} does not answer: {e}")))?;
+    Ok(json!({"provider": "gcp", "engine": "external", "endpoint": endpoint, "running": true}))
+}
+
+async fn up(p: &Project, env: &str) -> Res {
+    let penv = p.emulated(env)?;
+    let plan = p.plan();
+    // Classes first: a resource the sandbox cannot realise fails before any
+    // engine is installed or started.
+    let resources = planned_resources(plan)?;
+    let classes = check_classes(&resources)?;
+    let uses = |k: ProviderKind| plan.providers.iter().any(|x| x.kind == k);
+    let gcp = if uses(ProviderKind::Gcp) { Some(gcp_engine(env).await?) } else { None };
+    warn_unignored(p.root());
+
+    let mut engines = Vec::new();
+    let mut human = Vec::new();
+    if let Some(g) = &gcp {
+        human.push(format!("GCP: using the emulator at {}", g["endpoint"].as_str().unwrap_or("")));
+        engines.push(g.clone());
+    }
+    let mut minted = false;
+    if uses(ProviderKind::Aws) {
+        let engine = aws_engine()?;
+        let installer = installer()?;
+        let installed = engine.ensure_installed(&installer, &Stderr).await?;
+        let sup = p.supervisor(env);
+        let lock = sup.lock("infra sandbox up", &Stderr)?;
+        let secrets = sup.load_or_create_credentials()?.secrets();
+        let config = EngineConfig::local(&sup.paths.root, 0, Some(&aws_region(plan, penv)), secrets);
+        let outcome = sup.up_locked(&engine, &installed, config, &Stderr).await?;
+        let creds = sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, BTreeMap::new()).await?;
+        minted = !creds.deployer.access_key_id.is_empty();
+        drop(lock);
+        let r = &outcome.record;
+        human.push(format!(
+            "AWS: {} {} at {} (pid {}, port {}{})",
+            if outcome.reused { "already running" } else { "started" },
+            r.id,
+            r.endpoint,
+            r.pid.unwrap_or_default(),
+            r.port,
+            if outcome.reused { String::new() } else { format!(", ready in {} ms", outcome.startup.as_millis()) },
+        ));
+        engines.push(json!({
+            "provider": "aws", "engine": r.id, "version": r.version, "platform": r.platform,
+            "endpoint": r.endpoint, "port": r.port, "pid": r.pid, "region": r.region, "accountId": r.account_id,
+            "reused": outcome.reused, "startupMs": outcome.startup.as_millis() as u64,
+            "storage": r.storage.as_str(), "permissions": "enforced", "docker": false,
+        }));
+    }
+    if engines.is_empty() {
+        return Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("`{env}` declares no AWS or GCP provider; there is nothing to start")));
+    }
+    let class_map: BTreeMap<String, String> = classes.iter().map(|(r, c)| (r.clone(), c.as_str().to_owned())).collect();
+    if !class_map.is_empty() {
+        human.push(format!("Classes: {}", class_map.iter().map(|(r, c)| format!("{r} {c}")).collect::<Vec<_>>().join(", ")));
+    }
+    // The fidelity report once something is applied (probes are read-only).
+    let mut j = json!({
+        "environment": env,
+        "sandboxDir": SandboxPaths::for_environment(p.root(), env).root,
+        "engines": engines,
+        "classes": class_map,
+        "deployerKey": if minted { "minted" } else { "none" },
+    });
+    if let Ok((target, Some(run))) = eng::target(p, env).await {
+        if let Ok((fidelity, text)) = eng::fidelity_report(p, env, &target, &run).await {
+            if !fidelity.is_null() {
+                j["fidelity"] = fidelity;
+                human.push(text.trim_end().to_owned());
+            }
+        }
+    }
+    Ok(Done::ok(j, format!("Sandbox `{env}` is ready.\n{}", human.join("\n"))))
+}
+
+// ---------------------------------------------------------------------------
+// status, env, logs
+
+fn uptime(record: &EngineRecord) -> Option<u64> {
+    let started = record.started_at.as_deref().and_then(install::parse_rfc3339)?;
+    infra_sandbox::util::unix_now().checked_sub(started)
+}
+
+fn liveness_word(l: &Liveness) -> &'static str {
+    match l {
+        Liveness::Running => "running",
+        Liveness::Stale(_) => "stale",
+        Liveness::Hung(_) => "hung",
+        Liveness::Stopped => "stopped",
+    }
+}
+
+async fn status(place: &Place) -> Res {
+    let env = &place.env;
+    let sup = place.supervisor();
+    let file = sup.read_state()?;
+    let engine = aws_engine()?;
+    let rows = sup.status(&engine).await?;
+    let engines: Vec<Value> = rows
+        .iter()
+        .map(|(r, l)| {
+            let detail = match l {
+                Liveness::Stale(d) | Liveness::Hung(d) => Some(d.clone()),
+                _ => None,
+            };
+            json!({
+                "provider": r.provider.as_str(), "engine": r.id, "version": r.version, "status": liveness_word(l),
+                "running": *l == Liveness::Running, "detail": detail, "pid": r.pid, "port": r.port,
+                "endpoint": r.endpoint, "region": r.region, "startedAt": r.started_at,
+                "uptimeSeconds": if *l == Liveness::Running { uptime(r) } else { None },
+            })
+        })
+        .collect();
+    let fidelity = std::fs::read(sup.paths.fidelity()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let sandbox_status = file.as_ref().map(|f| serde_json::to_value(f.status).unwrap_or(Value::Null));
+    let human = match &file {
+        None => format!("Sandbox `{env}`: not created (run `axiom infra sandbox up`)"),
+        Some(f) => {
+            let mut h = format!("Sandbox `{env}`: {}", serde_json::to_value(f.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default());
+            for (r, l) in &rows {
+                h.push_str(&format!("\n  {} {} {}", r.provider.as_str(), r.id, liveness_word(l)));
+                match l {
+                    Liveness::Running => h.push_str(&format!(" at {} (pid {}, up {} s)", r.endpoint, r.pid.unwrap_or_default(), uptime(r).unwrap_or(0))),
+                    Liveness::Stale(d) | Liveness::Hung(d) => h.push_str(&format!(": {d}; run `axiom infra sandbox up` to recover")),
+                    Liveness::Stopped => h.push_str(&format!(" (port {} kept)", r.port)),
+                }
+            }
+            if f.status == SandboxStatus::Applying {
+                h.push_str("\n  An apply did not finish; run `axiom infra apply` to complete it.");
+            }
+            h
+        }
+    };
+    Ok(Done::ok(
+        json!({
+            "environment": env,
+            "sandboxDir": sup.paths.root,
+            "sandboxStatus": sandbox_status,
+            "planSha256": file.as_ref().and_then(|f| f.plan_sha256.clone()),
+            "appliedAt": file.as_ref().and_then(|f| f.applied_at.clone()),
+            "engines": engines,
+            "fidelity": fidelity,
+        }),
+        human,
+    ))
+}
+
+/// The running AWS engine of a sandbox and its deployer key.
+async fn running_at(place: &Place) -> std::result::Result<(EngineRecord, infra_sandbox::sigv4::AccessKey, Supervisor), Fail> {
+    let env = &place.env;
+    let sup = place.supervisor();
+    let engine = aws_engine()?;
+    let Some((record, live)) = sup.status(&engine).await?.into_iter().next() else {
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("no sandbox is running for `{env}`; run `axiom infra sandbox up`")));
+    };
+    if live != Liveness::Running {
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox for `{env}` is {}; run `axiom infra sandbox up`", liveness_word(&live))));
+    }
+    let deployer = sup
+        .load_or_create_credentials()?
+        .deployer
+        .ok_or_else(|| Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox for `{env}` has no deployer key; run `axiom infra sandbox up`")))?;
+    Ok((record, deployer, sup))
+}
+
+async fn env_vars(place: &Place) -> Res {
+    let (record, deployer, _) = running_at(place).await?;
+    let vars = [
+        ("AWS_ENDPOINT_URL", record.endpoint.clone()),
+        ("AWS_REGION", record.region.clone()),
+        ("AWS_ACCESS_KEY_ID", deployer.access_key_id.clone()),
+        ("AWS_SECRET_ACCESS_KEY", deployer.secret_access_key.clone()),
+    ];
+    let human = vars.iter().map(|(k, v)| format!("export {k}={}", shell_quote(v))).collect::<Vec<_>>().join("\n");
+    let map: serde_json::Map<String, Value> = vars.iter().map(|(k, v)| ((*k).to_owned(), Value::String(v.clone()))).collect();
+    Ok(Done::ok(json!({"environment": place.env, "variables": map}), human))
+}
+
+/// Single-quote a value for a POSIX shell when it needs it.
+fn shell_quote(v: &str) -> String {
+    if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:+=@%".contains(c)) {
+        v.to_owned()
+    } else {
+        format!("'{}'", v.replace('\'', "'\\''"))
+    }
+}
+
+/// The log files of a sandbox, newest first per provider.
+fn log_files(paths: &SandboxPaths) -> Vec<PathBuf> {
+    ["aws", "gcp"].iter().flat_map(|p| [paths.engine_log(p), paths.stdout_log(p)]).filter(|f| f.is_file()).collect()
+}
+
+fn logs(place: &Place, lines: usize) -> Res {
+    let paths = SandboxPaths::for_environment(&place.root, &place.env);
+    let files = log_files(&paths);
+    if files.is_empty() {
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("sandbox `{}` has no logs yet; run `axiom infra sandbox up`", place.env)));
+    }
+    let mut human = String::new();
+    let mut j = Vec::new();
+    for f in &files {
+        let tail = infra_sandbox::supervisor::tail_lines(f, lines);
+        human.push_str(&format!("==> {} <==\n{}\n", f.display(), tail.trim_end()));
+        j.push(json!({"path": f, "lines": tail.lines().collect::<Vec<_>>()}));
+    }
+    Ok(Done::ok(json!({"environment": place.env, "files": j}), human))
+}
+
+async fn follow_logs(start: &Path, env: Option<&str>, lines: usize) -> std::result::Result<(), Fail> {
+    let (place, _) = Place::find(start, env)?;
+    let done = logs(&place, lines)?;
+    println!("{}", done.human.trim_end());
+    let paths = SandboxPaths::for_environment(&place.root, &place.env);
+    let mut offsets: BTreeMap<PathBuf, u64> = log_files(&paths).into_iter().map(|f| (f.clone(), std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0))).collect();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        for f in log_files(&paths) {
+            let len = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+            let at = offsets.entry(f.clone()).or_insert(0);
+            if len < *at {
+                *at = 0; // rotated or truncated
+            }
+            if len > *at {
+                use std::io::{Read, Seek};
+                if let Ok(mut file) = std::fs::File::open(&f) {
+                    let mut buf = Vec::new();
+                    if file.seek(std::io::SeekFrom::Start(*at)).is_ok() && file.read_to_end(&mut buf).is_ok() {
+                        print!("{}", String::from_utf8_lossy(&buf));
+                        *at += buf.len() as u64;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reset, down, destroy
+
+/// Move the environment's state document aside (the sandbox no longer
+/// holds what it describes). Returns where it went.
+fn retire_state(p: &Project, env: &str) -> std::result::Result<Option<PathBuf>, Fail> {
+    let cx = EnvContext::new(p.plan(), env, None)?;
+    let dir = p.root().join(".axiom/infrastructure/state");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let store = p.store()?;
+    let path = store.state_path(&cx.env_key);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let aside = path.with_extension(format!("json.retired-{}", infra_sandbox::util::unix_now()));
+    std::fs::rename(&path, &aside).map_err(|e| Fail::new("AXINFRA_STATE_IO", format!("move {} aside: {e}", path.display())))?;
+    // The outputs described resources that are gone too.
+    let _ = std::fs::remove_file(infra_link::environment_dir(p.root(), env, None).join("outputs.json"));
+    Ok(Some(aside))
+}
+
+async fn reset(p: &Project, env: &str, apply: bool) -> Res {
+    p.emulated(env)?;
+    let place = Place { root: p.root().to_path_buf(), env: env.to_owned() };
+    let engine = aws_engine()?;
+    let retired = {
+        let (record, _, sup) = running_at(&place).await?;
+        let _lock = sup.lock("infra sandbox reset", &Stderr)?;
+        engine.reset(&record.endpoint()).await?;
+        // Reset wipes IAM too: mint the keys again.
+        let mut c = sup.load_or_create_credentials()?;
+        c.deployer = None;
+        c.workloads.clear();
+        infra_sandbox::util::write_json(&sup.paths.credentials(), &c, 0o600)?;
+        sup.bootstrap(&engine, &record.endpoint(), &record.region, BTreeMap::new()).await?;
+        let retired = retire_state(p, env)?;
+        sup.set_status(SandboxStatus::Ready, None)?;
+        retired
+    };
+    let mut j = json!({"environment": env, "reset": true, "stateRetiredTo": retired});
+    let mut human = format!(
+        "Sandbox `{env}` reset; keys minted again{}",
+        retired.as_ref().map(|r| format!("; old state moved to {}", r.display())).unwrap_or_default()
+    );
+    if apply {
+        match eng::cmd_apply(p, env, None, &AllowFlags::default(), false).await {
+            Ok(done) => {
+                j["apply"] = done.json;
+                human.push('\n');
+                human.push_str(&done.human);
+            }
+            Err(fail) => {
+                let message = format!("the sandbox was reset, but applying the project failed: {}", fail.message);
+                return Err(Fail::new(fail.code, message).exit(fail.exit).data(j));
+            }
+        }
+    }
+    Ok(Done::ok(j, human))
+}
+
+/// Stop every engine of the sandbox, then prove it: no recorded pid alive
+/// and every recorded port free (or held by someone else, reported).
+fn stop_and_check(place: &Place, destroy: bool) -> std::result::Result<(Vec<i32>, Vec<u16>, Vec<Value>), Fail> {
+    let sup = place.supervisor();
+    let state = sup.read_state()?;
+    let pids: Vec<i32> = state.as_ref().map(|s| s.engines.iter().filter_map(|r| r.pid).collect()).unwrap_or_default();
+    let ports: Vec<u16> = state.as_ref().map(|s| s.engines.iter().map(|r| r.port).collect()).unwrap_or_default();
+    if destroy {
+        sup.destroy(&Stderr)?;
+    } else {
+        sup.down(&Stderr)?;
+    }
+    let alive: Vec<i32> = pids.iter().copied().filter(|pid| process::alive(*pid)).collect();
+    if !alive.is_empty() {
+        return Err(Fail::new("AXINFRA_SANDBOX_IDENTITY", format!("engine process(es) {alive:?} are still running after the stop")));
+    }
+    let held: Vec<Value> = ports
+        .iter()
+        .filter_map(|port| process::port_listener(*port).map(|pid| json!({"port": port, "pid": pid})))
+        .collect();
+    Ok((pids, ports, held))
+}
+
+fn down(place: &Place) -> Res {
+    let (pids, ports, held) = stop_and_check(place, false)?;
+    let env = &place.env;
+    let human = if pids.is_empty() {
+        format!("Sandbox `{env}` was not running; data kept")
+    } else {
+        format!("Sandbox `{env}` stopped; data kept (port {} is kept for the next start)", ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", "))
+    };
+    let mut done = Done::ok(json!({"environment": env, "stoppedPids": pids, "ports": ports, "portsHeldByOthers": held}), human);
+    if !held.is_empty() {
+        done.human.push_str("\nAnother program now listens on the sandbox port; the next start picks a new one.");
+    }
+    Ok(done)
+}
+
+fn destroy(place: &Place, project: Option<&Project>) -> Res {
+    let env = &place.env;
+    let (pids, _, _) = stop_and_check(place, true)?;
+    let retired = match project {
+        Some(p) => retire_state(p, env)?,
+        None => None,
+    };
+    Ok(Done::ok(
+        json!({"environment": env, "stoppedPids": pids, "stateRetiredTo": retired}),
+        format!(
+            "Sandbox `{env}` destroyed (folder, data and keys removed){}",
+            retired.map(|r| format!("; state moved to {}", r.display())).unwrap_or_default()
+        ),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// show
+
+async fn show(p: &Project, env: &str, resource: &str, limit: u32) -> Res {
+    p.emulated(env)?;
+    let cx = EnvContext::new(p.plan(), env, None)?;
+    let state = if p.root().join(".axiom/infrastructure/state").is_dir() { p.store()?.read(&cx.env_key)? } else { None };
+    let state = state.ok_or_else(|| Fail::new("AXINFRA_STATE_MISSING", format!("`{env}` has no state yet; run `axiom infra apply --env {env}`")))?;
+    let row = state
+        .row(resource)
+        .ok_or_else(|| Fail::new("AXINFRA_STATE_MISSING", format!("`{resource}` has no state row in `{env}`")))?;
+    let base = json!({"environment": env, "resource": resource, "kind": row.kind.as_str(), "physicalName": row.physical_name, "status": row.status.as_str()});
+    if row.kind != ResourceKind::Bucket || row.provider_kind != ProviderKind::Aws {
+        let attrs: BTreeMap<String, Value> = row.attributes.iter().map(|a| (a.name.clone(), serde_json::to_value(&a.value).unwrap_or(Value::Null))).collect();
+        let mut j = base;
+        j["attributes"] = json!(attrs);
+        return Ok(Done::ok(j, format!("{resource} ({}): {}; attributes: {}", row.physical_name, row.status.as_str(), attrs.keys().cloned().collect::<Vec<_>>().join(", "))));
+    }
+    let place = Place { root: p.root().to_path_buf(), env: env.to_owned() };
+    let (record, deployer, _) = running_at(&place).await?;
+    let engine = aws_engine()?;
+    let inspector = engine
+        .inspector(&record.endpoint(), &record.region, &deployer)
+        .ok_or_else(|| Fail::new("AXINFRA_SANDBOX_INSPECT", "this engine cannot show data"))?;
+    let page = inspector.list_objects(&row.physical_name, "", Page { limit, token: None }).await?;
+    let objects: Vec<Value> = page.objects.iter().map(|o| json!({"key": o.key, "size": o.size, "etag": o.etag})).collect();
+    let human = if objects.is_empty() {
+        format!("{resource} ({}): empty", row.physical_name)
+    } else {
+        format!(
+            "{resource} ({}): {} object(s){}\n{}",
+            row.physical_name,
+            objects.len(),
+            if page.next.is_some() { ", more with a higher --limit" } else { "" },
+            page.objects.iter().map(|o| format!("  {}  {} B", o.key, o.size)).collect::<Vec<_>>().join("\n")
+        )
+    };
+    let mut j = base;
+    j["objects"] = json!(objects);
+    j["truncated"] = json!(page.next.is_some());
+    Ok(Done::ok(j, human))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_cli_version_meets_the_manifest_in_development_builds() {
+        let m = embedded_manifest().expect("embedded manifest");
+        let v = engine_cli_version(&m);
+        for e in &m.engines {
+            assert!(!manifest::version_lt(&v, &e.min_cli), "{v} < {} ({})", e.min_cli, e.id);
+        }
+        assert!(!manifest::version_lt(&v, env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn aws_engine_is_the_pinned_version() {
+        let m = embedded_manifest().unwrap();
+        let pinned = m.engine("aws-emulator").unwrap().version.clone();
+        assert_eq!(aws_engine().unwrap().descriptor().version, pinned);
+    }
+
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(shell_quote("http://127.0.0.1:4566"), "http://127.0.0.1:4566");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    fn project(dir: &Path, body: &str) {
+        std::fs::write(dir.join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n").unwrap();
+        std::fs::write(dir.join("main.acore"), format!("project(id: \"t.infra\", version: \"1.0.0\")\nmodule t.infra\n\n{body}")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn class_refusal_happens_before_any_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        project(
+            dir.path(),
+            "provider cloud(kind: ProviderKind.aws, default: true)\ncache sessions(memory: 2Gi)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n",
+        );
+        // No engine root is consulted: the class check fails first.
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: None }).await.err().expect("refused");
+        assert_eq!(fail.code, "AXINFRA_SANDBOX_CLASS", "{}", fail.message);
+        assert!(fail.message.contains("cache"), "{}", fail.message);
+        assert!(!dir.path().join(".axiom/infrastructure/sandbox").exists());
+    }
+
+    #[tokio::test]
+    async fn live_environments_have_no_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        project(
+            dir.path(),
+            "provider cloud(kind: ProviderKind.aws, default: true)\nparameter account(type: String)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nenvironment prod(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-2\", account: Parameters.account)\n}\n",
+        );
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()) }).await.err().expect("refused");
+        assert_eq!(fail.code, "AIN112", "{}", fail.message);
+    }
+
+    #[tokio::test]
+    async fn status_and_down_without_a_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), "provider cloud(kind: ProviderKind.aws, default: true)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n");
+        let done = dispatch(dir.path(), &SandboxAction::Status { env: None }).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        assert!(done.human.contains("not created"), "{}", done.human);
+        let done = dispatch(dir.path(), &SandboxAction::Down { env: None }).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        assert!(done.human.contains("was not running"), "{}", done.human);
+        let fail = dispatch(dir.path(), &SandboxAction::Env { env: None }).await.err().expect("not running");
+        assert_eq!(fail.code, "AXINFRA_SANDBOX_NOT_READY");
+    }
+}

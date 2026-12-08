@@ -12,8 +12,7 @@
 //! debug and test builds allow it so development works before the first pin
 //! run.
 //!
-//! Not wired into `commands/mod.rs` yet: that needs the `infra-sandbox`
-//! dependency in `cli/Cargo.toml`, which the engine CLI work adds.
+//! Used by the sandbox commands (`infra_sandbox`) and `axiom doctor`.
 
 use infra_sandbox::manifest::Manifest;
 
@@ -21,8 +20,13 @@ use infra_sandbox::manifest::Manifest;
 pub const ENGINE_MANIFEST_JSON: &str = include_str!("../../engine-manifest.json");
 
 /// The embedded manifest, decoded and validated.
+///
+/// `Manifest::parse` of the embedded text is what `Manifest::from_bytes`
+/// does after its UTF-8 check (the text is `&str` already); using it keeps
+/// this file building against engine revisions with and without
+/// `from_bytes`.
 pub fn manifest() -> infra_sandbox::Result<Manifest> {
-    Manifest::from_bytes(ENGINE_MANIFEST_JSON.as_bytes())
+    Manifest::parse(ENGINE_MANIFEST_JSON)
 }
 
 /// Pinned platform rows (`<engine>/<platform>`) whose signature has no

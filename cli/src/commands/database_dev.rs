@@ -1573,7 +1573,7 @@ pub async fn run_backend_with(
             || secrets_text.contains("aws-secrets-manager")
             || delivery_text.contains("\"sqs\"")
         {
-            super::infra_sandbox::use_aws_sandbox_identity(&session.import.infra_root, &session.environment).await?;
+            super::infra_sandbox::use_aws_sandbox_identity(&session.import.infra_root, &session.environment, &session.alias).await?;
         }
         // A Secret Manager source on the GCP emulator (`host:port`).
         if secrets_text.contains("gcp-secret-manager") {

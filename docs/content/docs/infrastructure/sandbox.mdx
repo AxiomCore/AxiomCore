@@ -212,6 +212,14 @@ for this sandbox, works only against it and is not a cloud credential. It
 still grants full control of the sandbox, so treat the output as you would
 any local secret.
 
+`axiom run` does not give the backend this key. Each workload the
+infrastructure declares gets its own sandbox user, `axiom-workload-<name>`,
+whose only policy is the one derived from the workload's approved grants (the
+same policy its cloud identity gets). The backend runs with the key of the
+workload that runs it, so a call the workload was not granted is refused in
+the sandbox as it would be in the cloud. The users follow every apply. A
+backend that no declared workload runs gets the deployer key.
+
 ## axiom infra sandbox logs
 
 Print the end of the emulator's logs.
@@ -297,8 +305,10 @@ Sandbox "sandbox" is ready  (Axiom sandbox · AWS emulator 2.6.0 under Rosetta 2
 
   emulated      uploads (bucket), orders (queue)
 
-  Permissions are enforced with the derived policy. Not proven here: actions the emulator does not
-  recognise (allowed), condition keys, resource policies.
+  Permissions are enforced with the derived policy: the backend runs with its workload's key, whose
+  user carries only the policy derived from identity.$workload.<name> (a backend no declared workload
+  runs gets the deployer key); the deployer key stays with the engine. Not proven here: actions the
+  emulator does not recognise (allowed), condition keys, resource policies.
   Not checked here: cloud permissions, quotas, network rules, timing, eventual consistency.
 ```
 

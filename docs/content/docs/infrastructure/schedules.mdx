@@ -1,0 +1,158 @@
+---
+title: Schedules
+description: Fire a backend's schedules from a cloud scheduler with the scheduler declaration, EventBridge Scheduler on AWS and Cloud Scheduler on Google Cloud, and the interval rules each provider accepts.
+pageType: reference
+---
+
+A backend declares its schedules, such as a nightly cleanup job (see
+[Events, jobs and schedules](/backend/events-and-jobs#schedules)). With a
+`scheduler` in the infrastructure project, those schedules fire from the
+cloud provider's scheduler: EventBridge Scheduler on AWS, Cloud Scheduler on
+Google Cloud. Each tick is a message on the queue that carries the job, so the
+backend runs it like any other job.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+`scheduler` is Experimental and is not in any released Axiom CLI yet. The
+source forms, checks and created resources can change between releases.
+</StatusNote>
+
+## Declare a scheduler
+
+```acore title="Acore excerpt: infra/main.acore"
+queue orders(deadLetter: deadLetter(after: 5))
+
+scheduler ticks(timezone: "Europe/London", labels: {team: "shop"})
+
+workload api(backend: "shop", runtime: WorkloadRuntime.container, scheduler: Schedulers.ticks) {
+  deliver(queue: Queues.orders)
+}
+```
+
+```acore title="Acore excerpt: backend/main.acore"
+job cleanup(action: Actions.cleanup, attempts: 3, deadline: 1h)
+schedule nightly(job: Jobs.cleanup, at: "03:30", timezone: "Europe/London")
+```
+
+The `nightly` schedule's job, `cleanup`, is routed to `orders` by `deliver`,
+so the scheduler `ticks` gets one cloud schedule for it that fires at 03:30
+London time and puts a tick on `orders`.
+
+### `scheduler`
+
+A top-level declaration. Namespace `Schedulers`.
+
+| Argument | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `timezone` | string | `"UTC"` | An IANA time zone name, such as `"Europe/London"` (`AIN125`). |
+| `labels` | map | none | Up to 32 labels. Tags on the schedule group on AWS. |
+
+The scheduler's `timezone` does not change when schedules fire: each backend
+schedule fires in its own `timezone`. The scheduler must be on an `aws` or
+`gcp` provider (`AIN201`); with no default provider it needs one (`AIN203`).
+
+### Choose a workload's scheduler
+
+| Workload | Scheduler used |
+| --- | --- |
+| `scheduler: Schedulers.<name>` | That scheduler. It must be on the workload's provider kind (`AIN202`). |
+| No `scheduler:`, one scheduler on the workload's provider | That scheduler. |
+| No `scheduler:`, several schedulers on the provider | Refused at link time with `AIN338` when the backend has schedules. Add `scheduler:`. |
+| No scheduler on the provider | None: schedules run in the backend's delivery worker. |
+
+## Which schedules go to the cloud
+
+A backend schedule becomes a cloud schedule when both hold:
+
+1. The workload has a scheduler.
+2. The schedule's job is routed to a queue with
+   [`deliver`](/infrastructure/messaging).
+
+Any other schedule keeps running in the backend's delivery worker, as without
+infrastructure. The generated `delivery.json` says `"scheduler": {"kind": "queue"}`
+when at least one schedule runs on the cloud scheduler, and `inProcess`
+otherwise.
+
+You never list schedules in the infrastructure project. The link step reads
+them from the backend each time, so adding a `schedule` to the backend adds a
+cloud schedule at the next plan.
+
+## Interval rules
+
+The link step turns each schedule's timing into the provider's expression:
+
+| Backend timing | AWS | Google Cloud |
+| --- | --- | --- |
+| `every: 1m` | `rate(1 minute)` | `* * * * *` |
+| `every: 5m` | `rate(5 minutes)` | `*/5 * * * *` |
+| `every: 7m` | `rate(7 minutes)` | refused (`AIN337`) |
+| `every: 90m` | `rate(90 minutes)` | refused (`AIN337`) |
+| `every: 1h` | `rate(1 hour)` | `0 * * * *` |
+| `every: 6h` | `rate(6 hours)` | `0 */6 * * *` |
+| `every: 5h` | `rate(5 hours)` | refused (`AIN337`) |
+| `every: 1d` | `rate(1 day)` | `0 0 * * *` |
+| `every: 2d` | `rate(2 days)` | refused (`AIN337`) |
+| `at: "03:30"` | `cron(30 3 * * ? *)` | `30 3 * * *` |
+| `every: 30s` | refused (`AIN337`) | refused (`AIN337`) |
+
+- **Both providers:** an interval must be a whole number of minutes and at
+  least one minute.
+- **Google Cloud:** an interval under an hour must divide 60 minutes evenly
+  (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30). An interval of an hour or more must
+  be a whole number of hours that divides 24 evenly (1, 2, 3, 4, 6, 8, 12,
+  24 hours). Cloud Scheduler counts from the start of each hour or day, so any
+  other interval would drift: every 5 hours would fire at 20:00 and again at
+  00:00.
+- **AWS:** any whole number of minutes. Whole hours and days are written in
+  those units.
+
+```text title="Output"
+error[AIN337]: workload.api: Schedule reindex of backend `shop`: every 5 hours is not a whole divisor of a day, which Cloud Scheduler needs; scheduler.ticks cannot fire it on gcp
+```
+
+Daily schedules (`at:`) work on both providers. The schedule's own
+`timezone` is passed to the cloud scheduler as written.
+
+## What the engine creates
+
+| | AWS | Google Cloud |
+| --- | --- | --- |
+| For the scheduler | A schedule group, tagged with the project's ownership tags, and an execution role that may send to the target queues (and use their keys, for queues with a customer-managed key) | Nothing on its own |
+| For each cloud schedule | An EventBridge Scheduler schedule in the group, targeting the job's SQS queue, with a flexible window of off | A Cloud Scheduler job with a Pub/Sub target on the job's queue topic |
+| When a schedule changes | Updated in place | Updated in place |
+| When a schedule is removed | Deleted | Deleted |
+
+The permission for the scheduler to put messages on the queue is a provider
+grant: `axiom infra plan` lists it under provider grants, apart from the
+workload's own authority. On AWS it belongs to the execution role; on Google
+Cloud it is the publisher role on the queue's topic for the Cloud Scheduler
+service agent.
+
+Schedules that other tools created in the same account, group or location are
+left alone. A scheduler with no cloud schedules is an empty schedule group on
+AWS and nothing on Google Cloud.
+
+In an emulated AWS environment, the [sandbox](/infrastructure/sandbox) runs
+EventBridge Scheduler, so schedules fire locally.
+
+## Errors
+
+| Problem | Code |
+| --- | --- |
+| `timezone` is not an IANA zone name | `AIN125` |
+| Two schedulers with one name | `AIN114` |
+| A scheduler on a provider other than `aws` or `gcp` | `AIN201` |
+| `scheduler:` names something that is not a scheduler | `AIN141` |
+| The workload's scheduler is on another provider kind than the workload | `AIN202` |
+| A schedule's job is routed to queues on another provider kind than the scheduler | `AIN336` |
+| The provider's scheduler cannot express the timing | `AIN337` |
+| Several schedulers and no `scheduler:` on a workload whose backend has schedules | `AIN338` |
+
+A `scheduler` is declared at the top level of a project only, not inside a
+composite kind.
+
+## Related
+
+- [Background jobs on cloud queues](/infrastructure/messaging)
+- [Events, jobs and schedules](/backend/events-and-jobs)
+- [Link and run](/infrastructure/link)
+- [Plan and apply](/infrastructure/plan-and-apply)

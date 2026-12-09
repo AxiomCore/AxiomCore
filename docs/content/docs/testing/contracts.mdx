@@ -59,6 +59,9 @@ and failure reasons, and a summary such as `Tests: 1 passed, 0 failed`.
 - `--variant` selects the contract variant used to resolve route references.
 - The command exits 1 when any check fails. A skipped check is listed with its
   reason and counts as neither passed nor failed.
+- For a backend that imports an infrastructure project, `--sandbox` runs the
+  suites against an isolated local sandbox and a backend started for the run
+  (Experimental). See [Test on a sandbox](/infrastructure/testing-on-a-sandbox).
 
 ### Suites and checks
 

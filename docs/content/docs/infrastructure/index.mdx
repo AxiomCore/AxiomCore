@@ -12,10 +12,12 @@ public infrastructure contract that other projects can rely on, and a private
 plan that records the provider and environment detail.
 
 <StatusNote status="experimental" title="Experimental">
-The infrastructure language, its compiler and the `axiom infra` offline
-commands are Experimental. They read source and write files only. They never
-connect to a cloud provider, read credentials or create resources. Declarations
-and arguments can still change between releases.
+The infrastructure language, its compiler and the `axiom infra` commands are
+Experimental. The offline commands read source and write files only. Creating
+resources works only for emulated environments, in a local
+[sandbox](/infrastructure/sandbox); no command connects to a cloud provider or
+reads cloud credentials. Declarations and arguments can still change between
+releases.
 </StatusNote>
 
 <StatusNote status="experimental" title="Not yet released">
@@ -118,8 +120,10 @@ same contract bytes and different plans.
 
 - The commands are offline. Nothing is created, changed or read in a cloud
   account.
-- Amazon Web Services (`aws`) and Google Cloud (`gcp`) are the two provider
-  kinds the compiler accepts. Each resource is realised by one provider.
+- Amazon Web Services (`aws`) and Google Cloud (`gcp`) are the cloud provider
+  kinds the compiler accepts, and `local` runs SQL databases and workloads on
+  your machine in emulated environments. Each resource is realised by one
+  provider. See [Local development](/infrastructure/local-development).
 - Composite kinds can be shared with other infrastructure projects through
   the contract package. See [Cross-project imports](/infrastructure/cross-project).
 - A backend can import the project and run against an emulated environment.
@@ -144,3 +148,15 @@ same contract bytes and different plans.
   files and `axiom run`.
 - [Import Terraform](/infrastructure/terraform): read an existing Terraform or
   OpenTofu root and promote its resources read-only.
+- [Plan and apply](/infrastructure/plan-and-apply) and
+  [Sandbox](/infrastructure/sandbox): create an emulated environment's
+  resources on your machine.
+- [Watch mode](/infrastructure/developer-loop),
+  [Seed data](/infrastructure/seeds) and
+  [Test on a sandbox](/infrastructure/testing-on-a-sandbox): keep the sandbox
+  in step with your source, give it known data and run a backend's tests
+  against it.
+- [Background jobs on cloud queues](/infrastructure/messaging),
+  [Schedules](/infrastructure/schedules) and
+  [Upload events](/infrastructure/object-events): run a backend's delivery on
+  the project's queues and cloud scheduler.

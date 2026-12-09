@@ -6,8 +6,11 @@ pageType: reference
 
 `axiom infra` checks, builds, formats and inspects infrastructure projects,
 and generates a backend's deployment files for an emulated environment. Every
-subcommand works offline: it reads and writes local files, never contacts a
-cloud provider and never reads cloud credentials or Axiom Cloud login.
+subcommand on this page works offline: it reads and writes local files, never
+contacts a cloud provider and never reads cloud credentials or Axiom Cloud
+login. The commands that plan and apply an emulated environment in the local
+sandbox are on [Plan and apply](/infrastructure/plan-and-apply) and
+[Sandbox](/infrastructure/sandbox).
 
 <StatusNote status="experimental" title="Experimental, not yet released">
 The `axiom infra` commands are Experimental and are not in any released Axiom
@@ -508,8 +511,9 @@ A backend that imports an infrastructure package is different: `axiom run`
 runs it from the link step's files. See
 [Link and run](/infrastructure/link#run-a-backend-with-axiom-run).
 
-Cloud planning and applying are not available, and `axiom infra` has no
-subcommand for them; see [Limits and availability](/infrastructure/limits).
+Planning and applying run against emulated environments only; see
+[Plan and apply](/infrastructure/plan-and-apply) and
+[Limits and availability](/infrastructure/limits).
 
 ## Related
 

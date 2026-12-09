@@ -13,6 +13,18 @@
     "backend-import",
     "link",
     "frontend-wiring",
+    "plan-and-apply",
+    "sandbox",
+    "developer-loop",
+    "sandbox-inspect",
+    "seeds",
+    "testing-on-a-sandbox",
+    "inspector-sandbox",
+    "local-development",
+    "messaging",
+    "schedules",
+    "object-events",
+    "server-cache",
     "cli",
     "limits"
   ]

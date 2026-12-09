@@ -1,0 +1,80 @@
+---
+title: Server cache on a cloud cache
+description: Back a backend serverCache with a cache an infrastructure project declares, through a resource declared with from, and what the link step grants and refuses.
+pageType: reference
+---
+
+A backend's `serverCache` stores action results in a cache resource. That
+resource can come from an infrastructure project: declare it with `from:` a
+`cache`, and the link step binds it to the provider's managed Valkey cache
+with only the permissions the server cache needs.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+A `serverCache` on a cache from an infrastructure project is Experimental and
+is not in any released Axiom CLI yet. The cache interface it uses can change,
+and the link step prints a warning for every workload that uses it.
+</StatusNote>
+
+## Declare it
+
+```acore title="Acore excerpt: infra/main.acore"
+cache sessions()
+```
+
+```acore title="Acore excerpt: backend/main.acore"
+use infrastructure Infra from "infra"
+
+model Key { id: String }
+model Item { value: String }
+
+resource hot(from: Infra.Caches.sessions)
+
+action read(kind: ActionKind.query, input: Models.Key, output: Models.Item) {
+  native(symbol: "read")
+}
+
+serverCache reads(action: Actions.read, resource: Resources.hot, ttl: 1s, isolation: CacheIsolation.public)
+```
+
+The resource `hot` gets the server cache's two operations: `lookup`, shaped
+by the action's input and output, and `invalidate`. You do not write them.
+
+## Rules
+
+| Rule | Code |
+| --- | --- |
+| The resource must be declared `from:` a `cache` export. `serverCache` on an imported bucket, queue or other kind is refused. | `AIN330` |
+| A resource a `serverCache` uses cannot also be called directly. Declare a second resource from the same cache for direct use. | `AIN330` |
+| Other integrations, such as `multipart`, still cannot use a `from:` resource. | `AIN330` |
+
+```text title="Output"
+AIN330: Resource `hot` is used by serverCache, so it cannot also be used with .get; declare a second resource from the same cache for direct use
+```
+
+## What the link step writes
+
+| | Value |
+| --- | --- |
+| Provider | `awsValkey` on AWS, `gcpValkey` on Google Cloud |
+| Configuration | The cache's host and port (and on AWS its id, region and user), as `INFRA_` references |
+| Cloud permissions | `lookup` becomes the cache operations `get` and `set`; `invalidate` becomes `delete`. Nothing else is granted. |
+| Warning | `warning[AIN330]: Workload "api": serverCache on hot uses a shared cache through cache/v1, which is Experimental and may change` |
+
+The deployment keeps the `lookup` and `invalidate` grants the backend
+validates; the authority the plan shows is the cache operations they map to.
+
+## Where it can run
+
+| Environment | Result |
+| --- | --- |
+| Emulated | Refused with `AIN362`: the sandbox runs no cache, because a cache needs Docker. See [Providers and resource kinds](/infrastructure/sandbox#providers-and-resource-kinds). |
+| Live | Linking a live environment is not available yet (`AIN112`). `axiom infra link --dry-run` checks the binding. |
+
+Until caches can be created in a live environment, keep a hand-written cache
+resource for local runs.
+
+## Related
+
+- [Use infrastructure in a backend](/infrastructure/backend-import)
+- [Link and run](/infrastructure/link)
+- [Limits and availability](/infrastructure/limits)

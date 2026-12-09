@@ -1,0 +1,104 @@
+---
+title: Inspector sandbox page
+description: See an application's sandbox in the local Axiom Inspector dashboard, with engine status, fidelity gaps, resources, their data and recent events, and read the same data from its API.
+pageType: reference
+---
+
+The Axiom Inspector dashboard has a **Sandbox** page for applications and
+backends that import an infrastructure project. It shows each sandbox
+environment's emulator, the fidelity report with its gaps first, every
+resource with its sandbox class, and the most recent sandbox events. Select a
+resource to read its data. The page is read-only.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+The Inspector sandbox page and its API routes are Experimental and are not in
+any released Axiom CLI yet. Their layout and responses can change between
+releases.
+</StatusNote>
+
+## Open the page
+
+Start the Inspector in the application or backend folder, as described in
+[Local dashboard](/inspector/local-dashboard):
+
+```bash title="Terminal: backend/"
+axiom inspect serve .
+```
+
+Open **Sandbox** under **Explore** in the navigation. The page finds the
+infrastructure project the workspace imports. Without one, it says
+`This application imports no infrastructure` and reads nothing else. With no
+sandbox started yet, it says
+`No sandbox has been started; run axiom infra sandbox up`.
+
+## What the page shows
+
+For each sandbox environment:
+
+| Area | Contents |
+| --- | --- |
+| Header | The environment name and its status, such as `applied`. |
+| Engines | One card per emulator: the provider, whether it is `running`, `stopped` or `stale`, its port and version. |
+| Fidelity | The gaps of the last [fidelity report](/infrastructure/sandbox#the-fidelity-report) first: failed probes, resources that are not emulated, emulator notes and permission checks that are not proven. Then what is not checked locally. |
+| Resources | Each resource with its kind, sandbox class, probe result and physical name. A resource not applied yet shows `not applied yet`. |
+| Recent events | The last 50 lines of the [event log](/infrastructure/developer-loop#the-event-log), newest first, with the time, actor, kind and summary. |
+
+The page refreshes every 2 seconds while it is open. These reads use local
+files only and never call the emulator.
+
+Select a resource, or focus its row and press Enter, to open a drawer with
+up to 25 entries of its data: objects, messages, items, subscriptions or
+settings, as [`axiom infra sandbox show`](/infrastructure/sandbox-inspect)
+prints them. A queue is peeked, never received. When the sandbox is not
+running, the drawer says so and suggests `axiom infra sandbox up`.
+
+The page has no action that changes the sandbox. It never shows a secret
+value, and it does not embed the emulator's own console.
+
+## API
+
+The page reads two routes of the Inspector's loopback API. Local tools can
+call them too.
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/v1/sandbox` | Per environment: `name`, `status`, `engines` (`provider`, `port`, `version`, `status`, `liveness`, `startedAt`), `fidelity` (the report as written), `resources` (`id`, `kind`, `provider`, `class`, `probe`, `physicalName`) and `events` (the last 50). Reads files only, so it is cheap to poll. |
+| `GET /api/v1/sandbox/show` | One [`axiom-sandbox-show/v1`](/infrastructure/sandbox-inspect#json-output-axiom-sandbox-showv1) document, built as `axiom infra sandbox show --json` builds it. |
+
+`/api/v1/sandbox/show` takes these query parameters: `env`, `resource`
+(required), `object`, `prefix`, `key`, `sort`, `limit`, `next` and `to`.
+There is no `reveal` and no `out`: a parameter the route does not know is
+refused, so a secret value never reaches the Inspector and the route writes no
+file.
+
+```bash title="Terminal"
+curl -s -H "x-axiom-inspector-token: $TOKEN" \
+  "http://127.0.0.1:$PORT/api/v1/sandbox/show?resource=queue.orders&limit=10"
+```
+
+### Access rules
+
+Sandbox data can include seeded data that looks personal, so these routes are
+stricter than the rest of the Inspector API:
+
+- The session token is required, in the `x-axiom-inspector-token` header or
+  the `token` query parameter.
+- The `Host` header must be a loopback address naming the Inspector's port.
+- A browser request must come from the Inspector's own origin. The routes
+  allow `GET` from that origin only.
+
+| Status | When |
+| --- | --- |
+| `200` | The document. Responses are never cached. |
+| `400` | A missing `resource`, an unknown parameter, a `limit` that is not a whole number, or a `show` error; the body has `error` and `code`. |
+| `401` | A missing or wrong session token. |
+| `403` | A `Host` that is not a loopback address naming the Inspector, or another origin. |
+| `404` | The workspace imports no infrastructure (`/show` only). |
+| `409` | The sandbox is not running: `{"error":"sandbox not running"}`. |
+
+## Related
+
+- [Local dashboard](/inspector/local-dashboard)
+- [Look inside the sandbox](/infrastructure/sandbox-inspect)
+- [Watch mode](/infrastructure/developer-loop)
+- [Sandbox](/infrastructure/sandbox)

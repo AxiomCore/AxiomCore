@@ -1,0 +1,231 @@
+---
+title: Seed data
+description: Declare the objects, items, messages and secret values a sandbox starts with in seeds/*.seed.json files, in the axiom-infrastructure-seed/v1 format.
+pageType: reference
+---
+
+Seed files give a sandbox known data to start with: a welcome object in a
+bucket, a few items in a collection, a message waiting in a queue, a test
+value for a secret. You declare the data; the CLI loads it into the sandbox
+when the resource is created, after every reset, and in every
+[test run](/infrastructure/testing-on-a-sandbox). Seeds never load into a live
+environment.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Seed files are Experimental and are not in any released Axiom CLI yet. The
+`axiom-infrastructure-seed/v1` format can change between releases.
+</StatusNote>
+
+## A first seed
+
+Put one file per resource in a `seeds/` folder beside the project's sources.
+The file is named after the resource's logical id:
+
+```text title="Project layout"
+infra/
+  AxiomDeps.toml
+  main.acore
+  seeds/
+    bucket.uploads.seed.json
+    collection.sessions.seed.json
+    queue.orders.seed.json
+    files/
+      logo.png
+```
+
+```json title="infra/seeds/bucket.uploads.seed.json"
+{
+  "format": "axiom-infrastructure-seed/v1",
+  "resource": "bucket.uploads",
+  "operations": [
+    {"op": "put", "key": "welcome.txt", "text": "hello from a seed", "contentType": "text/plain"},
+    {"op": "put", "key": "img/logo.png", "file": "seeds/files/logo.png", "contentType": "image/png"}
+  ]
+}
+```
+
+The next apply to the sandbox creates the bucket and loads the seed:
+
+```bash title="Terminal: infra/"
+axiom infra sandbox up
+axiom infra apply
+axiom infra sandbox show bucket.uploads
+```
+
+```text title="Output: axiom infra apply (last line)"
+Seeds loaded: bucket.uploads (2 objects), collection.sessions (1 item), queue.orders (1 message)
+```
+
+## The format
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `format` | yes | `axiom-infrastructure-seed/v1` |
+| `resource` | yes | The logical id of the seeded resource. It must match the file name: `seeds/<resource>.seed.json`. |
+| `operations` | yes | One or more operations, applied in order. Every operation is idempotent. |
+
+Each operation has an `op` field. Which operations a resource takes depends on
+its kind:
+
+| Kind | `op` | Fields |
+| --- | --- | --- |
+| `bucket` | `put` | `key`, exactly one of `text`, `base64` or `file`, and optionally `contentType` |
+| `collection` | `put` | `item`: a JSON object that carries the collection's key fields |
+| `queue` | `send` | `body`, `dedup`, and optionally `attributes` |
+| `secret` | `value` | Exactly one of `text` or `file` |
+
+A seed for any other kind, such as a topic, is refused with
+`AXINFRA_SEED_KIND`. Unknown fields are refused with `AXINFRA_SEED_INVALID`.
+
+### Buckets
+
+```json title="infra/seeds/bucket.uploads.seed.json"
+{
+  "format": "axiom-infrastructure-seed/v1",
+  "resource": "bucket.uploads",
+  "operations": [
+    {"op": "put", "key": "notes/readme.txt", "text": "plain text"},
+    {"op": "put", "key": "data/blob.bin", "base64": "AAECAw=="},
+    {"op": "put", "key": "img/logo.png", "file": "seeds/files/logo.png"}
+  ]
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `key` | 1 to 1024 bytes, no control characters. Each key once per file. |
+| `text` | UTF-8 content. Default content type `text/plain; charset=utf-8`. |
+| `base64` | Standard base64 with padding. Default content type `application/octet-stream`. |
+| `file` | A path relative to the project. Default content type `application/octet-stream`. |
+| `contentType` | Up to 255 bytes. |
+
+A `put` writes the object again on each load, so the bucket ends up with the
+declared bytes.
+
+### Collections
+
+```acore title="Acore excerpt: infra/main.acore"
+collection sessions(key: .id)
+```
+
+```json title="infra/seeds/collection.sessions.seed.json"
+{
+  "format": "axiom-infrastructure-seed/v1",
+  "resource": "collection.sessions",
+  "operations": [
+    {"op": "put", "item": {"id": "s-1", "user": "ada", "active": true}},
+    {"op": "put", "item": {"id": "s-2", "user": "grace", "active": false}}
+  ]
+}
+```
+
+Each item must carry the collection's key field, and its sort field when the
+collection has one, as a string or a number of 1 to 512 bytes. Two items with
+the same key in one file are refused. Items are written in the layout the
+backend's `collection/v1` interface reads, so a backend sees them as ordinary
+items. Seeded items have no expiry.
+
+### Queues
+
+```json title="infra/seeds/queue.orders.seed.json"
+{
+  "format": "axiom-infrastructure-seed/v1",
+  "resource": "queue.orders",
+  "operations": [
+    {"op": "send", "body": {"order": 1, "item": "book"}, "attributes": {"source": "seed"}, "dedup": "order-1"}
+  ]
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `body` | Any JSON value except `null`: the message payload. |
+| `dedup` | Required, up to 128 characters, unique in the file. A message is sent once per queue: a later load skips a `dedup` already sent to the same queue. |
+| `attributes` | Message attributes as string pairs. Names that start with `axiom-` or `goog` are reserved. |
+
+Sending is the one operation that is not naturally idempotent, so `dedup` is
+what makes it safe to load a seed again. When the queue is replaced, its
+messages are gone and the seed is sent again to the new queue.
+
+### Secrets
+
+```json title="infra/seeds/secret.paymentKey.seed.json"
+{
+  "format": "axiom-infrastructure-seed/v1",
+  "resource": "secret.paymentKey",
+  "operations": [
+    {"op": "value", "file": "seeds/local/payment-key.txt"}
+  ]
+}
+```
+
+A secret seed has exactly one `value` operation. Prefer `file` and keep that
+file out of version control: a seed file is part of your source, and an inline
+`text` value would be committed with it. The CLI never prints a seeded value,
+writes it to the event log or records it anywhere else. Use test values only;
+a seed is for the sandbox, not for real credentials.
+
+## Paths and limits
+
+| Rule | Limit |
+| --- | --- |
+| Size of one seed file | 4 MiB |
+| Size of all files referenced by one seed file | 16 MiB |
+| `file` paths | Relative to the project, with no `.` or `..` parts, and the real path (after links) inside the project and outside `.axiom/` |
+
+## When seeds load
+
+| Event | What loads |
+| --- | --- |
+| An apply to the sandbox: `axiom infra apply`, the apply inside `axiom run`, a [watch](/infrastructure/developer-loop) round, the apply after `axiom infra sandbox reset` | Seeds of every resource that exists and has not been seeded yet |
+| `axiom infra sandbox up` | Seeds of resources that already exist but were never seeded |
+| `axiom test --sandbox` | Every seed, in each run and after each reset between suites |
+
+A resource is seeded once. A no-op apply loads nothing, and a queue never gets
+a seed message twice. When a resource is deleted and created again, the new
+resource is seeded again. `reset` wipes the data, so its apply loads every
+seed again.
+
+On a project that was never applied, `up` has nothing to seed yet; the seeds
+load with the first apply. In JSON output these resources are listed under
+`seeds.notApplied`.
+
+An edited seed file does not load again into a resource that was already
+seeded. To load it again, run `axiom infra sandbox reset`.
+
+Seeds load into the AWS sandbox. A resource on another provider is skipped
+with a line such as
+`Seed skipped: seeds load into the AWS sandbox only; bucket.media is on gcp`.
+
+The sandbox records what it seeded in
+`.axiom/infrastructure/.sandbox/<env>/seeded.json`, readable by its owner
+only. Each load also writes a `seed` line to the
+[event log](/infrastructure/developer-loop#the-event-log) that names the
+resources and counts, never the data.
+
+## Errors
+
+| Problem | Code |
+| --- | --- |
+| A seed for a kind other than bucket, collection, queue or secret | `AXINFRA_SEED_KIND` |
+| A file that is not JSON, a wrong `format`, an unknown field, a missing key field, a duplicate key or `dedup` | `AXINFRA_SEED_INVALID` |
+| A `resource` that is not in the plan, is imported from another project, or does not match the file name | `AXINFRA_SEED_INVALID` |
+| A `file` outside the project, or over the size limits | `AXINFRA_SEED_INVALID` |
+| A live environment | `AXINFRA_SEED_INVALID` |
+
+Messages name the file and the field, never the value:
+
+```text title="Output"
+axiom infra: AXINFRA_SEED_INVALID: seeds/bucket.missing.seed.json (at resource): `bucket.missing` is not a resource of the plan
+```
+
+A seed that fails after an apply succeeded fails the command. The resources
+were still applied: the JSON output carries the apply's result beside the
+error.
+
+## Related
+
+- [Sandbox](/infrastructure/sandbox)
+- [Look inside the sandbox](/infrastructure/sandbox-inspect)
+- [Test on a sandbox](/infrastructure/testing-on-a-sandbox)
+- [Watch mode](/infrastructure/developer-loop)

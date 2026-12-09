@@ -1,0 +1,425 @@
+---
+title: Plan and apply
+description: Compute an emulated environment's change set, apply it to the local sandbox, check for drift, read outputs and destroy the environment with axiom infra.
+pageType: reference
+---
+
+`axiom infra plan` compares an environment with what the project declares and
+prints the change set: the resources to create, update, replace or delete,
+the risks that need your approval and the workloads' authority changes.
+`axiom infra apply` carries the change set out and records the result in
+local state. `drift`, `outputs`, `status` and `destroy` complete the set.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+These commands are Experimental and are not in any released Axiom CLI yet.
+They work on **emulated** environments only, against the local
+[sandbox](/infrastructure/sandbox). Their flags, output and exit codes can
+change between releases.
+</StatusNote>
+
+```mermaid title="From the project to applied resources"
+flowchart LR
+  S[infrastructure source] --> P[infra plan]
+  X[local state] --> P
+  P --> C[change set]
+  C --> A[infra apply]
+  A --> B[sandbox resources]
+  A --> X
+  A --> O[outputs.json]
+  X --> D[infra drift]
+  B --> D
+```
+
+```text title="Usage"
+axiom infra plan [OPTIONS]
+axiom infra apply [OPTIONS]
+axiom infra drift [OPTIONS]
+axiom infra destroy [OPTIONS]
+axiom infra outputs [OPTIONS]
+axiom infra status [OPTIONS]
+```
+
+## Before you start
+
+1. Declare an emulated environment, such as
+   `environment sandbox(mode: EnvironmentMode.emulated)`. See
+   [Environments](/infrastructure/environments).
+2. Start its sandbox with `axiom infra sandbox up`. `plan`, `apply`, `drift`
+   and `destroy` read and change the sandbox, so they need it running. See
+   [Sandbox](/infrastructure/sandbox). A sandbox left at the old place by an
+   earlier CLI stops every command with `AXINFRA_SANDBOX_CONFIG_DRIFT`; see
+   [A sandbox made by an earlier CLI](/infrastructure/sandbox#a-sandbox-made-by-an-earlier-cli).
+
+`axiom run` in a backend that imports the project does both steps for you and
+applies part of the plan: see [Apply from `axiom run`](#apply-from-axiom-run).
+
+Each command compiles the project from source first, so you do not need to
+run `axiom infra build` before it. A project with an error stops the command
+with its diagnostic code, such as `AIN303`, and nothing is read or changed.
+
+## Live environments
+
+Planning and applying a live environment is available in a later release.
+Every command on this page refuses a live environment with `AIN112` before
+it reads any credential or contacts any cloud:
+
+```text title="Output: axiom infra plan --env production"
+axiom infra: AIN112: `production` is a live environment; planning and applying live environments is available in a later release
+```
+
+`axiom infra status` lists live environments but reports nothing about them.
+
+## Common options
+
+| Option | Meaning |
+| --- | --- |
+| `--env <NAME>` | The environment. Defaults to the single emulated environment. |
+| `--project <DIR>` | The infrastructure project folder, or any folder inside it. Defaults to the current directory. |
+| `--json` | Print one JSON object on stdout instead of text. |
+
+With `--json`, every command prints one object with `command`, `ok` and
+`exitCode`, followed by the command's own fields. A failure adds
+`error: {code, message}` and still prints any partial result. The CLI prints
+the object indented; progress messages go to stderr.
+
+A failure ends with one line on stderr, `axiom infra: <code>: <message>`. The
+codes are listed under
+[Infrastructure engine and sandbox codes](/reference/error-codes#infrastructure-engine-and-sandbox-codes-axinfra).
+
+## Exit codes
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Success. For `drift`, no drift. |
+| 1 | Any failure: the project, the sandbox, a provider call or a file. |
+| 2 | `drift` found drift. |
+| 3 | An earlier apply was interrupted; some resources are still in an intermediate state. Run `axiom infra apply` to finish it. |
+| 4 | The change set needs approval, or a protected resource would be deleted or replaced. Nothing was applied. |
+
+## axiom infra plan
+
+Compute the change set of an environment against its state. `plan` reads the
+sandbox and changes nothing there.
+
+| Option | Meaning |
+| --- | --- |
+| `--out <FILE>` | Write the change set to this file, for `apply --plan`. The file is readable by its owner only. |
+| `--refresh` | Read every resource from the sandbox again before comparing, instead of trusting state. |
+
+```bash title="Terminal: infra/"
+axiom infra plan --env sandbox --out change.json
+```
+
+```text title="Output"
+Change set for `sandbox` (39a98bfd28ea):
+  create   bucket.uploads
+  create   collection.sessions
+  create   queue.orders
+  create   secret.paymentKey
+  create   subscription.fulfilment
+  create   topic.orderEvents
+Wrote change.json
+```
+
+The value in parentheses is the start of the change set's SHA-256 digest.
+Each line is an action and a resource's logical id. A line can add:
+
+| Suffix | Meaning |
+| --- | --- |
+| `changed <properties>` | The declared properties that differ from state. |
+| `replace because <properties>` | The properties that cannot change in place, so the resource is replaced. |
+| `risks <classes>` | The risk classes of this action. See [Risks and approval](#risks-and-approval). |
+
+| Action | Meaning |
+| --- | --- |
+| `create` | The resource is new. |
+| `update` | The resource changes in place. |
+| `replace` | A new resource is created and the old one deleted. |
+| `delete` | The resource is no longer declared. |
+| `read` | The resource is read only, such as a value another project provides. |
+| `noop` | Nothing changes. |
+
+When the project declares workloads, `plan` also prints an `Authority:`
+section with one line per workload grant that is added or removed. After it,
+`Needs:` lists the `--allow-*` switches the change set's risks call for.
+
+A second `plan` after a complete apply prints only `noop` and `read` lines.
+
+### Plan output as JSON
+
+```json title="Output: axiom infra plan --json (excerpt)"
+{
+  "actions": [
+    {
+      "action": "create",
+      "changed": [],
+      "dependsOn": [],
+      "instanceId": "oer2ny43",
+      "physicalName": "shop-infra-uploads-sandbox-5wbg6vwf",
+      "replaceBecause": [],
+      "resource": "bucket.uploads",
+      "risks": []
+    }
+  ],
+  "approval": "none",
+  "authority": [],
+  "changeSha256": "39a98bfd28ea75442772d0ea2d9587ce4ee3dd7be17f0065368ece148cb0bc06",
+  "command": "plan",
+  "counts": {
+    "create": 6
+  },
+  "environment": "sandbox",
+  "exitCode": 0,
+  "notes": [],
+  "ok": true,
+  "planSha256": "42220f3993fcf05743ea0b413e6d6c731c5c1435fc8dac3eb7c63c354f8f7578",
+  "requiredFlags": [],
+  "risks": [],
+  "stateSerial": "0"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `actions` | One entry per resource, with its physical name (the name the resource has in the cloud) and the resources it depends on. |
+| `counts` | The number of actions of each kind. |
+| `risks` | Each risk as `{class, resource, flag}`. |
+| `requiredFlags` | The `--allow-*` switches the risks call for. |
+| `authority` | The workloads' grant changes. |
+| `approval` | `none` or `flags`: whether the change set has flagged risks. |
+| `changeSha256` | The digest of the change set. |
+| `planSha256` | The digest of the compiled plan the change set was computed from. |
+| `stateSerial` | The state serial the change set was computed against. |
+| `out` | The `--out` path, when given. |
+
+## axiom infra apply
+
+Create, update and delete resources so the environment matches the project.
+
+| Option | Meaning |
+| --- | --- |
+| `--plan <FILE>` | Apply a change set written by `plan --out`, instead of planning now. |
+| `--allow-destroy` | Allow deleting resources. |
+| `--allow-replace` | Allow replacing resources. |
+| `--allow-data-loss` | Allow changes that lose data. |
+| `--allow-exposure` | Allow changes that widen public exposure. |
+| `--allow-authority-increase` | Allow a workload's authority to widen. |
+| `--strict-flags` | Require each flagged risk's `--allow-*` switch even though emulated environments approve it automatically. |
+
+```bash title="Terminal: infra/"
+axiom infra apply --env sandbox
+```
+
+```text title="Output (excerpt)"
+Change set for `sandbox` (39a98bfd28ea):
+  create   bucket.uploads
+  create   queue.orders
+  ...
+  → bucket.uploads applied
+  → queue.orders applied
+  ...
+Outputs: /work/shop/infra/.axiom/infrastructure/sandbox/outputs.json
+Sandbox "sandbox" is ready  (Axiom sandbox · AWS emulator 2.6.0 under Rosetta 2 · 127.0.0.1:63001)
+
+  emulated      uploads (bucket), sessions (collection), orders (queue), paymentKey (secret), fulfilment (subscription), orderEvents (topic)
+```
+
+After the change set, `apply` prints each resource's outcome, writes the
+environment's outputs and ends with the sandbox's
+[fidelity report](/infrastructure/sandbox#the-fidelity-report).
+
+| Outcome | Meaning |
+| --- | --- |
+| `applied` | The action was carried out. |
+| `noop` | Nothing needed doing. |
+| `retained` | The resource has `removal: RemovalPolicy.retain`: it stays in the sandbox and leaves state. |
+| `scheduled` | The provider deletes the resource after a waiting period, such as an encryption key. |
+| `failed (<code>: <message>)` | The provider call failed. |
+| `skipped (blocked by <resources>)` | A resource it depends on failed. |
+| `needsReplan` | A value the change set assumed has changed; run `plan` again. |
+
+With `--json`, the object holds the change set fields of `plan`, plus
+`results` (one `{resource, action, outcome, detail}` per resource),
+`complete`, `serial` (the new state serial), `retained`, `scheduled`,
+`outputsPath` and `fidelity`.
+
+In the sandbox, `apply` then loads the [seed data](/infrastructure/seeds) of
+every resource that has not been seeded yet and prints a `Seeds loaded:`
+line. With `--json`, the result is under `seeds`.
+
+### Apply a saved change set
+
+`apply --plan change.json` applies exactly the change set `plan` wrote. It is
+refused with `AXINFRA_CHANGE_STALE` when its inputs have moved since it was
+computed: the project, the state or the outputs of a project it imports. Run
+`plan` again.
+
+### Risks and approval
+
+Some changes carry a risk class:
+
+| Risk class | Raised when | Switch |
+| --- | --- | --- |
+| `destroy` | A resource is deleted. | `--allow-destroy` |
+| `replace` | A resource is replaced. | `--allow-replace` |
+| `dataLoss` | A delete or replace loses stored data. | `--allow-data-loss` |
+| `exposure` | Public access widens. | `--allow-exposure` |
+| `authorityIncrease` | A workload gains a grant. | `--allow-authority-increase` |
+| `protect` | A resource declared with `removal: RemovalPolicy.protect` would be deleted or replaced. | None |
+
+In an emulated environment, `apply` approves flagged risks automatically,
+because the sandbox holds disposable data. Pass `--strict-flags` to require
+the switches anyway, for example in a script that must behave as it will for
+a live environment. Without them, `apply` exits with status 4 and
+`AXINFRA_CHANGE_APPROVAL_REQUIRED`, lists the missing switches in
+`missingFlags` and applies nothing:
+
+```text title="Output: axiom infra apply --strict-flags"
+axiom infra: AXINFRA_CHANGE_APPROVAL_REQUIRED: the change set needs --allow-destroy --allow-data-loss (--strict-flags); nothing was applied
+```
+
+A `protect` risk is never approved, not even in an emulated environment, and
+no switch overrides it. `apply` exits with status 4 and
+`AXINFRA_CHANGE_PROTECTED`. Change the declaration first.
+
+### Interrupted applies
+
+`apply` records each resource in state before and after its provider call.
+If the command is stopped part way, the next `apply` finishes the work and
+leaves exactly one of each resource. Until then, `drift` exits with status 3
+and `status` reports that an apply was interrupted.
+
+An `apply` holds the sandbox lock, so `axiom infra sandbox up`, `reset`,
+`down` and `destroy` wait for it to finish, and it waits for them.
+
+### Apply from `axiom run`
+
+`axiom run` in a backend that imports the infrastructure project plans its
+emulated environment and applies **creates and in-place updates only**. When
+the plan replaces or deletes a resource, `axiom run` applies nothing, stops
+before the backend starts and prints the `axiom infra apply` command, with
+the switches the change set needs:
+
+```text title="Output: axiom run main.acore"
+Error: AXINFRA_RUN_DESTRUCTIVE: the infrastructure of `sandbox` has changes `axiom run` does not apply (replace sqlDatabase.main); it applies creates and in-place updates only. Review the plan with `axiom infra plan --env sandbox`, then apply it in /work/shop/infra:
+  axiom infra apply --env sandbox --allow-data-loss --allow-replace
+```
+
+Run `axiom infra plan` to see the change, apply it yourself, then run the
+backend again. See [Local development](/infrastructure/local-development#run-the-backend).
+
+## axiom infra drift
+
+Compare the sandbox with state, resource by resource. `drift` changes
+nothing.
+
+```text title="Output: no drift"
+No drift in `sandbox` (6 rows read)
+```
+
+Each drifted resource is printed with what was found and the action a new
+`apply` would take. With `--json`, `entries` holds one
+`{resource, action, finding}` per resource and `rows` the number of state
+rows read.
+
+```json title="Output: axiom infra drift --json after an interrupted apply"
+{
+  "command": "drift",
+  "entries": [
+    {
+      "action": "update",
+      "finding": "Interrupted { status: Creating }",
+      "resource": "bucket.uploads"
+    }
+  ],
+  "environment": "sandbox",
+  "error": {
+    "code": "AXINFRA_DRIFT_INTERRUPTED",
+    "message": "interrupted rows: bucket.uploads"
+  },
+  "exitCode": 3,
+  "ok": false,
+  "rows": 1
+}
+```
+
+The `finding` text is for display only. An environment with no state yet has
+nothing to compare and exits 0.
+
+## axiom infra outputs
+
+Print an environment's outputs as the last complete apply wrote them. Reads
+only the local outputs file: no sandbox is needed.
+
+```text title="Output: axiom infra outputs"
+Outputs of `sandbox` (state serial 13):
+  uploadsBucket = shop-infra-uploads-sandbox-5wbg6vwf
+Attributes:
+  bucket.uploads.name = shop-infra-uploads-sandbox-5wbg6vwf
+  ...
+```
+
+The outputs file is `.axiom/infrastructure/<env>/outputs.json`, readable by
+its owner only. Each complete `apply` replaces it. [`axiom infra link`](/infrastructure/link),
+[cross-project imports](/infrastructure/cross-project) and
+[frontend builds](/infrastructure/frontend-wiring) read it. Before the first
+apply the command fails with `AXINFRA_OUTPUTS_MISSING`.
+
+With `--json`, `outputs` holds the document: `outputs` (each declared output
+with its typed value) and `attributes` (resource attributes consumers read).
+
+## axiom infra status
+
+Show each environment's state, sandbox and outputs. `status` reads local
+files and asks the sandbox who it is; it reads no credentials and changes
+nothing, not even creating a state folder.
+
+```text title="Output: axiom infra status"
+shop.infra (plan 42220f3993fc):
+  production   live      (planned and applied in a later release)
+  sandbox      emulated  serial 13, 6 row(s) (6 ready); up to date with the plan; sandbox running
+  staging      live      (planned and applied in a later release)
+```
+
+For an emulated environment, the line says whether the project changed since
+the last apply (`the plan changed since the last apply`) or an apply was
+interrupted. With `--json`, each entry of `environments` has `mode`, `state`
+(serial, row count, rows by status and the last plan and change digests),
+`planApplied`, `interrupted`, `sandbox` and `outputs`.
+
+## axiom infra destroy
+
+Delete every resource of the environment.
+
+```bash title="Terminal: infra/"
+axiom infra destroy --env sandbox
+```
+
+`destroy` takes the same `--allow-*` switches as `apply`. Resources with
+`removal: RemovalPolicy.retain` are left in the sandbox and reported on a
+`Retained (left in the cloud, rows removed):` line. A resource with
+`removal: RemovalPolicy.protect` stops the command with
+`AXINFRA_CHANGE_PROTECTED`. When no state row is left, the outputs file is
+removed.
+
+`destroy` deletes the resources but leaves the sandbox running. To stop it
+and remove its data, use [`axiom infra sandbox destroy`](/infrastructure/sandbox#axiom-infra-sandbox-destroy).
+
+## Files
+
+| Path, under the project | Contents |
+| --- | --- |
+| `.axiom/infrastructure/state/` | The state of each environment: one row per resource with its physical name, status and attributes. |
+| `.axiom/infrastructure/<env>/outputs.json` | The outputs of the last complete apply. |
+| `.axiom/infrastructure/.sandbox/<env>/` | The environment's sandbox. See [Sandbox files](/infrastructure/sandbox#files). |
+
+Keep `.axiom/` out of version control: it holds state, outputs and the
+sandbox's keys.
+
+## Related
+
+- [Sandbox](/infrastructure/sandbox)
+- [Local development](/infrastructure/local-development)
+- [Environments](/infrastructure/environments)
+- [Commands](/infrastructure/cli)
+- [Error codes](/reference/error-codes#infrastructure-engine-and-sandbox-codes-axinfra)

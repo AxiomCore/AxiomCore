@@ -1,0 +1,119 @@
+---
+title: Upload events
+description: Send a message to a queue each time an object is created or deleted in a bucket with notify, and handle it in a backend consumer as an ObjectEvent.
+pageType: reference
+---
+
+`notify` wires a bucket to a queue: each time an object is created or deleted
+in the bucket, the cloud puts a message on the queue. A backend consumer
+routed to that queue receives each one as an `ObjectEvent`, for example to
+make a thumbnail when a user uploads a photo.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+`notify` is Experimental and is not in any released Axiom CLI yet. The source
+form, the event shape and the created resources can change between releases.
+</StatusNote>
+
+## Declare a notification
+
+```acore title="Acore excerpt: infra/main.acore"
+bucket uploads(access: BucketAccess.private)
+queue uploaded(deadLetter: deadLetter(after: 5))
+
+notify(from: Buckets.uploads, events: [BucketEvent.created], to: Queues.uploaded, prefix: "incoming/")
+```
+
+A message goes to `uploaded` for every object created under `incoming/` in
+`uploads`.
+
+| Argument | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `from` | `Buckets.<name>` | required | A bucket this project manages. An imported bucket is `AIN265`. |
+| `events` | list of `BucketEvent` | required | One or both of `BucketEvent.created` and `BucketEvent.deleted`. |
+| `to` | `Queues.<name>` | required | A queue on the same provider kind as the bucket (`AIN202`). |
+| `prefix` | string | none | Only objects whose key starts with this text. 1 to 1024 bytes. |
+
+`notify` has no name. Its id is `notify.<bucket>/<queue>`, such as
+`notify.bucket.uploads/queue.uploaded`, and each bucket and queue pair can be
+wired once (`AIN114`).
+
+| Not available | Code |
+| --- | --- |
+| `to:` a topic | `AIN112` |
+| `to:` a queue with `ordering: QueueOrdering.perKey`; object storage does not deliver events to an ordered (FIFO) queue | `AIN268` |
+| `notify` inside a composite kind | `AIN112` |
+
+## Handle the events in a backend
+
+Route a consumer to the queue with [`deliver`](/infrastructure/messaging),
+and give its event a payload that can hold an `ObjectEvent`:
+
+```acore title="Acore excerpt: backend/main.acore"
+model ObjectEvent {
+  bucket: String
+  key: String
+  kind: String
+  size: Int64?
+  version: String?
+  eventTime: DateTime
+  eventId: String
+}
+
+event uploaded(payload: Models.ObjectEvent)
+consumer makeThumbnail(event: Events.uploaded, action: Actions.makeThumbnail, attempts: 3)
+```
+
+```acore title="Acore excerpt: infra/main.acore"
+workload api(backend: "shop", runtime: WorkloadRuntime.container) {
+  deliver(queue: Queues.uploaded, targets: ["consumer:makeThumbnail"])
+  deliver(queue: Queues.orders)
+}
+```
+
+| Field | Value |
+| --- | --- |
+| `bucket` | The bucket's logical id, such as `bucket.uploads` |
+| `key` | The object key |
+| `kind` | `created` or `deleted` |
+| `size` | The object size in bytes, when the provider reports it |
+| `version` | The object version, when the provider reports it |
+| `eventTime` | When the event happened, in UTC |
+| `eventId` | The provider's id for the event |
+
+The link step checks that each consumer routed to the queue accepts an
+`ObjectEvent` with and without the optional fields. A consumer whose payload
+cannot hold one is refused with `AIN324`, as is a queue with more than 16
+consumers. The generated `delivery.json` lists, per notification, the bucket,
+the queue and its consumers.
+
+A notification to a queue with no consumer routed to it changes nothing in
+the backend's files; the messages still arrive on the queue, where you can
+read them with [`axiom infra sandbox show`](/infrastructure/sandbox-inspect).
+
+## What the engine creates
+
+| | AWS | Google Cloud |
+| --- | --- | --- |
+| On the bucket | One queue entry in the bucket's notification configuration | One notification configuration with JSON payloads, targeting the queue's topic |
+| Events | `created`: object created; `deleted`: object removed | `created`: object finalized; `deleted`: object deleted |
+| Permission | A statement in the queue's policy that lets S3 send from this bucket, and the key policy for a queue with a customer-managed key | The publisher role on the queue's topic for the Cloud Storage service agent |
+| On change | The entry is replaced in place | A new configuration is added before the old one is removed, so no event is lost; an event can arrive twice while both exist |
+
+Notification entries that other tools added to the same bucket are kept: the
+engine reads the bucket's configuration, changes only its own entry and writes
+it back. The permission is a provider grant: `axiom infra plan` lists it
+under provider grants, apart from the workload's authority.
+
+The notification is applied after its bucket and queue, and removed before
+them.
+
+In an emulated AWS environment, the [sandbox](/infrastructure/sandbox)
+delivers the notifications. After an apply, the fidelity probe puts a test
+object under `.axiom-probe/`, waits for its message and removes both.
+
+## Related
+
+- [Background jobs on cloud queues](/infrastructure/messaging)
+- [Events, jobs and schedules](/backend/events-and-jobs)
+- [Declarations](/infrastructure/declarations)
+- [Look inside the sandbox](/infrastructure/sandbox-inspect)

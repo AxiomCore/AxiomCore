@@ -1,0 +1,209 @@
+---
+title: Test on a sandbox
+description: Run a backend's testConfig suites against an isolated sandbox started for one run with axiom test --sandbox, reset it between suites, and run it in CI without Docker.
+pageType: reference
+---
+
+`axiom test --sandbox` runs a backend's [`testConfig` suites](/testing/contracts)
+against a sandbox made for that run. The CLI starts an emulator, applies the
+infrastructure project, loads its [seeds](/infrastructure/seeds), starts the
+backend on a free port and points the suites at it. When the run ends, it
+stops everything and deletes the run's folder, whether the tests passed,
+failed or were interrupted.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+`axiom test --sandbox` is Experimental and is not in any released Axiom CLI
+yet. Its options, exit codes and output can change between releases.
+</StatusNote>
+
+```mermaid title="One sandbox test run"
+flowchart LR
+  C[copy projects] --> E[start emulator]
+  E --> A[apply plan]
+  A --> S[load seeds]
+  S --> B[start backend]
+  B --> T[run suites]
+  T --> X[stop and delete everything]
+```
+
+## Run the suites
+
+From the backend that imports the infrastructure project:
+
+```bash title="Terminal: backend/"
+axiom test main.acore --sandbox
+```
+
+```text title="Output: stderr"
+sandbox: test run 170387965e3b in /work/shop/infra/.axiom/infrastructure/sandbox/.test/170387965e3b
+sandbox: copied 7 file(s) of 3 project folder(s)
+sandbox: AWS emulator 2.6.0 on port 62304 (memory storage, ready in 7559 ms)
+sandbox: plan applied (3 resource change(s))
+sandbox: seeds loaded: bucket.uploads
+sandbox: backend on http://127.0.0.1:62477 (started in 4667 ms)
+sandbox: test run 170387965e3b removed (backend, engine and local servers stopped; run folder deleted)
+sandbox: run finished in 23.8s
+```
+
+```text title="Output: stdout (excerpt)"
+Suite: write
+  [✔] create the fixed task (66ms)
+  [✔] only the fixed task is listed (45ms)
+
+Tests: 2 passed, 0 failed
+```
+
+Progress lines start with `sandbox:` and go to stderr; test results go to
+stdout, as for `axiom test` without `--sandbox`.
+
+| Argument or option | Meaning |
+| --- | --- |
+| `[FILE]` | The backend source. Defaults to `axiom.acore`. |
+| `--sandbox` | Run against a sandbox started for this run. The backend must import an infrastructure project. |
+| `--env <NAME>` | The emulated environment. Defaults to the single emulated environment. Needs `--sandbox`. |
+| `--isolate <MODE>` | `run` (default): one sandbox for the whole run. `suite`: reset the sandbox before every suite after the first. Needs `--sandbox`. |
+| `--tag <TAG>` | Only suites with this tag. |
+| `--variant <NAME>` | The contract variant used to resolve route references. |
+
+## Base URLs
+
+In a sandbox run, every suite tests the backend the run started:
+
+| Suite `baseUrl` | In a sandbox run |
+| --- | --- |
+| Not set | Replaced with the started backend's address. |
+| A loopback address (`localhost`, `127.0.0.1`, `[::1]`) | Replaced with the started backend's address. |
+| Any other host | The run is refused before anything starts. |
+
+```text title="Output"
+axiom test: AXINFRA_TEST_REMOTE_SUITE: a sandbox run tests the local backend only: suite baseUrl is not a loopback address: staging (https://staging.example.com)
+axiom test: the sandbox could not be prepared; no test ran against it
+```
+
+Use `--tag` to leave suites for remote hosts out of a sandbox run.
+
+## Isolation
+
+Each run is isolated from every other run and from your own sandbox:
+
+- It copies the backend, the infrastructure project and the projects their
+  manifests name into its own folder,
+  `<infra>/.axiom/infrastructure/sandbox/.test/<run id>/`, leaving out
+  `.axiom`, `.git`, `node_modules` and `target` folders. Every state file,
+  generated file and local database the run creates lands there.
+- The emulator runs in memory on a free loopback port and stops with the run.
+- The backend starts on a free loopback port.
+- A `sqlDatabase` on the [`local` provider](/infrastructure/local-development)
+  gets a database server of its own inside the run folder.
+
+Two runs in the same project, even at the same time, share no port, folder,
+state file or database. Your own `axiom infra sandbox` for the environment is
+not touched.
+
+A copy over 20,000 files or 512 MiB is refused: move build output or data
+dumps out of the projects, or into one of the skipped folders.
+
+### Reset between suites
+
+By default all suites of a run share one sandbox, so data a suite writes is
+visible to the next. `--isolate suite` gives every suite a clean start: before
+each suite after the first, the run wipes the emulator's data, applies the
+plan again, loads the seeds again and restarts the backend.
+
+```bash title="Terminal: backend/"
+axiom test main.acore --sandbox --isolate suite
+```
+
+```text title="Output: stderr (excerpt)"
+sandbox: sandbox reset: engine wiped, plan applied again in 5339 ms
+sandbox: backend on http://127.0.0.1:63043 (started in 3447 ms)
+sandbox: sandbox reset and backend restarted before suite `fresh` in 8912 ms
+```
+
+A reset adds several seconds per suite, most of it the backend restarting and
+its local database being created again. Use it for suites that must not see
+each other's data.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every check passed, or no suite matched `--tag`. |
+| `1` | A check failed, or the test configuration could not be read. |
+| `2` | The sandbox could not be prepared, so no test ran against it. |
+| `130` | Interrupted with Ctrl-C or terminated. |
+
+The sandbox is removed in every case. Exit code 2 lets CI tell a broken
+environment from a failing test. These problems give exit code 2:
+
+| Problem | Code |
+| --- | --- |
+| The backend imports no infrastructure project | `AXINFRA_TEST_NO_INFRASTRUCTURE` |
+| The environment is live | `AIN112` |
+| A resource the sandbox cannot run, such as a cache | `AXINFRA_SANDBOX_CLASS` |
+| The environment uses Google Cloud | `AXINFRA_ENGINE_PLATFORM` |
+| A suite's `baseUrl` is not a loopback address | `AXINFRA_TEST_REMOTE_SUITE` |
+| The emulator, the apply or a seed failed | The emulator's, apply's or seed's own code |
+| The backend exited, or did not listen within 180 seconds | `AXINFRA_TEST_BACKEND` |
+
+```text title="Output"
+axiom test: AXINFRA_SANDBOX_CLASS: cache.sessions (cache on aws) cannot run in a sandbox: it needs Docker, which the sandbox does not run; pin the resource to a live environment (sandbox class: unsupported)
+axiom test: the sandbox could not be prepared; no test ran against it
+```
+
+The resource classes are checked before any emulator starts, so this
+refusal is immediate. For `AXINFRA_TEST_BACKEND`, the end of the backend's log
+is printed with the error.
+
+## Interrupted runs
+
+Ctrl-C prints `axiom test: interrupted; removing the sandbox`, stops the
+backend, the emulator and any local database server, and deletes the run
+folder. If the CLI itself is killed, for example with `kill -9`, the run
+folder stays behind; the next `axiom test --sandbox` in the project removes
+it first:
+
+```text title="Output: stderr"
+sandbox: removed 1 test run(s) left by a run that did not finish
+```
+
+If teardown cannot remove something, the run prints a warning naming it, and
+the next run sweeps it.
+
+## Run in CI
+
+`axiom test --sandbox` needs no Docker and no cloud credentials. On Linux
+x86-64 or arm64 the CLI installs the pinned emulator build on first use,
+about 345 MB. A backend with a local `sqlDatabase` also needs PostgreSQL 17
+server tools on the runner.
+
+```yaml title=".github/workflows/sandbox-test.yml"
+name: Sandbox tests
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  sandbox-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - run: echo "AXIOM_INFRA_ENGINE_DIR=$RUNNER_TEMP/engines" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      # Install the Axiom CLI here, and PostgreSQL 17 if the backend uses a local sqlDatabase.
+      - name: Run the suites on a sandbox
+        working-directory: backend
+        run: axiom test main.acore --sandbox --isolate suite
+```
+
+- Set `AXIOM_INFRA_ENGINE_DIR` to a folder the runner can write, as above, or
+  cache it between jobs to skip the download.
+- Give the backend the `APP_` values it needs as job environment variables,
+  with development values only.
+- One test emulator uses roughly 130 MiB of memory.
+
+## Related
+
+- [Contract tests](/testing/contracts)
+- [Sandbox](/infrastructure/sandbox)
+- [Seed data](/infrastructure/seeds)
+- [Local development](/infrastructure/local-development)

@@ -139,6 +139,14 @@ pub enum InfraAction {
         /// Re-read every resource from the cloud before comparing.
         #[arg(long)]
         refresh: bool,
+        /// Add what the change breaks for the project's consumers (backends,
+        /// frontends), compared with the last build of the project.
+        #[arg(long)]
+        impact: bool,
+        /// Compare with this old side instead of the last build (a project
+        /// folder, a .axiom package, a .plan.json plan or `git:<rev>`); implies --impact.
+        #[arg(long, value_name = "OLD")]
+        impact_from: Option<String>,
     },
     /// Create, update and delete resources so the environment matches the project (Experimental).
     ///
@@ -189,6 +197,13 @@ pub enum InfraAction {
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
     },
+    /// Show what a change to the project breaks for its consumers.
+    ///
+    /// Compares an old side (--from) with a new one (--to, default: the
+    /// project now) and lists each backend, frontend and importing project
+    /// that would fail, with the code it would raise. Offline; writes
+    /// nothing unless --out or --relink is given.
+    Impact(super::infra_impact::ImpactArgs),
     /// Run the local sandbox of an emulated environment (Experimental).
     ///
     /// The sandbox is a local emulator, installed on first use and verified
@@ -246,6 +261,10 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         InfraAction::Sandbox { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_sandbox::run(&start, action, args.json).await
+        }
+        InfraAction::Impact(impact) => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_impact::run(&start, impact, args.json).await
         }
         _ => execute(args),
     };
@@ -323,7 +342,8 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
         | InfraAction::Status { .. }
-        | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
+        | InfraAction::Sandbox { .. }
+        | InfraAction::Impact(_) => bail!("internal: the engine commands run through `handle`"),
     }
 }
 
@@ -331,7 +351,13 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
 fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_> {
     use super::infra_engine::EngineCommand;
     match action {
-        InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
+        InfraAction::Plan { env, out, refresh, impact, impact_from } => EngineCommand::Plan {
+            env: env.as_deref(),
+            out: out.as_deref(),
+            refresh: *refresh,
+            impact: *impact || impact_from.is_some(),
+            impact_from: impact_from.as_deref(),
+        },
         InfraAction::Apply { env, plan, allow } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow },
         InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
         InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
@@ -345,7 +371,8 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Link { .. }
         | InfraAction::Lock
         | InfraAction::Import(_)
-        | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),
+        | InfraAction::Sandbox { .. }
+        | InfraAction::Impact(_) => unreachable!("not an engine command"),
     }
 }
 

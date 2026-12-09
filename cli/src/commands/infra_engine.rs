@@ -245,7 +245,7 @@ impl AllowFlags {
 
 /// One engine command.
 pub enum EngineCommand<'a> {
-    Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool },
+    Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool, impact: bool, impact_from: Option<&'a str> },
     Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags },
     Drift { env: Option<&'a str> },
     Destroy { env: Option<&'a str>, allow: AllowFlags },
@@ -276,9 +276,10 @@ pub async fn run(start: &Path, command: EngineCommand<'_>, as_json: bool) -> Res
 async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
     let project = Project::load(start)?;
     match command {
-        EngineCommand::Plan { env, out, refresh } => {
+        EngineCommand::Plan { env, out, refresh, impact, impact_from } => {
             let env = project.environment(env)?;
-            cmd_plan(&project, &env, out, refresh).await
+            let impact = impact.then_some(impact_from);
+            cmd_plan(&project, &env, out, refresh, impact).await
         }
         EngineCommand::Apply { env, plan, allow } => {
             let env = project.environment(env)?;
@@ -394,6 +395,7 @@ impl Project {
             Some(rs) => LinkInputs {
                 authority: Some(rs.iter().map(WorkloadAuthority::from_link).collect()),
                 derived: Some(rs.iter().map(WorkloadDerived::from_link).collect()),
+                records: rs,
             },
             None => LinkInputs::default(),
         })
@@ -405,6 +407,8 @@ impl Project {
 pub(super) struct LinkInputs {
     pub(super) authority: Option<Vec<WorkloadAuthority>>,
     pub(super) derived: Option<Vec<WorkloadDerived>>,
+    /// The plan-mode link records themselves (for `plan --impact`).
+    pub(super) records: Vec<axiom_lib::infrastructure::link::LinkRecord>,
 }
 
 // ---------------------------------------------------------------------------
@@ -616,6 +620,18 @@ fn change_human(c: &ChangeSet, sha: &str) -> String {
 }
 
 pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
+    Ok(compute_with_records(p, env, target, imports, destroy, refresh).await?.0)
+}
+
+/// [`compute`], also returning the plan-mode link records it used.
+async fn compute_with_records(
+    p: &Project,
+    env: &str,
+    target: &Target,
+    imports: &[ImportedOutputs],
+    destroy: bool,
+    refresh: bool,
+) -> std::result::Result<(Planned, Vec<axiom_lib::infrastructure::link::LinkRecord>), Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
@@ -628,16 +644,29 @@ pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[
     req.imports = imports.to_vec();
     req.authority = inputs.authority;
     req.derived = inputs.derived;
-    Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
+    Ok((plan(&req, target, &mut InstanceIdGenerator::os()).await?, inputs.records))
 }
 
-async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> Res {
+/// `impact`: `None` without `--impact`; `Some(from)` with it, where `from`
+/// is `--impact-from` (default: the last build).
+async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, impact: Option<Option<&str>>) -> Res {
+    // The old side is read first: the plan's link step rebuilds the project.
+    let before = match impact {
+        Some(from) => Some(super::infra_impact::plan_before(p.root(), &p.infra.contract, from).map_err(Fail::cli)?),
+        None => None,
+    };
     let (target, _run) = target(p, env).await?;
     let imports = p.imports(env)?;
-    let planned = compute(p, env, &target, &imports, false, refresh).await?;
+    let (planned, records) = compute_with_records(p, env, &target, &imports, false, refresh).await?;
     let sha = planned.change_sha256.to_hex();
     let mut j = change_json(&planned.change_set, &sha, &planned.notes);
     let mut human = change_human(&planned.change_set, &sha);
+    if let Some(before) = &before {
+        let (section, text) =
+            super::infra_impact::plan_section(p.root(), env, before, &p.infra.contract, p.plan(), &records).map_err(Fail::cli)?;
+        j["impact"] = section;
+        human.push_str(&text);
+    }
     if let Some(path) = out {
         let bytes = planned.change_set.to_canonical_bytes()?;
         write_private(path, &bytes)?;
@@ -1399,7 +1428,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
         for command in [
-            EngineCommand::Plan { env: Some("production"), out: None, refresh: false },
+            EngineCommand::Plan { env: Some("production"), out: None, refresh: false, impact: false, impact_from: None },
             EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() },
             EngineCommand::Drift { env: Some("production") },
             EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
@@ -1417,7 +1446,7 @@ mod tests {
     async fn plan_without_a_sandbox_names_the_sandbox() {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false }).await.err().expect("no sandbox");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, impact: false, impact_from: None }).await.err().expect("no sandbox");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_NOT_READY", "{}", fail.message);
     }
 
@@ -1445,7 +1474,7 @@ mod tests {
         for source in [AWS_DB, LOCAL_DB] {
             let dir = tempfile::tempdir().unwrap();
             db_project(dir.path(), source);
-            let done = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false })
+            let done = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, impact: false, impact_from: None })
                 .await
                 .unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
             let actions = done.json["actions"].as_array().unwrap();
@@ -1503,7 +1532,7 @@ mod tests {
             assert!(outputs.contains("databaseName") && outputs.contains("127.0.0.1"), "{outputs}");
             let drift = dispatch(&root, EngineCommand::Drift { env: Some(env) }).await.unwrap_or_else(fail);
             assert_eq!(drift.exit, exit::OK, "{}", drift.json);
-            let again = dispatch(&root, EngineCommand::Plan { env: Some(env), out: None, refresh: false }).await.unwrap_or_else(fail);
+            let again = dispatch(&root, EngineCommand::Plan { env: Some(env), out: None, refresh: false, impact: false, impact_from: None }).await.unwrap_or_else(fail);
             assert_eq!(again.json["actions"].as_array().map(|a| a.iter().filter(|x| x["action"] != "noop").count()), Some(0), "{}", again.json);
             let gone = dispatch(&root, EngineCommand::Destroy { env: Some(env), allow: AllowFlags::default() }).await.unwrap_or_else(fail);
             assert_eq!(gone.json["complete"], true, "{}", gone.json);

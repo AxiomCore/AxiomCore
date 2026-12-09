@@ -5,6 +5,16 @@ use std::path::PathBuf;
 /// Run the same deterministic security analyzer used by `axiom build` without
 /// writing an artifact. This is intentionally useful in local review and CI.
 pub async fn handle_check(file: PathBuf, json: bool, fail_on_warning: bool) -> Result<()> {
+    // An infrastructure project (its folder or a file inside it) is checked
+    // with the infrastructure rules (`AXSEC-2xx`), compiled offline.
+    // With the default argument and no `axiom.acore`, the current folder's
+    // infrastructure project is checked.
+    let default_missing = file == std::path::Path::new("axiom.acore") && !file.exists();
+    let probe = if default_missing { PathBuf::from(".") } else { file.clone() };
+    if let Some(root) = super::infra_security::infrastructure_root(&probe) {
+        let target = if probe.is_dir() { root } else { probe };
+        return super::infra_security::check(&target, json, fail_on_warning);
+    }
     let config = evaluate_acore_config(&file.to_string_lossy(), None)?;
     config.validate_security()?;
     let report = match config.compile_security_manifest()? {

@@ -26,7 +26,7 @@ use infra_engine::apply::Outcome;
 use infra_engine::target::{ownership, row_attributes, row_identity};
 use infra_engine::{
     apply, decide, drift, plan, ApplyRequest, ApprovalDecision, ApprovalInput, EnvContext, LocalStateStore, PlanRequest, Planned,
-    ProviderBinding, RunKind, StateStore, Target, WorkloadAuthority,
+    ProviderBinding, RunKind, StateStore, Target, WorkloadAuthority, WorkloadDerived, DriftFinding,
 };
 use infra_model::change::{ChangeSet, RiskClass};
 use infra_model::codec::{Document, Timestamp};
@@ -149,32 +149,7 @@ impl From<infra_engine::EngineError> for Fail {
 
 impl From<infra_sandbox::Error> for Fail {
     fn from(e: infra_sandbox::Error) -> Self {
-        let message = sandbox_message(e.code, &e.message);
-        Fail::new(e.code, message)
-    }
-}
-
-/// The engine crate's message with recovery advice this CLI can follow: it
-/// has no Docker opt-in, no `--reinstall` flag and no `infra engines`
-/// command, so those hints become the steps that work.
-pub(super) fn sandbox_message(code: &str, message: &str) -> String {
-    match code {
-        "AXINFRA_SANDBOX_CLASS" => message.replace(
-            "it needs Docker; opt Docker in for this sandbox, or pin the resource to a live environment",
-            "it needs Docker, which the sandbox does not run; pin the resource to a live environment",
-        ),
-        "AXINFRA_ENGINE_QUARANTINED" => {
-            let list = infra_sandbox::install::engine_root()
-                .map(|r| r.join("quarantine.json").display().to_string())
-                .unwrap_or_else(|_| "quarantine.json in the engine folder".to_owned());
-            message
-                .replace("Use a CLI whose pin differs, or lift it with `axiom infra engines unquarantine`", "Use a CLI whose pin differs")
-                .replace("Retry with `--reinstall`", &format!("Remove its entry from {list}, then run `axiom infra sandbox up` again to reinstall it"))
-        }
-        "AXINFRA_ENGINE_CHANGED" => {
-            message.replace("remove it or run with --reinstall", "remove that folder, then run `axiom infra sandbox up` again to reinstall it")
-        }
-        _ => message.to_owned(),
+        Fail::new(e.code, e.message)
     }
 }
 
@@ -408,12 +383,28 @@ impl Project {
         Ok(out)
     }
 
-    /// Requested authority of every declared workload, from the link step in
-    /// plan mode. `None` when the project declares no workload.
-    async fn authority(&self, env: &str) -> std::result::Result<Option<Vec<WorkloadAuthority>>, Fail> {
+    /// What the link step in plan mode gives the engine for every declared
+    /// workload: its requested authority (cloud grants from the link record,
+    /// never from `deployment.json`, whose grants keep the backend's own
+    /// operation names) and its derived inputs (schedules and the delivery
+    /// record store, IF6 E6-9). `None` when the project declares no workload.
+    pub(super) async fn link_inputs(&self, env: &str) -> std::result::Result<LinkInputs, Fail> {
         let records = infra_link::plan_mode_records(&self.infra, env, None).await.map_err(Fail::cli)?;
-        Ok(records.map(|rs| rs.iter().map(WorkloadAuthority::from_link).collect()))
+        Ok(match records {
+            Some(rs) => LinkInputs {
+                authority: Some(rs.iter().map(WorkloadAuthority::from_link).collect()),
+                derived: Some(rs.iter().map(WorkloadDerived::from_link).collect()),
+            },
+            None => LinkInputs::default(),
+        })
     }
+}
+
+/// The plan-mode link step's inputs to plan, apply and drift.
+#[derive(Default)]
+pub(super) struct LinkInputs {
+    pub(super) authority: Option<Vec<WorkloadAuthority>>,
+    pub(super) derived: Option<Vec<WorkloadDerived>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -629,13 +620,14 @@ pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
     let state = p.state(&cx, &store)?;
-    let authority = if destroy { None } else { p.authority(env).await? };
+    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let mut req = PlanRequest::new(plan_doc, env, &state, now()?);
     req.destroy = destroy;
     req.refresh = refresh;
     req.cli = CLI_VERSION.into();
     req.imports = imports.to_vec();
-    req.authority = authority;
+    req.authority = inputs.authority;
+    req.derived = inputs.derived;
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
 
@@ -726,6 +718,9 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     let mut req = ApplyRequest::new(plan_doc, &change, &approved, &store);
     req.holder = format!("axiom pid {}", std::process::id());
     req.imports = imports.clone();
+    // The derived inputs the change set was planned with (schedules); a
+    // destroy derives nothing.
+    req.derived = if destroy { None } else { p.link_inputs(env).await?.derived };
     let summary = match apply(&req, &target).await {
         Ok(s) => s,
         Err(e) => {
@@ -847,6 +842,11 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
                     return Err(Fail::new(f.code, message).exit(exit).data(base));
                 }
             }
+            // Outputs were written from state before the seeds: pin each
+            // secret's current (seeded) version for the link step.
+            if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, r.record.endpoint(), &r.record.region, &r.deployer).await {
+                base["secretVersionsError"] = json!(f.message);
+            }
         }
     }
     Ok(Done::ok(base, human))
@@ -873,6 +873,91 @@ fn apply_event(p: &Project, env: &str, change: &ChangeSet, sha: &str, failed: Op
             super::infra_sandbox::record(p.root(), env, EventKind::Apply, summary, Some(sha));
         }
     }
+}
+
+/// The value of every generated `INFRA_` variable of a delivery v2
+/// `delivery.json` (IF6 CLI6, `LinkOutput.delivery_values`), for `axiom
+/// run` against a sandbox. Queue URLs, topics, subscriptions, the record
+/// store, notifying buckets and the scheduler's signer come from the
+/// environment's state rows (attributes, native ids and members, as the
+/// drivers recorded them); region and endpoint from the running sandbox.
+/// Values are never printed. A value with no source is an `AIN311` error.
+pub(crate) async fn delivery_env(
+    infra: &InfraProject,
+    env: &str,
+    values: &BTreeMap<String, axiom_lib::infrastructure::link::DeliveryValue>,
+) -> Result<Vec<(String, String)>> {
+    use axiom_lib::infrastructure::link::DeliveryValue as V;
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cli = |f: Fail| anyhow::anyhow!("{}: {}", f.code, f.message);
+    let cx = EnvContext::new(&infra.plan, env, None).map_err(|e| cli(e.into()))?;
+    let store = LocalStateStore::new(infra.root.join(".axiom/infrastructure/state")).map_err(|e| cli(e.into()))?;
+    let state = store.read(&cx.env_key).map_err(|e| cli(e.into()))?;
+    let aws = infra.plan.providers.iter().any(|p| p.kind == ProviderKind::Aws);
+    let sandbox = if aws {
+        let place = super::infra_sandbox::Place { root: infra.root.clone(), env: env.to_owned() };
+        Some(super::infra_sandbox::running_at(&place).await.map_err(cli)?.0)
+    } else {
+        None
+    };
+    let row = |id: &str| state.as_ref().and_then(|s| s.row(id));
+    let attr = |id: &str, name: &str| {
+        row(id).and_then(|r| r.attributes.iter().find(|a| a.name == name)).and_then(|a| match &a.value {
+            infra_model::value::TypedValue::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        })
+    };
+    let native = |id: &str, name: &str| row(id).and_then(|r| r.native_ids.get(name)).filter(|v| !v.is_empty()).cloned();
+    let mut out = Vec::new();
+    let mut absent = Vec::new();
+    for (name, value) in values {
+        let found = match value {
+            V::Region => sandbox.as_ref().map(|r| r.region.clone()),
+            V::Endpoint => match &sandbox {
+                Some(r) => Some(r.endpoint.clone()),
+                None => std::env::var(GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()),
+            },
+            V::QueueUrl { queue } => attr(queue, "url").or_else(|| native(queue, "url")),
+            // The driver's own dead-letter queue `<name>-dlq` beside the queue.
+            V::DeadLetterUrl { queue } => attr(queue, "url").or_else(|| native(queue, "url")).and_then(|url| {
+                let r = row(queue)?;
+                let fifo = r.physical_name.ends_with(".fifo");
+                let (base, _) = url.rsplit_once('/')?;
+                Some(format!("{base}/{}", infra_aws::kinds::queue::dlq_name(&r.physical_name, fifo)))
+            }),
+            V::Topic { queue } => native(queue, "topic"),
+            V::Subscription { queue, from: None } => native(queue, "subscription"),
+            V::Subscription { queue, from: Some(sub) } => row(queue).and_then(|r| {
+                r.members
+                    .iter()
+                    .find(|m| m.role == infra_model::state::MemberRole::FanOutSubscription && m.source.as_deref() == Some(sub.as_str()))
+                    .map(|m| m.native_name.clone())
+            }),
+            V::DeadLetterTopic { queue } => native(queue, "deadLetterTopic"),
+            V::DeadLetterSubscription { queue } => native(queue, "deadLetterSubscription"),
+            // AWS: the DynamoDB table name; GCP: the database path.
+            V::Records { collection } => match row(collection).map(|r| r.provider_kind) {
+                Some(ProviderKind::Gcp) => native(collection, "name"),
+                _ => attr(collection, "name"),
+            },
+            V::BucketName { bucket } => attr(bucket, "name").or_else(|| row(bucket).map(|r| r.physical_name.clone())),
+            V::SchedulerServiceAccount { scheduler } => attr(scheduler, "serviceAccount"),
+        };
+        match found {
+            Some(v) => out.push((name.clone(), v)),
+            None => absent.push(name.clone()),
+        }
+    }
+    if !absent.is_empty() {
+        anyhow::bail!(
+            "AIN311: the state of {env} provides no value for {}; run `axiom infra apply --env {env}` in {} to apply the environment",
+            absent.join(", "),
+            infra.root.display()
+        );
+    }
+    Ok(out)
 }
 
 /// Write `outputs.json` after a complete apply (removed after a destroy
@@ -987,16 +1072,26 @@ async fn cmd_drift(p: &Project, env: &str) -> Res {
     let Some(state) = store.read(&cx.env_key)? else {
         return Ok(Done::ok(json!({"environment": env, "entries": [], "rows": 0, "note": "no state yet"}), format!("No state for `{env}`; nothing to compare")));
     };
+    // Derived rows (schedules, delivery record stores) are compared like
+    // declared ones.
+    let derived = p.link_inputs(env).await?.derived;
+    let cx = cx.with_derived(derived.as_deref(), &state)?;
     let report = drift(&cx, &state, &target, 1).await?;
     let entries: Vec<Value> = report
         .entries
         .iter()
-        .map(|e| json!({"resource": e.resource, "action": e.action.as_str(), "finding": format!("{:?}", e.finding)}))
+        .map(|e| {
+            let mut j = json!({"resource": e.resource, "action": e.action.as_str(), "finding": format!("{:?}", e.finding)});
+            if let DriftFinding::MembersChanged { members, .. } = &e.finding {
+                j["members"] = json!(members);
+            }
+            j
+        })
         .collect();
     let human = if report.entries.is_empty() {
         format!("No drift in `{env}` ({} rows read)", state.resources.len())
     } else {
-        report.entries.iter().map(|e| format!("  {} {:?} → {}", e.resource, e.finding, e.action.as_str())).collect::<Vec<_>>().join("\n")
+        report.entries.iter().map(|e| format!("  {} {} → {}", e.resource, finding_text(&e.finding), e.action.as_str())).collect::<Vec<_>>().join("\n")
     };
     let code = match report.exit_code {
         0 => exit::OK,
@@ -1010,6 +1105,23 @@ async fn cmd_drift(p: &Project, env: &str) -> Res {
                      "error": report.error().map(|e| json!({"code": e.code, "message": e.message}))}),
         human,
     })
+}
+
+/// One drift finding in words, for the human output.
+fn finding_text(f: &DriftFinding) -> String {
+    match f {
+        DriftFinding::Changed { changed } => format!("changed ({})", changed.join(", ")),
+        DriftFinding::MembersChanged { changed, members } if changed.is_empty() => format!("members changed ({})", members.join(", ")),
+        DriftFinding::MembersChanged { changed, members } => {
+            format!("changed ({}); members changed ({})", changed.join(", "), members.join(", "))
+        }
+        DriftFinding::Missing => "missing".into(),
+        DriftFinding::Unowned => "no longer owned by this project".into(),
+        DriftFinding::Interrupted { status } => format!("interrupted ({status:?})"),
+        DriftFinding::Failed => "the last apply failed".into(),
+        DriftFinding::ReadOnlyChanged { changed } => format!("Terraform-owned, differs ({})", changed.join(", ")),
+        DriftFinding::ReadOnlyMissing => "Terraform-owned, not found".into(),
+    }
 }
 
 fn cmd_outputs(p: &Project, env: &str) -> Res {
@@ -1353,19 +1465,6 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(dir.join("database")).unwrap();
-    }
-
-    /// Engine messages that advise steps this CLI lacks are rewritten.
-    #[test]
-    fn sandbox_messages_advise_only_real_steps() {
-        let class = sandbox_message("AXINFRA_SANDBOX_CLASS", "cache.s (cache on aws) cannot run in a sandbox: it needs Docker; opt Docker in for this sandbox, or pin the resource to a live environment");
-        assert_eq!(class, "cache.s (cache on aws) cannot run in a sandbox: it needs Docker, which the sandbox does not run; pin the resource to a live environment");
-        let q = sandbox_message("AXINFRA_ENGINE_QUARANTINED", "aws-emulator@2.6.0 is quarantined (integrity, t). Retry with `--reinstall`");
-        assert!(q.contains("quarantine.json, then run `axiom infra sandbox up` again to reinstall it") && !q.contains("--reinstall"), "{q}");
-        let op = sandbox_message("AXINFRA_ENGINE_QUARANTINED", "x@1 is quarantined (operator, t). Use a CLI whose pin differs, or lift it with `axiom infra engines unquarantine`");
-        assert!(op.ends_with("Use a CLI whose pin differs") && !op.contains("engines"), "{op}");
-        let changed = sandbox_message("AXINFRA_ENGINE_CHANGED", "/e/aws-emulator/2.6.0 exists with different bytes or no valid receipt; remove it or run with --reinstall");
-        assert_eq!(changed, "/e/aws-emulator/2.6.0 exists with different bytes or no valid receipt; remove that folder, then run `axiom infra sandbox up` again to reinstall it");
     }
 
     fn fail(f: Fail) -> Done {

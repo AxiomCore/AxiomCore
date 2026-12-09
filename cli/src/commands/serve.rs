@@ -136,6 +136,24 @@ pub(super) fn load_host_with_resolver(
     delivery: Option<&std::path::Path>,
     secrets: Option<Arc<axiom_server::secret_runtime::RuntimeSecrets>>,
 ) -> Result<Arc<ActionHost>> {
+    load_host_delivery(contract, plan, deployment, bindings, delivery, secrets, false)
+}
+
+/// As [`load_host_with_resolver`]; with `delivery_from_env`, `delivery.json`
+/// resolves its references from the process environment even when a secret
+/// profile serves the bindings. `axiom run` against a sandbox sets those
+/// values itself (the `INFRA_` delivery values from state, the delivery
+/// credentials the link names), and the generated profile lists only the
+/// deployment's references.
+pub(super) fn load_host_delivery(
+    contract: &std::path::Path,
+    plan: &std::path::Path,
+    deployment: &std::path::Path,
+    bindings: Option<&std::path::Path>,
+    delivery: Option<&std::path::Path>,
+    secrets: Option<Arc<axiom_server::secret_runtime::RuntimeSecrets>>,
+    delivery_from_env: bool,
+) -> Result<Arc<ActionHost>> {
     let contract: AxiomFile = axiom_server::serve::read_json(contract, 16_777_216)?;
     let plan: ServerPlan = axiom_server::serve::read_json(plan, 16_777_216)?;
     plan.validate(&contract)?;
@@ -150,8 +168,8 @@ pub(super) fn load_host_with_resolver(
     )?;
     let delivery_resolver: Arc<dyn axiom_server::providers::ConfigurationResolver + Send + Sync> =
         match &secrets {
-            Some(value) => value.clone(),
-            None => Arc::new(|key: &str| std::env::var(key).ok()),
+            Some(value) if !delivery_from_env => value.clone(),
+            _ => Arc::new(|key: &str| std::env::var(key).ok()),
         };
     attach_delivery_with_resolver(&contract, &plan, &mut registry, delivery, delivery_resolver)?;
     let host = Arc::new(ActionHost::configured(
@@ -182,6 +200,63 @@ pub(super) fn attach_delivery(
         Arc::new(|key: &str| std::env::var(key).ok()),
     )
 }
+/// `axiom run` with a delivery v2 `delivery.json` (cloud queues, IF6 CLI6):
+/// an in-process delivery worker beside the server, as `axiom server
+/// worker` runs one. It ticks the backend's schedules (an in-process
+/// scheduler; a cloud scheduler's ticks arrive on the queue) and runs one
+/// attempt at a time. `None` for a v1 (Redis) file, which keeps its
+/// separate `axiom server worker`. Build it on a blocking thread: cloud
+/// cores create blocking HTTP clients.
+pub(super) fn delivery_worker_v2(
+    contract: &std::path::Path,
+    plan: &std::path::Path,
+    deployment: &std::path::Path,
+    delivery: &std::path::Path,
+    secrets: Option<Arc<axiom_server::secret_runtime::RuntimeSecrets>>,
+) -> Result<Option<Arc<axiom_server::delivery::DeliveryWorker>>> {
+    let bytes = axiom_server::serve::read(delivery, 1_048_576)?;
+    let config = axiom_server::delivery::DeliveryDeploymentV2::from_json(std::str::from_utf8(&bytes)?)?;
+    if config.format != axiom_server::delivery::DELIVERY_FORMAT_V2 {
+        return Ok(None);
+    }
+    let contract: AxiomFile = axiom_server::serve::read_json(contract, 16_777_216)?;
+    let plan: ServerPlan = axiom_server::serve::read_json(plan, 16_777_216)?;
+    let deployment: axiom_lib::backend::Deployment = axiom_server::serve::read_json(deployment, 16_777_216)?;
+    let legacy = |key: &str| std::env::var(key).ok();
+    let resolver: &dyn axiom_server::providers::ConfigurationResolver =
+        secrets.as_deref().map(|value| value as &dyn axiom_server::providers::ConfigurationResolver).unwrap_or(&legacy);
+    let registry = axiom_server::serve::registry_from_file_with_resolver(&contract, &plan, None, resolver)?;
+    // As the server's controller (`load_host_delivery`): delivery
+    // references resolve from the process environment `axiom run` set.
+    let delivery_resolver: Arc<dyn axiom_server::providers::ConfigurationResolver + Send + Sync> =
+        Arc::new(|key: &str| std::env::var(key).ok());
+    let controller = axiom_server::delivery::DeliveryController::connect(contract, plan, config, delivery_resolver)?;
+    Ok(Some(Arc::new(axiom_server::delivery::DeliveryWorker::new(controller, deployment, registry)?)))
+}
+
+/// Run a delivery worker until it drains: tick schedules, run one attempt,
+/// wait `poll` when the queue is empty. A provider outage is reported and
+/// retried, never fatal. Blocking; run it on a blocking thread.
+pub(super) fn run_delivery_worker(worker: &axiom_server::delivery::DeliveryWorker, poll: std::time::Duration) {
+    loop {
+        if let Err(e) = worker.tick_schedules() {
+            if e.code == "draining" {
+                break;
+            }
+            eprintln!("delivery worker: schedules: {}", e.code);
+        }
+        match worker.run_one() {
+            Ok(Some(_)) => {}
+            Ok(None) => std::thread::sleep(poll),
+            Err(e) if e.code == "draining" => break,
+            Err(e) => {
+                eprintln!("delivery worker: {}", e.code);
+                std::thread::sleep(poll);
+            }
+        }
+    }
+}
+
 pub(super) fn attach_delivery_with_resolver(
     contract: &AxiomFile,
     plan: &ServerPlan,
@@ -192,7 +267,7 @@ pub(super) fn attach_delivery_with_resolver(
     if let Some(path) = path {
         let bytes = axiom_server::serve::read(path, 1_048_576)?;
         let config =
-            axiom_server::delivery::DeliveryDeployment::from_json(std::str::from_utf8(&bytes)?)?;
+            axiom_server::delivery::DeliveryDeploymentV2::from_json(std::str::from_utf8(&bytes)?)?;
         let controller = axiom_server::delivery::DeliveryController::connect(
             contract.clone(),
             plan.clone(),

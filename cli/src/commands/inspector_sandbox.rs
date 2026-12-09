@@ -29,7 +29,7 @@ use axum::{
     Json, Router,
 };
 use infra_engine::{LocalStateStore, StateStore};
-use infra_sandbox::config::{Mode as SandboxMode, SandboxPaths};
+use infra_sandbox::config::Mode as SandboxMode;
 use infra_sandbox::engine::ProviderKind as SbProvider;
 use infra_sandbox::supervisor::{EngineRecord, EngineStatus, Supervisor};
 use infra_sandbox::{classes, events};
@@ -143,7 +143,7 @@ pub(super) fn summary(workspace: &Path) -> Value {
         Ok(None) => return json!({"infrastructure": null, "message": "This application imports no infrastructure", "environments": []}),
         Err(e) => return json!({"infrastructure": null, "message": e, "environments": []}),
     };
-    let base = root.join(".axiom/infrastructure/sandbox");
+    let base = root.join(super::infra_sandbox::SANDBOX_DIR);
     let mut names: Vec<String> = std::fs::read_dir(&base)
         .map(|rd| {
             rd.flatten()
@@ -175,7 +175,7 @@ fn liveness(record: &EngineRecord) -> (&'static str, Option<String>) {
 }
 
 fn environment(root: &Path, env: &str) -> Value {
-    let paths = SandboxPaths::for_environment(root, env);
+    let paths = super::infra_sandbox::sandbox_paths(root, env);
     let supervisor = Supervisor::new(paths.clone(), root, env, SandboxMode::Local, eng::CLI_VERSION);
     let (status, engines, state_error) = match supervisor.read_state() {
         Ok(Some(s)) => {
@@ -351,7 +351,7 @@ mod tests {
     fn infra_fixture(dir: &Path) -> PathBuf {
         let root = dir.join("infra");
         write(&root.join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n");
-        let paths = SandboxPaths::for_environment(&root, "sandbox");
+        let paths = super::super::infra_sandbox::sandbox_paths(&root, "sandbox");
         write(
             &paths.fidelity(),
             &json!({
@@ -370,7 +370,7 @@ mod tests {
         events::append(&paths, &SandboxEvent::new("sandbox", EventKind::Up, EventActor::Cli, "engine started")).unwrap();
         events::append(&paths, &SandboxEvent::new("sandbox", EventKind::Apply, EventActor::Watch, "created queue.jobs").with_change("ab12")).unwrap();
         // A test run directory is not an environment.
-        std::fs::create_dir_all(root.join(".axiom/infrastructure/sandbox/.test/abc")).unwrap();
+        std::fs::create_dir_all(root.join(".axiom/infrastructure/.sandbox/.test/abc")).unwrap();
         root
     }
 
@@ -412,7 +412,7 @@ mod tests {
     fn events_are_capped_at_fifty() {
         let dir = tempfile::tempdir().unwrap();
         let root = infra_fixture(dir.path());
-        let paths = SandboxPaths::for_environment(&root, "sandbox");
+        let paths = super::super::infra_sandbox::sandbox_paths(&root, "sandbox");
         for i in 0..70 {
             events::append(&paths, &SandboxEvent::new("sandbox", EventKind::Plan, EventActor::Watch, format!("plan {i}"))).unwrap();
         }
@@ -437,7 +437,7 @@ mod tests {
     fn a_class_missing_from_the_report_comes_from_the_class_table() {
         let dir = tempfile::tempdir().unwrap();
         let root = infra_fixture(dir.path());
-        let paths = SandboxPaths::for_environment(&root, "sandbox");
+        let paths = super::super::infra_sandbox::sandbox_paths(&root, "sandbox");
         write(&paths.fidelity(), &json!({"resources": [{"resource": "bucket.x", "kind": "bucket", "provider": "aws"}]}).to_string());
         let body = summary(&root);
         let r = &body["environments"][0]["resources"][0];

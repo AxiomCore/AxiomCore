@@ -98,6 +98,7 @@ fn record() -> Vec<u8> {
         ],
         approval: None,
         generated: Generated::default(),
+        derived: None,
     };
     record.to_canonical_bytes().expect("valid link record")
 }

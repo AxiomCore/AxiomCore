@@ -35,7 +35,7 @@ axiom test main.acore --sandbox
 ```
 
 ```text title="Output: stderr"
-sandbox: test run 170387965e3b in /work/shop/infra/.axiom/infrastructure/sandbox/.test/170387965e3b
+sandbox: test run 170387965e3b in /work/shop/infra/.axiom/infrastructure/.sandbox/.test/170387965e3b
 sandbox: copied 7 file(s) of 3 project folder(s)
 sandbox: AWS emulator 2.6.0 on port 62304 (memory storage, ready in 7559 ms)
 sandbox: plan applied (3 resource change(s))
@@ -88,7 +88,7 @@ Each run is isolated from every other run and from your own sandbox:
 
 - It copies the backend, the infrastructure project and the projects their
   manifests name into its own folder,
-  `<infra>/.axiom/infrastructure/sandbox/.test/<run id>/`, leaving out
+  `<infra>/.axiom/infrastructure/.sandbox/.test/<run id>/`, leaving out
   `.axiom`, `.git`, `node_modules` and `target` folders. Every state file,
   generated file and local database the run creates lands there.
 - The emulator runs in memory on a free loopback port and stops with the run.

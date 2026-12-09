@@ -498,12 +498,14 @@ fn write(path: &PathBuf, bytes: &[u8]) -> Result<()> {
     println!("Created {}", path.display());
     Ok(())
 }
-fn read_delivery(path: &PathBuf) -> Result<axiom_server::delivery::DeliveryDeployment> {
+/// `delivery.json` v1 or v2 (chosen by its `format`; v1 decodes as v2 with a
+/// Redis queue and the in-process scheduler).
+fn read_delivery(path: &PathBuf) -> Result<axiom_server::delivery::DeliveryDeploymentV2> {
     anyhow::ensure!(
         fs::metadata(path)?.len() <= 1_048_576,
         "delivery manifest exceeds 1 MiB"
     );
-    Ok(axiom_server::delivery::DeliveryDeployment::from_json(
+    Ok(axiom_server::delivery::DeliveryDeploymentV2::from_json(
         &fs::read_to_string(path)?,
     )?)
 }

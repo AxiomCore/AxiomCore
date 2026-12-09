@@ -129,7 +129,8 @@ without a prompt.
   next change.
 - Any new `.acore`, `.toml`, `.tf` or `.tfvars` file, even before a compile
   lists it.
-- The `seeds/` folder. See [Seed data](/infrastructure/seeds).
+- The `seeds/` folder. A saved seed file is loaded again into its resource;
+  see [Seed data](/infrastructure/seeds).
 
 Folders whose name starts with a dot, including `.axiom/`, are never watched.
 Saves that arrive within 300 ms of each other are planned once.

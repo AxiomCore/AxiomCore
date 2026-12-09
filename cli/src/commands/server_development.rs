@@ -239,9 +239,12 @@ pub(super) async fn compile(
     if delivery.is_some() {
         let index = 1 + usize::from(bindings.is_some());
         let text = std::str::from_utf8(&configuration[index])?;
-        let mut config = axiom_server::delivery::DeliveryDeployment::from_json(text)?;
+        // v1 or v2: decoded for its checks, rewritten as the same document
+        // (a v1 file stays v1) with only `planSha256` changed.
+        let config = axiom_server::delivery::DeliveryDeploymentV2::from_json(text)?;
+        let mut value: serde_json::Value = serde_json::from_str(text)?;
         if rebind {
-            config.plan_sha256 = p.sha256()?;
+            value["planSha256"] = json!(p.sha256()?);
         } else {
             ensure!(
                 config.plan_sha256 == p.sha256()?,
@@ -250,7 +253,7 @@ pub(super) async fn compile(
         }
         fs::write(
             directory.path().join("delivery.json"),
-            serde_jcs::to_vec(&config)?,
+            serde_jcs::to_vec(&value)?,
         )?;
     }
     Ok(Snapshot {

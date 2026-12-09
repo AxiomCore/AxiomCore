@@ -673,11 +673,25 @@ impl DevSession {
 
     /// Link with the plan the server runs, write the files, and set the
     /// `INFRA_` values from the workload's `outputs.json`. Returns the
-    /// workload directory.
-    pub fn link(&self, backend: &BackendBuilt) -> Result<PathBuf> {
+    /// workload directory and what fills each `INFRA_` variable of a
+    /// delivery v2 `delivery.json` (empty for v1; the caller sets them with
+    /// `infra_engine::delivery_env`).
+    ///
+    /// `dev_key`: the development service key (its principal attests
+    /// `axiom.identity = service`). Delivery attempts authenticate with it:
+    /// each delivery credential the developer has not set is set to it (the
+    /// link puts credentials in the API-key header).
+    pub fn link(&self, backend: &BackendBuilt, dev_key: Option<&str>) -> Result<(PathBuf, BTreeMap<String, axiom_lib::infrastructure::link::DeliveryValue>)> {
         let linked = link_job(&self.job(backend))?;
         let deployment = linked.output.deployment.as_ref().ok_or_else(|| anyhow!("the link wrote no deployment"))?;
         check_providers(deployment)?;
+        if let Some(key) = dev_key {
+            for name in dev_key_credentials(&linked.output) {
+                if std::env::var_os(&name).is_none() {
+                    std::env::set_var(name, key);
+                }
+            }
+        }
         let values = self.values(&linked)?;
         print_diagnostics(&linked.warnings);
         write_links(std::slice::from_ref(&linked))?;
@@ -691,7 +705,7 @@ impl DevSession {
             workload_dir_name(&self.job(backend).workload),
             linked.dir.join("deployment.json").display()
         );
-        Ok(linked.dir)
+        Ok((linked.dir, linked.output.delivery_values))
     }
 
     /// The files a link would write now, without writing them (for `axiom
@@ -709,7 +723,9 @@ impl DevSession {
     }
 
     fn values(&self, linked: &Linked) -> Result<Vec<(String, String)>> {
-        let missing = unset_app_values(&linked.output);
+        // Delivery credentials `axiom run` fills with its development key.
+        let filled = dev_key_credentials(&linked.output);
+        let missing: Vec<String> = unset_app_values(&linked.output).into_iter().filter(|n| !filled.contains(n)).collect();
         if !missing.is_empty() {
             return Err(failed(format!(
                 "Set these values in the environment before `axiom run` (the link names them in {}): {}",
@@ -740,6 +756,23 @@ impl DevSession {
         }
         Ok(values)
     }
+}
+
+/// The variables of the delivery credentials that travel in the
+/// deployment's API-key header: the development host authenticates delivery
+/// attempts with its own development service key (`DevSession::link`).
+fn dev_key_credentials(output: &LinkOutput) -> BTreeSet<String> {
+    let (Some(delivery), Some(deployment)) = (&output.delivery, &output.deployment) else { return BTreeSet::new() };
+    let Some(axiom_lib::backend::AuthenticationProvider::ApiKey { header, .. }) = &deployment.authentication else { return BTreeSet::new() };
+    let credentials = match delivery {
+        axiom_lib::infrastructure::link::DeliveryOutput::V1(d) => &d.credentials,
+        axiom_lib::infrastructure::link::DeliveryOutput::V2(d) => &d.credentials,
+    };
+    credentials
+        .values()
+        .filter_map(|i| i.headers.get(header))
+        .map(|r| r.strip_prefix("env:").unwrap_or(r).to_owned())
+        .collect()
 }
 
 pub(crate) fn scalar(value: &TypedValue) -> String {
@@ -1121,10 +1154,12 @@ mod development_host_tests {
         for p in ["database", "httpClient", "jsonSnapshot", "localUpload", "memoryCache", "postgres", "publicConfiguration"] {
             assert!(development_host_provides(p), "{p}");
         }
-        // No cache core on this host yet: still refused with AIN362.
-        for p in ["awsValkey", "gcpValkey", "nope"] {
-            assert!(!development_host_provides(p), "{p}");
+        // The runtime's Valkey cache core (every family has a core now).
+        for p in ["awsValkey", "gcpValkey"] {
+            assert!(development_host_provides(p), "{p}");
         }
+        // A provider no runtime core serves is refused with AIN362.
+        assert!(!development_host_provides("nope"));
     }
 
     fn binding(provider: &str) -> axiom_lib::backend::ProviderBinding {
@@ -1152,9 +1187,9 @@ mod development_host_tests {
             coordination: None,
         };
         super::check_providers(&deployment).unwrap();
-        deployment.bindings.insert("hot".into(), binding("awsValkey"));
+        deployment.bindings.insert("hot".into(), binding("nope"));
         let e = super::check_providers(&deployment).unwrap_err().to_string();
-        assert!(e.contains("AIN362") && e.contains("`hot` needs the awsValkey adapter"), "{e}");
+        assert!(e.contains("AIN362") && e.contains("`hot` needs the nope adapter"), "{e}");
         assert!(!e.contains("awsS3") && !e.contains("awsSqs") && !e.contains("gcpPubSubTopic"), "{e}");
     }
 }

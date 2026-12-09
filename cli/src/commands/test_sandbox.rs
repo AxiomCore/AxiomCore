@@ -3,7 +3,8 @@
 //! removed after it (IF5 design contract DC5-11 to DC5-14, section 2.4).
 //!
 //! Each run gets a run directory,
-//! `<infra>/.axiom/infrastructure/sandbox/.test/<run id>/`, holding:
+//! `<infra>/.axiom/infrastructure/.sandbox/.test/<run id>/` (beside the
+//! sandboxes of the environments), holding:
 //! - `run.json`: the owner (this CLI's pid and start time) and the backend
 //!   child, so the next run can sweep a run that was killed;
 //! - `run.lock`: held for the whole run, so a sweep never touches a live run;
@@ -69,8 +70,9 @@ pub mod exit {
     pub const INTERRUPTED: i32 = 130;
 }
 
-/// Run folders, under the infrastructure project (`SandboxPaths::for_test_run`).
-const TEST_RUNS_DIR: &str = ".axiom/infrastructure/sandbox/.test";
+/// Run folders, under the infrastructure project, beside the environments'
+/// sandboxes (`infra_sandbox::SANDBOX_DIR`).
+const TEST_RUNS_DIR: &str = ".axiom/infrastructure/.sandbox/.test";
 const RUN_RECORD: &str = "run.json";
 const RUN_RECORD_FORMAT: &str = "axiom-test-run/v1";
 const RUN_LOCK: &str = "run.lock";
@@ -327,7 +329,7 @@ struct TestRun {
 impl TestRun {
     fn create(infra_root: &Path, environment: &str) -> Result<Self, Fail> {
         let run_id = infra_sandbox::util::random_hex(6);
-        let dir = SandboxPaths::for_test_run(infra_root, &run_id).root;
+        let dir = SandboxPaths::new(infra_root.join(TEST_RUNS_DIR).join(&run_id)).root;
         std::fs::create_dir_all(&dir).map_err(|e| Fail::new("AXINFRA_SANDBOX_IO", format!("create {}: {e}", dir.display())))?;
         let lock = std::fs::OpenOptions::new()
             .create(true)

@@ -41,7 +41,7 @@ use infra_sandbox::engine::{ProviderKind as SbProvider, SandboxEngine};
 use infra_sandbox::events::{self, EventActor, EventKind, SandboxEvent};
 use infra_sandbox::floci::FlociEngine;
 use infra_sandbox::install::{self, Installer};
-use infra_sandbox::manifest::{self, Manifest, Platform};
+use infra_sandbox::manifest::{Manifest, Platform};
 use infra_sandbox::supervisor::{EngineRecord, Liveness, SandboxStatus, Supervisor};
 use infra_sandbox::{process, Progress};
 use serde_json::{json, Value};
@@ -221,20 +221,6 @@ impl Progress for Stderr {
 // ---------------------------------------------------------------------------
 // Engine manifest, installer, engines
 
-/// The CLI version the engine manifest's `minCli` gate is checked against.
-///
-/// A release build presents its own version. A development build presents
-/// at least the highest `minCli` of the embedded manifest, so a CLI built
-/// between releases can run the engines it embeds (the release that ships
-/// this manifest carries a version that satisfies it).
-pub(super) fn engine_cli_version(manifest: &Manifest) -> String {
-    let own = env!("CARGO_PKG_VERSION").to_owned();
-    if !cfg!(debug_assertions) {
-        return own;
-    }
-    manifest.engines.iter().map(|e| e.min_cli.clone()).fold(own, |v, min| if manifest::version_lt(&v, &min) { min } else { v })
-}
-
 /// The embedded engine manifest.
 pub(super) fn embedded_manifest() -> std::result::Result<Manifest, Fail> {
     super::engine_manifest::manifest().map_err(Fail::from)
@@ -259,8 +245,7 @@ pub(super) fn installer() -> std::result::Result<Installer, Fail> {
         return Err(Fail::new("AXINFRA_ENGINE_SIGNATURE", message));
     }
     let root = install::engine_root()?;
-    let version = engine_cli_version(&manifest);
-    let mut i = Installer::new(root.clone(), manifest, Platform::current()?, version)?;
+    let mut i = Installer::new(root.clone(), manifest, Platform::current()?, env!("CARGO_PKG_VERSION").to_owned())?;
     i.extra_roots = install::lookup_roots().into_iter().filter(|r| r != &root).collect();
     Ok(i)
 }
@@ -493,7 +478,7 @@ pub(super) fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedR
 pub(super) fn check_classes(resources: &[PlannedResource]) -> std::result::Result<Vec<(String, classes::SandboxClass)>, Fail> {
     classes::check_plan(resources, false).map_err(|e| {
         let class = classes::SandboxClass::Unsupported.as_str();
-        Fail::new(e.code, format!("{} (sandbox class: {class})", eng::sandbox_message(e.code, &e.message)))
+        Fail::new(e.code, format!("{} (sandbox class: {class})", e.message))
     })
 }
 
@@ -640,11 +625,15 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
     record(p.root(), env, EventKind::Up, format!("sandbox up: {}", summary.join(", ")), None);
     // Seeds of resources that exist but were never seeded (IF5 DC5-16).
     if let Some((endpoint, region, deployer)) = seed_target {
-        match super::infra_seed::load(p, env, endpoint, &region, &deployer, &super::infra_seed::Scope::New).await {
+        match super::infra_seed::load(p, env, endpoint.clone(), &region, &deployer, &super::infra_seed::Scope::New).await {
             Ok(Some((seeds, text))) => {
                 j["seeds"] = seeds;
                 if !text.is_empty() {
                     human.push(text);
+                }
+                // The link step pins each secret's seeded version.
+                if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, endpoint, &region, &deployer).await {
+                    j["secretVersionsError"] = json!(f.message);
                 }
             }
             Ok(None) => {}
@@ -790,6 +779,11 @@ pub(crate) async fn use_aws_sandbox_identity(root: &Path, env: &str) -> Result<(
         std::env::remove_var(name);
     }
     for (name, value) in vars {
+        if name == "AWS_ENDPOINT_URL" {
+            // A service override in the developer's shell would win over
+            // AWS_ENDPOINT_URL for Secrets Manager (the runtime reads it first).
+            std::env::set_var("AWS_ENDPOINT_URL_SECRETS_MANAGER", &value);
+        }
         std::env::set_var(name, value);
     }
     Ok(())
@@ -1021,14 +1015,15 @@ async fn destroy(place: &Place, project: Option<&Project>) -> Res {
 mod tests {
     use super::*;
 
+    /// The engine manifest's `minCli` gate passes with this CLI's own
+    /// version, in every build (no development-build substitute).
     #[test]
-    fn engine_cli_version_meets_the_manifest_in_development_builds() {
+    fn cli_version_meets_the_engine_manifest() {
         let m = embedded_manifest().expect("embedded manifest");
-        let v = engine_cli_version(&m);
+        let v = env!("CARGO_PKG_VERSION");
         for e in &m.engines {
-            assert!(!manifest::version_lt(&v, &e.min_cli), "{v} < {} ({})", e.min_cli, e.id);
+            assert!(!infra_sandbox::manifest::version_lt(v, &e.min_cli), "{v} < {} ({})", e.min_cli, e.id);
         }
-        assert!(!manifest::version_lt(&v, env!("CARGO_PKG_VERSION")));
     }
 
     #[test]

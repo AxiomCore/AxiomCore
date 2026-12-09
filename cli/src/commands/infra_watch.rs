@@ -226,7 +226,34 @@ impl Watch {
         };
         self.files = watched_files(&self.root);
         let r = self.plan_and_apply(&p).await;
+        if matches!(r, Round::Unchanged | Round::Applied) {
+            self.reload_seeds(&p).await;
+        }
         (r, Some(p))
+    }
+
+    /// Load seed files edited since they were loaded (an apply has loaded
+    /// the seeds of what it created already). Nothing happens, and nothing
+    /// is printed, when no seed file changed.
+    async fn reload_seeds(&mut self, p: &Project) {
+        if !self.uses_aws || !self.root.join("seeds").is_dir() {
+            return;
+        }
+        let Ok(r) = eng::running(p, &self.env).await else { return };
+        match super::infra_seed::load(p, &self.env, r.record.endpoint(), &r.record.region, &r.deployer, &super::infra_seed::Scope::Changed).await {
+            Ok(Some((report, text))) => {
+                if report["loaded"].as_array().is_some_and(|l| !l.is_empty()) {
+                    if let Some(line) = text.lines().next() {
+                        println!("[{}] {line}", clock());
+                    }
+                    if let Err(f) = super::infra_seed::refresh_secret_versions(p, &self.env, r.record.endpoint(), &r.record.region, &r.deployer).await {
+                        self.fail(&f);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(f) => self.fail(&f),
+        }
     }
 
     async fn plan_and_apply(&mut self, p: &Project) -> Round {

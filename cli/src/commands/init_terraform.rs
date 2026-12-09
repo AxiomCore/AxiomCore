@@ -494,7 +494,7 @@ fn declaration_name(r: &Resource, module_keys: &[InstanceKey], key: &InstanceKey
         }
     }
     if !name.starts_with(|c: char| c.is_ascii_lowercase()) {
-        name.insert_str(0, "r");
+        name.insert(0, 'r');
     }
     name
 }

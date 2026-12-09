@@ -190,8 +190,12 @@ On a project that was never applied, `up` has nothing to seed yet; the seeds
 load with the first apply. In JSON output these resources are listed under
 `seeds.notApplied`.
 
-An edited seed file does not load again into a resource that was already
-seeded. To load it again, run `axiom infra sandbox reset`.
+While [watch mode](/infrastructure/developer-loop) runs, saving a seed file
+loads it again into its resource: objects and items are put again, messages
+whose `dedup` id was not sent yet are sent, and a secret gets a new version.
+Without watch mode, an edited seed file does not load again into a resource
+that was already seeded; run `axiom infra sandbox reset` to load every seed
+again.
 
 Seeds load into the AWS sandbox. A resource on another provider is skipped
 with a line such as

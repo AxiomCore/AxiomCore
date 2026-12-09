@@ -296,6 +296,11 @@ pub(super) async fn provision_environment(infra_root: &Path, environment: &str) 
     // nothing changed.
     if pending == 0 && state.is_some() {
         eng::write_outputs(&project, environment, &target, &imports, false).map_err(fail)?;
+        if let Some(r) = &_running {
+            super::infra_seed::refresh_secret_versions(&project, environment, r.record.endpoint(), &r.record.region, &r.deployer)
+                .await
+                .map_err(fail)?;
+        }
     }
     Ok(())
 }

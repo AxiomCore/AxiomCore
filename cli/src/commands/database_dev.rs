@@ -1526,12 +1526,34 @@ pub async fn run_backend_with(
         expires_unix_seconds: 4_102_444_800,
         csrf_sha256: None,
     };
+    // A second key attests the service identity jobs and consumers run as
+    // (`axiom.identity = service`); the in-process delivery worker sends it
+    // with each attempt. Never printed.
+    let service_path = root.join(".axiom/database/delivery.key");
+    let service_token = if service_path.exists() {
+        std::fs::read_to_string(&service_path)?
+    } else {
+        let token = format!("axiom_svc_{}", uuid::Uuid::new_v4().simple());
+        private_write(&service_path, token.as_bytes())?;
+        token
+    };
+    let service = CredentialRecord {
+        principal: Principal {
+            subject: "local-delivery-worker".into(),
+            tenant: Some("demo".into()),
+            roles: Default::default(),
+            permissions: Default::default(),
+            claims: BTreeMap::from([("axiom.identity".to_owned(), "service".to_owned())]),
+        },
+        expires_unix_seconds: 4_102_444_800,
+        csrf_sha256: None,
+    };
     private_write(
         &registry,
-        &serde_json::to_vec(&BTreeMap::from([(
-            axiom_database::digest(token.as_bytes()),
-            record,
-        )]))?,
+        &serde_json::to_vec(&BTreeMap::from([
+            (axiom_database::digest(token.as_bytes()), record),
+            (axiom_database::digest(service_token.as_bytes()), service),
+        ]))?,
     )?;
     std::env::set_var("AXIOM_DATABASE_DEV_IDENTITIES", &registry);
     if let Some(session) = &session {
@@ -1539,13 +1561,33 @@ pub async fn run_backend_with(
         // above) is the one the deployment pins (`planSha256`).
         let mut backend = super::infra_link::read_backend(&root, &source_dir, &output, &plan_path, Some(&session.import))?;
         backend.plan = plan.clone();
-        let dir = session.link(&backend)?;
-        // A binding to an AWS family signs with the host's cloud identity,
-        // which is the process environment: the sandbox's key, never the
+        let (dir, delivery_values) = session.link(&backend, Some(service_token.trim()))?;
+        // A binding to an AWS family, a Secrets Manager secret source and an
+        // SQS delivery all sign with the host's cloud identity, which is the
+        // process environment: the sandbox's key and endpoint, never the
         // developer's own (GCP families on a loopback endpoint need none).
         let deployment: Deployment = serde_json::from_slice(&std::fs::read(dir.join("deployment.json"))?)?;
-        if deployment.bindings.values().any(|b| b.provider.starts_with("aws")) {
+        let secrets_text = std::fs::read_to_string(dir.join("secrets.toml")).unwrap_or_default();
+        let delivery_text = std::fs::read_to_string(dir.join("delivery.json")).unwrap_or_default();
+        if deployment.bindings.values().any(|b| b.provider.starts_with("aws"))
+            || secrets_text.contains("aws-secrets-manager")
+            || delivery_text.contains("\"sqs\"")
+        {
             super::infra_sandbox::use_aws_sandbox_identity(&session.import.infra_root, &session.environment).await?;
+        }
+        // A Secret Manager source on the GCP emulator (`host:port`).
+        if secrets_text.contains("gcp-secret-manager") {
+            if let Some(host) = std::env::var(super::infra_engine::GCP_ENDPOINT_ENV)
+                .ok()
+                .and_then(|e| reqwest::Url::parse(&e).ok())
+                .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+            {
+                std::env::set_var("SECRET_MANAGER_EMULATOR_HOST", host);
+            }
+        }
+        // Delivery v2: queues, records, region, endpoint, notifying buckets.
+        for (name, value) in super::infra_engine::delivery_env(&session.infra, &session.environment, &delivery_values).await? {
+            std::env::set_var(name, value);
         }
         let delivery = dir.join("delivery.json");
         let secrets = match std::fs::read_to_string(dir.join("secrets.toml")) {
@@ -1570,19 +1612,34 @@ pub async fn run_backend_with(
         // created on the async runtime (as `axiom server run` does).
         let (output, plan_path, deployment_path) = (output.clone(), plan_path.clone(), dir.join("deployment.json"));
         let delivery = delivery.is_file().then_some(delivery);
-        let server = tokio::task::spawn_blocking(move || {
-            super::serve::load_host_with_resolver(&output, &plan_path, &deployment_path, None, delivery.as_deref(), secrets)
+        let (server, worker) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let server = super::serve::load_host_delivery(&output, &plan_path, &deployment_path, None, delivery.as_deref(), secrets.clone(), true)?;
+            // Delivery on cloud queues (v2): an in-process worker runs the
+            // tasks and the backend's schedules.
+            let worker = match &delivery {
+                Some(path) => super::serve::delivery_worker_v2(&output, &plan_path, &deployment_path, path, secrets)?,
+                None => None,
+            };
+            Ok((server, worker))
         })
         .await??;
+        let worker_task = worker.clone().map(|w| {
+            eprintln!("Delivery worker: running in this process (cloud queues)");
+            tokio::task::spawn_blocking(move || super::serve::run_delivery_worker(&w, std::time::Duration::from_millis(250)))
+        });
         let cancellation = axiom_server::invocation::InvocationCancellation::default();
         let token = cancellation.clone();
         tokio::spawn(async move {
             axiom_server::development::shutdown_signal().await;
             token.cancel();
         });
-        axiom_server::development::real_session(server, format!("{host}:{port}").parse()?, debug)
-            .run(cancellation)
-            .await?;
+        let served = axiom_server::development::real_session(server, format!("{host}:{port}").parse()?, debug).run(cancellation).await;
+        if let (Some(w), Some(task)) = (worker, worker_task) {
+            w.begin_drain();
+            let _ = task.await;
+            let _ = w.shutdown(std::time::Duration::from_secs(1));
+        }
+        served?;
         return Ok(());
     }
     let deployment = Deployment {

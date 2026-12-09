@@ -102,8 +102,12 @@ impl Default for Seeded {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Scope {
     /// Resources that exist and have not been seeded in their current instance.
-    /// Watch reloads of changed seed files add a variant here.
     New,
+    /// `New`, plus resources whose seed file changed since it was loaded
+    /// (watch reloads an edited seed file). Objects and items are put again,
+    /// messages with a `dedup` id not yet sent are sent, a secret gets a new
+    /// version.
+    Changed,
 }
 
 fn invalid(file: &str, message: impl std::fmt::Display) -> Fail {
@@ -502,6 +506,7 @@ pub(super) async fn load(
         };
         let wanted = match scope {
             Scope::New => !seeded.resources.contains_key(id),
+            Scope::Changed => seeded.resources.get(id).is_none_or(|r| r.seed_sha256 != file.sha256),
         };
         if !wanted {
             continue;
@@ -565,6 +570,62 @@ pub(super) async fn load(
         text.push_str(&format!("Seed skipped: {}", s["reason"].as_str().unwrap_or("")));
     }
     Ok(Some((report, text)))
+}
+
+/// The sandbox secret source pins a secret's `version` output (engine
+/// M-D43), which apply reads before seeds give the secret a value. After
+/// seeding, read each AWS secret row's current version again
+/// (`DescribeSecret`, the `AWSCURRENT` stage) and write `outputs.json` with
+/// it, so the link step pins the seeded version instead of refusing with
+/// `AIN342`. Returns whether the file changed. Never reads a value.
+pub(super) async fn refresh_secret_versions(p: &Project, env: &str, endpoint: Endpoint, region: &str, deployer: &AccessKey) -> Result<bool, Fail> {
+    let root = p.root();
+    if !root.join(".axiom/infrastructure/state").is_dir() {
+        return Ok(false);
+    }
+    let cx = EnvContext::new(p.plan(), env, None)?;
+    let Some(state) = p.store()?.read(&cx.env_key)? else { return Ok(false) };
+    let secrets: Vec<&StateRow> =
+        state.resources.iter().filter(|r| r.kind == ResourceKind::Secret && r.provider_kind == ProviderKind::Aws).collect();
+    if secrets.is_empty() {
+        return Ok(false);
+    }
+    let dir = super::infra_link::environment_dir(root, env, None);
+    let Some(mut outputs) = super::infra_link::read_outputs(&dir).map_err(|e| Fail::new("AXINFRA_CLI", e.to_string()))? else { return Ok(false) };
+    let seeder = AwsSeeder::new(endpoint, region, deployer.clone());
+    let mut changed = false;
+    for row in secrets {
+        let target = row.native_ids.get("arn").cloned().unwrap_or_else(|| row.physical_name.clone());
+        let v = seeder
+            .json(&row.id, "secretsmanager", "secretsmanager.DescribeSecret", "application/x-amz-json-1.1", &json!({"SecretId": target}))
+            .await?;
+        let current = v["VersionIdsToStages"]
+            .as_object()
+            .and_then(|m| {
+                m.iter().find(|(_, stages)| stages.as_array().is_some_and(|a| a.iter().any(|s| s == "AWSCURRENT"))).map(|(k, _)| k.clone())
+            })
+            .unwrap_or_default();
+        let value = TypedValue::String(current);
+        match outputs.attributes.binary_search_by(|a| (a.resource.as_str(), a.attribute.as_str()).cmp(&(row.id.as_str(), "version"))) {
+            Ok(i) if outputs.attributes[i].value == value => {}
+            Ok(i) => {
+                outputs.attributes[i].value = value;
+                changed = true;
+            }
+            Err(i) => {
+                outputs.attributes.insert(
+                    i,
+                    axiom_lib::infrastructure::outputs::AttributeValue { resource: row.id.clone(), attribute: "version".into(), value },
+                );
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let bytes = outputs.to_canonical_bytes().map_err(|e| Fail::new("AXINFRA_CLI", e.to_string()))?;
+        super::infra_engine::write_private(&dir.join("outputs.json"), &bytes)?;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]

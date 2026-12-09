@@ -456,7 +456,7 @@ mod infra_doctor {
         let manifest = sandbox_cmd::embedded_manifest();
         let installer = match (&root, manifest) {
             (Ok(root), Ok(m)) => {
-                let version = sandbox_cmd::engine_cli_version(&m);
+                let version = env!("CARGO_PKG_VERSION").to_owned();
                 Platform::current()
                     .and_then(|p| Installer::new(root.clone(), m, p, version))
                     .map_err(|e| format!("{}: {}", e.code, e.message))

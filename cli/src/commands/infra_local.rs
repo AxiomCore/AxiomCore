@@ -150,7 +150,7 @@ impl LocalDriver {
         let ours = owner_hash(&o.project, &o.environment, &o.logical_id);
         let identity = Identity { kind: identity.kind.clone(), physical_name: record.physical_name.clone(), native_ids: Default::default() };
         if record.owner_hash == ours {
-            Observed::Owned { identity, properties: record.properties.clone(), attributes }
+            Observed::Owned { identity, properties: record.properties.clone(), attributes, members: Vec::new() }
         } else {
             Observed::Unowned { identity, properties: record.properties.clone(), attributes, owner: Some(record.ownership.clone()) }
         }
@@ -219,6 +219,7 @@ impl LocalDriver {
             attributes: sql_attributes(&desired.identity.physical_name, &database, port),
             steps,
             service_grants: Vec::new(),
+            members: Vec::new(),
         })
     }
 }
@@ -319,6 +320,7 @@ impl Driver for LocalDriver {
                         attributes: workload_attributes(&desired.identity.physical_name),
                         steps: vec![Step { call: "local:recordWorkload".into(), outcome: if changed { "applied" } else { "skipped" }.into() }],
                         service_grants: Vec::new(),
+                        members: Vec::new(),
                     })
                 }
             }

@@ -756,6 +756,8 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
     };
     let row = store.ok_or_else(|| Fail::new("AIN135", format!("[state] has no row for `{env}` with store = \"bucket\"")))?;
     let store_provider = row.provider.clone().ok_or_else(|| Fail::new("AIN135", format!("[state.{env}] needs a provider")))?;
+    // `[state]` names a root `provider` by name; plan ids are `provider.<name>`.
+    let store_provider = if store_provider.starts_with("provider.") { store_provider } else { format!("provider.{store_provider}") };
     // The providers the plan uses, plus the store's.
     let mut used: BTreeSet<String> = plan.resources.iter().map(|r| r.provider.clone()).collect();
     used.insert(store_provider.clone());
@@ -771,14 +773,16 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
                 format!("[state.{env}] names provider `{id}`, which no resource of `{env}` uses, so its account and region are unknown; name a provider that carries resources"),
             )
         })?;
-        let resolved = creds::resolve(id, prov.kind, &inputs.env)?;
+        // Overrides and messages use the declared name (`AXIOM_INFRA_CLOUD_PROFILE`).
+        let name = id.strip_prefix("provider.").unwrap_or(id);
+        let resolved = creds::resolve(name, prov.kind, &inputs.env)?;
         let (expected, region) = match prov.kind {
             ProviderKind::Aws => (setting(plan, penv, id, "account"), setting(plan, penv, id, "region")),
             _ => (setting(plan, penv, id, "project"), setting(plan, penv, id, "region")),
         };
         let what = if prov.kind == ProviderKind::Aws { "account" } else { "project" };
-        let expected = expected.ok_or_else(|| Fail::new("AIN310", format!("provider {id} has no {what} in `{env}`")))?;
-        let region = region.ok_or_else(|| Fail::new("AIN310", format!("provider {id} has no region in `{env}`")))?;
+        let expected = expected.ok_or_else(|| Fail::new("AIN310", format!("provider {name} has no {what} in `{env}`")))?;
+        let region = region.ok_or_else(|| Fail::new("AIN310", format!("provider {name} has no region in `{env}`")))?;
         // DC8-2: the guard, off the async runtime (the transport blocks).
         let (r, e, g, tr, envname) = (resolved.clone(), inputs.env.clone(), inputs.guard.clone(), inputs.transport.clone(), env.to_owned());
         let (exp, reg) = (expected.clone(), region.clone());
@@ -786,7 +790,7 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
             .await
             .map_err(|e| Fail::new("AXINFRA_CLI", format!("the account check stopped: {e}")))??;
         live.federated |= resolved.provenance.is_federated();
-        live.sources.insert(id.clone(), resolved.source.clone());
+        live.sources.insert(name.to_owned(), resolved.source.clone());
         if plan.resources.iter().any(|r| &r.provider == id) {
             let b = live_binding(plan, penv, id, &resolved, &region, &expected, &mut live)?;
             t.providers.insert(id.clone(), b);

@@ -15,8 +15,9 @@
 //!   directory. Two runs share no port, folder, state file or database.
 //!
 //! The AWS emulator runs in test mode (memory storage, a fresh loopback port,
-//! stopped with this process). The plan is applied, declared seeds are loaded
-//! and the backend starts as a child process (`axiom run`) on a free port;
+//! stopped with this process). The plan is applied and the apply loads the
+//! declared seeds (`infra_seed`; each run starts with no `seeded.json`, so
+//! every seed loads), and the backend starts as a child process (`axiom run`) on a free port;
 //! the suites run with their base URL pointed at it. A drop guard stops the
 //! backend, the engine and any local database server and deletes the run
 //! directory on every path: success, a failing test, a preparation error, a
@@ -454,7 +455,6 @@ impl TestRun {
             self.engine_up(&project).await?;
         }
         self.apply(&project).await?;
-        load_seeds(&project, &self.environment)?;
         self.start_backend(&backend).await
     }
 
@@ -479,9 +479,15 @@ impl TestRun {
     }
 
     async fn apply(&mut self, project: &Project) -> Result<(), Fail> {
+        // The apply also loads the declared seeds of the resources it
+        // created (`infra_seed`, DC5-16); a seed that fails fails the apply.
         let done = eng::cmd_apply(project, &self.environment, None, &AllowFlags::default(), false).await?;
         let applied = done.json["results"].as_array().map(|r| r.iter().filter(|x| x["outcome"] == "applied").count()).unwrap_or(0);
         Say.update(&format!("plan applied ({applied} resource change(s))"));
+        let seeded: Vec<&str> = done.json["seeds"]["loaded"].as_array().map(|l| l.iter().filter_map(|x| x["resource"].as_str()).collect()).unwrap_or_default();
+        if !seeded.is_empty() {
+            Say.update(&format!("seeds loaded: {}", seeded.join(", ")));
+        }
         Ok(())
     }
 
@@ -563,6 +569,8 @@ impl TestRun {
         super::infra_local::stop_environment(&work_infra, &env_key)
             .await
             .map_err(|e| Fail::new("AXINFRA_SANDBOX_IDENTITY", format!("a local database server did not stop: {e}")))?;
+        // The data is gone: the apply below seeds everything again.
+        super::infra_seed::forget(&work_infra, &env);
         for dir in [
             work_infra.join(".axiom/infrastructure/state"),
             work_infra.join(".axiom/infrastructure/local-engine"),
@@ -572,7 +580,6 @@ impl TestRun {
         }
         let project = Project::load(&work_infra)?;
         self.apply(&project).await?;
-        load_seeds(&project, &env)?;
         Say.update(&format!("sandbox reset: engine wiped, plan applied again in {} ms", wiped.elapsed().as_millis()));
         let backend = prepared.backend.clone();
         self.start_backend(&backend).await
@@ -679,22 +686,6 @@ fn with_api_key(mut config: TestConfig, key: Option<&str>) -> TestConfig {
         }
     }
     config
-}
-
-// ---------------------------------------------------------------------------
-// Seeds
-
-/// Load the environment's declared seed files into the sandbox (DC5-16).
-///
-/// Hook for seed loading: the loader (`infra_seed.rs`) is not in this
-/// branch. Until it is, a project with a `seeds/` folder is told its seeds
-/// were not loaded, and the run goes on with an unseeded sandbox.
-fn load_seeds(project: &Project, env: &str) -> Result<(), Fail> {
-    let dir = project.root().join("seeds");
-    if dir.is_dir() {
-        Say.update(&format!("seed files in {} are not loaded by this build; `{env}` runs unseeded", dir.display()));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

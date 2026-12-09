@@ -363,14 +363,12 @@ What `axiom run` does for a backend that imports infrastructure:
 7. Applies the database schema, writes the generated files and starts the
    backend from them.
 
-The development host serves storage resources and resources bound to your own
-values (`app`). It does not include the bucket, queue, topic or collection
-adapters yet, so a backend that calls one is refused before it starts:
-
-```text title="Output"
-error[AIN362]: files: `files` needs the awsS3 adapter, which this Axiom server does not include yet
-axiom run: AIN362: the backend cannot start: `files` needs the awsS3 adapter
-```
+The development host includes the same bucket, queue, topic, collection and
+cache adapters as the Axiom server. In an emulated environment the backend
+talks to the sandbox with the sandbox's endpoint, region and key, and any
+`AWS_PROFILE` or other cloud identity in your shell is ignored. A binding to a
+provider the server does not include is still refused before the backend
+starts (`AIN362`).
 
 `--bindings`, `--delivery`, `--fixtures` and `--identities` do not apply to a
 backend that imports infrastructure: its deployment comes from the link step.

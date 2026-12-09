@@ -272,11 +272,13 @@ pub fn native_types(plan: &Plan) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Bindings for every SaaS provider with rows in `plan` (after
-/// [`omit_live_only`]), in environment `env`. The credential is resolved and
-/// checked against the environment's mode (SP-8) here, before any engine,
-/// sandbox or vendor is contacted. Providers without rows need no
-/// credential and get no binding.
+/// Bindings for the SaaS providers of `plan` (after [`omit_live_only`]) in
+/// environment `env`. The credential is resolved and checked against the
+/// environment's mode (SP-8) here, before any engine, sandbox or vendor is
+/// contacted. A provider with rows must bind. A provider without rows is
+/// bound only when its credential resolves and fits the mode (so rows left
+/// in state from earlier applies can still be deleted); otherwise it is
+/// skipped, and nothing is asked of it.
 pub fn bindings_for(
     root: &Path,
     plan: &Plan,
@@ -288,22 +290,38 @@ pub fn bindings_for(
     let mut out = Vec::new();
     for prov in &plan.providers {
         let Some(v) = vendor(prov.kind) else { continue };
-        if !used.contains(prov.id.as_str()) {
-            continue;
+        let bind = || -> Result<ProviderBinding, Fail> {
+            let credential = saas_credential(root, plan, env, &prov.id, vars)?;
+            infra_saas::credential::check_mode(v, env.mode, &credential)
+                .map_err(|e| Fail::new(CREDENTIALS, format!("{} ({})", e.message, e.provider_code)))?;
+            binding(plan, env, &prov.id, v, credential, types.clone(), vars)
+        };
+        match bind() {
+            Ok(b) => out.push((prov.id.clone(), b)),
+            Err(f) if used.contains(prov.id.as_str()) => return Err(f),
+            Err(_) => {}
         }
-        let credential = saas_credential(root, plan, env, &prov.id, vars)?;
-        infra_saas::credential::check_mode(v, env.mode, &credential).map_err(|e| Fail::new(CREDENTIALS, format!("{} ({})", e.message, e.provider_code)))?;
-        let endpoint = endpoint(v, vars)?;
-        // The engine records `region` and `endpoint` on every row, and a row's
-        // string attributes become its native ids, which must not be empty:
-        // the API base stands for the endpoint and `global` for the region.
-        let base = endpoint.url("", &[]).as_str().trim_end_matches('/').to_owned();
-        let driver = driver_for(v, endpoint, credential).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.message))?;
-        let driver: Arc<dyn Driver> = Arc::new(NativeTyped { inner: driver, types: types.clone() });
-        let b = ProviderBinding::from_plan(plan, env, &prov.id, driver, Some(base), SAAS_REGION, v.id())?;
-        out.push((prov.id.clone(), b));
     }
     Ok(out)
+}
+
+fn binding(
+    plan: &Plan,
+    env: &PlanEnvironment,
+    provider_id: &str,
+    v: Vendor,
+    credential: Credential,
+    types: Arc<BTreeMap<String, String>>,
+    vars: &dyn Fn(&str) -> Option<String>,
+) -> Result<ProviderBinding, Fail> {
+    let endpoint = endpoint(v, vars)?;
+    // The engine records `region` and `endpoint` on every row, and a row's
+    // string attributes become its native ids, which must not be empty:
+    // the API base stands for the endpoint and `global` for the region.
+    let base = endpoint.url("", &[]).as_str().trim_end_matches('/').to_owned();
+    let driver = driver_for(v, endpoint, credential).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.message))?;
+    let driver: Arc<dyn Driver> = Arc::new(NativeTyped { inner: driver, types });
+    Ok(ProviderBinding::from_plan(plan, env, provider_id, driver, Some(base), SAAS_REGION, v.id())?)
 }
 
 /// SP-7: dotenv sink writers for sink secrets bound to a dotenv file in

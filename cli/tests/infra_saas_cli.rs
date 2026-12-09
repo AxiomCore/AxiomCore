@@ -471,6 +471,14 @@ fn c17_1_c17_2_c17_6_on_floci() {
     run2.env = run.env.clone();
     run2.write_infra(&stripe_project(URL1, &["checkout.session.completed"], true));
     run2.write_backend(false);
+    // A backend import needs a version of the secret in the sandbox (AIN342):
+    // a seed with a synthetic value (not the provider credential canary).
+    std::fs::create_dir_all(run2.infra().join("seeds")).unwrap();
+    std::fs::write(
+        run2.infra().join("seeds/secret.stripeTestKey.seed.json"),
+        r#"{"format":"axiom-infrastructure-seed/v1","resource":"secret.stripeTestKey","operations":[{"op":"value","text":"seeded-sandbox-value"}]}"#,
+    )
+    .unwrap();
     let run = &mut run2;
     let out = ax(run, &["infra", "link", "--env", "sandbox", "--json"]);
     ok(&out, "link (c17-6)");

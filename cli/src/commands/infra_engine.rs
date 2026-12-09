@@ -826,6 +826,27 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             }
             Err(f) => base["fidelityError"] = json!(f.message),
         }
+        // Seeds of resources this apply created (IF5 DC5-16).
+        if !destroy {
+            let seeded = super::infra_seed::load(p, env, r.record.endpoint(), &r.record.region, &r.deployer, &super::infra_seed::Scope::New).await;
+            match seeded {
+                Ok(Some((j, h))) => {
+                    base["seeds"] = j;
+                    if !h.is_empty() {
+                        human.push_str(&h);
+                        human.push('\n');
+                    }
+                }
+                Ok(None) => {}
+                Err(f) => {
+                    let seeds = f.data.get("seeds").cloned().unwrap_or(Value::Null);
+                    base["seeds"] = seeds;
+                    let message = format!("the change was applied, but loading seeds failed: {}", f.message);
+                    let exit = f.exit;
+                    return Err(Fail::new(f.code, message).exit(exit).data(base));
+                }
+            }
+        }
     }
     Ok(Done::ok(base, human))
 }

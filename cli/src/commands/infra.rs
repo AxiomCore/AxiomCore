@@ -989,6 +989,7 @@ fn origin_label(origin: &Origin) -> Option<String> {
         Origin::Composite { instance } => Some(format!("from {instance}")),
         Origin::Terraform { address } => Some(format!("from terraform {address}")),
         Origin::Import { alias } => Some(format!("from import {alias}")),
+        Origin::External { .. } => Some("external".to_owned()),
     }
 }
 

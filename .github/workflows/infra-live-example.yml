@@ -1,0 +1,139 @@
+# Documentation example (IF8 CICFG): plan a live environment on a pull
+# request, apply the saved change set after approval. It never runs in this
+# repository: every job has `if: false`. Copy it into a project repository
+# and remove those lines.
+#
+# Flow:
+#   1. `plan` runs on the pull request. It writes the change set with
+#      `axiom infra plan --out change.json`, uploads it as an artifact and
+#      writes its SHA-256 to the job summary.
+#   2. A person approves that digest from a terminal (approval needs a
+#      person: `approve` refuses a CI run):
+#        axiom infra approve --env production <SHA256>
+#   3. `apply` waits on the GitHub environment `production` (configure it
+#      with required reviewers). After a reviewer approves the deployment, it
+#      downloads the same artifact and runs `axiom infra apply --plan`, which
+#      applies only that exact file and only if an approval for its digest
+#      exists (AXINFRA_CHANGE_APPROVAL_REQUIRED, AXINFRA_CHANGE_STALE
+#      otherwise).
+#
+# Credentials (DC8-5): no long-lived key anywhere. The job asks GitHub for an
+# OIDC token (`permissions: id-token: write`) and the CLI exchanges it:
+#   - AWS: AssumeRoleWithWebIdentity into the role named by
+#     `AXIOM_INFRA_<PROVIDER ID>_ROLE_ARN` (provider id upper-cased, every
+#     other character `_`; this example's provider id is `aws`).
+#   - GCP: an `external_account` file committed to the repository (it holds no
+#     secret) with `"credential_source": {"github_actions": {"audience": …}}`,
+#     named by GOOGLE_APPLICATION_CREDENTIALS. See infra/gcp-ci.json below.
+#   A run whose identity came from either is a CI run (RunKind::Ci).
+#
+# Placeholders (replace them; none is a secret):
+#   vars.AXIOM_INFRA_AWS_ROLE_ARN   arn:aws:iam::<ACCOUNT_ID>:role/<CI_ROLE_NAME>
+#       Its trust policy allows token.actions.githubusercontent.com with
+#       aud = sts.amazonaws.com and
+#       sub = repo:<OWNER>/<REPO>:pull_request (plan) and
+#       sub = repo:<OWNER>/<REPO>:environment:production (apply).
+#   infra/gcp-ci.json               the external_account file for the
+#       workload identity provider
+#       projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>
+#       impersonating <CI_SA>@<PROJECT_ID>.iam.gserviceaccount.com:
+#         {
+#           "type": "external_account",
+#           "audience": "//iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL>/providers/<PROVIDER>",
+#           "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+#           "token_url": "https://sts.googleapis.com/v1/token",
+#           "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/<CI_SA>@<PROJECT_ID>.iam.gserviceaccount.com:generateAccessToken",
+#           "credential_source": {"github_actions": {}}
+#         }
+#       (the OIDC audience defaults to "https:" + "audience"; set
+#       "github_actions": {"audience": "…"} to override it).
+#   AXIOM_VERSION                   the CLI release to install.
+#
+# Pull requests from forks get no OIDC token; in a real repository add
+#   if: github.event.pull_request.head.repo.full_name == github.repository
+# to the plan job in place of `if: false`.
+name: Infrastructure (live example)
+
+on:
+  pull_request:
+    paths: ['infra/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infra-live-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  AXIOM_VERSION: 0.0.0-placeholder
+  AXIOM_TELEMETRY: '0'
+  AXIOM_NO_UPDATE_CHECK: '1'
+  # AWS: the role the CLI assumes with the job's OIDC token.
+  AXIOM_INFRA_AWS_ROLE_ARN: ${{ vars.AXIOM_INFRA_AWS_ROLE_ARN }}
+  # GCP: the committed external_account configuration (no secret in it).
+  GOOGLE_APPLICATION_CREDENTIALS: infra/gcp-ci.json
+
+jobs:
+  plan:
+    # Documentation example: never runs here.
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install the Axiom CLI
+        run: curl -fsSL https://axiomcore.dev/install | VERSION="$AXIOM_VERSION" bash
+      - name: Plan
+        working-directory: infra
+        run: axiom infra plan --env production --out change.json
+      - name: Change set digest
+        working-directory: infra
+        run: |
+          digest="$(sha256sum change.json | cut -d' ' -f1)"
+          {
+            echo "### Change set for \`production\`"
+            echo
+            echo "SHA-256: \`$digest\`"
+            echo
+            echo "Approve it from a terminal, then approve the \`production\` deployment:"
+            echo
+            echo '```'
+            echo "axiom infra approve --env production $digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: change-set-production
+          path: infra/change.json
+          if-no-files-found: error
+          retention-days: 7
+
+  apply:
+    # Documentation example: never runs here.
+    if: false
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Protected: the job waits until a required reviewer approves it.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: infra-live-apply-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install the Axiom CLI
+        run: curl -fsSL https://axiomcore.dev/install | VERSION="$AXIOM_VERSION" bash
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: change-set-production
+          path: infra
+      - name: Apply exactly the approved change set
+        working-directory: infra
+        run: axiom infra apply --env production --plan change.json

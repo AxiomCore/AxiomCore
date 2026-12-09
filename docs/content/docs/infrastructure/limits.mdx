@@ -47,8 +47,12 @@ refuses each one with `AIN112`.
   from infrastructure outputs (`[configuration.<name>]`). A base URL can be
   read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
 - Reading existing Terraform or OpenTofu configuration.
-- Schedulers, bucket notifications, networks, ingress, hostnames, certificates,
-  registries, identity providers, sites, alerts and notifications.
+- Bucket notifications to a topic, and `notify` inside a composite kind.
+  Schedulers and bucket notifications to a queue are available; see
+  [Schedules](/infrastructure/schedules) and
+  [Upload events](/infrastructure/object-events).
+- Networks, ingress, hostnames, certificates, registries, identity providers,
+  sites, alerts and notifications.
 - References to existing resources that the project does not manage, and
   provider-native resources.
 - Provider kinds other than `aws`, `gcp` and `local`, and environment instances.
@@ -59,7 +63,7 @@ refuses each one with `AIN112`.
 | `WorkloadRuntime.function`, `WorkloadRuntime.worker` | `AIN112` |
 | `workload` arguments `labels`, `name`, `network`, `on`, `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
-| `scheduler`, `notify` | `AIN112` |
+| `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
 | `amends`, `use terraform`, `terraform(...)`, `from:` | `AIN112` |
 | `external` | `AIN112` |
 | `network`, `ingress`, `hostname`, `certificate`, `registry` | `AIN112` |

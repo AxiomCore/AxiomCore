@@ -334,6 +334,21 @@ These come from `axiom infra check` and `axiom infra build`. See
 | `AIN301` | `{package}` is not an infrastructure package in AxiomDeps.toml (a path is not accepted)`{detail}`: declare it under [packages]; its kind is not `infrastructure`; it is already imported under another alias; there is no .axiom/AxiomPackages.lock; it has no entry in the package lock; the locked package file is not readable; the package does not match its lock entry | error | Declare the package with `kind = "infrastructure"`, build the imported project, then run `axiom packages resolve`. |
 | `AIN306` | `workload(backend: "{alias}")`: unknown alias; declare [projects.`{alias}`] with kind = "backend" in AxiomDeps.toml, or alias is not kind backend (it is `{kind}`) | error | Point `backend:` at a `[projects]` entry with `kind = "backend"`. |
 
+### Schedulers, deliveries and bucket notifications
+
+These come from `axiom infra check` and `axiom infra build`. Other problems
+with `scheduler`, `deliver` and `notify` use the general codes: an unknown
+time zone or a malformed `deliver` target is `AIN125`, a duplicate is
+`AIN114`, a notification to a topic or inside a composite kind is `AIN112`,
+and resources on different provider kinds are `AIN202`. See
+[Schedules](/infrastructure/schedules),
+[Background jobs on cloud queues](/infrastructure/messaging) and
+[Upload events](/infrastructure/object-events).
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN268` | notify cannot target `{queue}`: it has `ordering: perKey`, and object storage does not deliver events to an ordered (FIFO) queue | error | Notify a queue with `ordering: QueueOrdering.unordered`. |
+
 ### Backend imports
 
 The backend compiler (`axiom check`, `axiom build`, `axiom run`) prints these
@@ -351,7 +366,7 @@ for `use infrastructure`, `resource x(from:)` and `secret x(from:)`. See
 | `AIN326` | Interface failure `{code}` collides with a backend failure of a different declaration | error | Rename the backend failure or give it the interface failure's declaration. |
 | `AIN327` | Collection item model `{model}` lacks field `{field}` or has the wrong type (`{type}`) | error | Add the field: `String` for `key` and `sort`, `DateTime` for `expiry`. |
 | `AIN329` | Imported resource `{resource}` is never used | warning, editor only | Call the resource from an action, or remove it. The CLI drops it silently. |
-| `AIN330` | Integration `{integration}` needs provider-neutral integrations, which are not available yet; bind a separate hand-written resource | error | Use a hand-written resource for `multipart` or `serverCache`. |
+| `AIN330` | Integration `{integration}` needs provider-neutral integrations, which are not available yet; bind a separate hand-written resource. Or: Resource `{resource}` is used by serverCache, so it cannot also be used with .`{operation}`; declare a second resource from the same cache for direct use | error | Use a hand-written resource for `multipart`. A `serverCache` can use a resource `from:` a `cache` only, and only for the cache; see [Server cache on a cloud cache](/infrastructure/server-cache). |
 | `AIN340` | `secret {secret}(from:)` names `{reference}`, which is not a secret | error | Name an export under `Alias.Secrets`. |
 | `AIN341` | `{export}` has purpose `{purpose}`; this declaration says `{declared}` | error | Remove `purpose:` to take the export's purpose, or make it match. |
 
@@ -376,11 +391,20 @@ text form is `error[{code}]: {subject}: {message}`. See
 | `AIN310` | Environment `{env}` is not declared (declared: `{list}`); declares no emulated environment; declares several emulated environments; has no instances | error | Name a declared environment with `--env`, or declare one emulated environment. |
 | `AIN311` | No outputs for `{env}` provide `{values}`; run `axiom infra apply --env {env}` in `{folder}` to apply the environment. Also: Outputs for `{env}` are stale (from the link check, ending: run `axiom infra apply --env {env}` to apply the current plan (emulated environments only in this release)); outputs for `{env}` are for another environment (`{other}`), ending: run `axiom infra apply --env {env}` to apply the environment (emulated environments only in this release); no outputs for `{env}` give the server of `{resource}`; run `axiom infra apply --env {env}` | error | Apply the emulated environment with the command shown. `axiom run` applies it for you unless the plan replaces or deletes a resource. A live environment cannot be applied in this release. |
 | `AIN312` | Output attribute `{resource}.{attribute}` needed by adapter `{binding}` is absent | error | The environment's outputs lack a value an adapter needs. |
-| `AIN324` | `{name}` does not fit `{target}`: `{kind}` has no standard interface; it is already an interface resource; it declares its own configuration; `{name}.{op}` does not fit: no such operation, effect, input type, output type or failure differs | error | Make the backend resource's operations match the interface, or declare it with `from:`. |
+| `AIN324` | `{name}` does not fit `{target}`: `{kind}` has no standard interface; it is already an interface resource; it declares its own configuration; `{name}.{op}` does not fit: no such operation, effect, input type, output type or failure differs. For a bucket notification: `consumer:{name}` does not fit the bucket notifications of `{bucket}` on `{queue}`: its event payload must accept an ObjectEvent; or notify from `{bucket}` to `{queue}`: `{n}` consumers are routed to the queue, but at most 16 can receive one bucket's notifications | error | Make the backend resource's operations match the interface, or declare it with `from:`. For a notification, give the consumer's event an `ObjectEvent` payload, or route the consumer to another queue. See [Upload events](/infrastructure/object-events). |
 | `AIN325` | `bind(resource: "{name}")` names no backend resource; the resource is imported with from: and cannot also be bound; `bind(to:)` names `{to}`, which is not in the plan; the resource has no storage mapping, so the development database cannot serve it; the resource has no binding and no default provider | error | Fix the `bind`, or add one for the resource. |
 | `AIN328` | `{interface}` is not implemented by `{export}` | error | Rebuild both projects. |
 | `AIN330` | Integration `{integration}` on `{name}` needs provider-neutral integrations, which are not available yet; bind a separate hand-written resource | error | As for the backend code above. |
+| `AIN330` | Workload "`{workload}`": serverCache on `{resources}` uses a shared cache through cache/v1, which is Experimental and may change | warning | None needed. See [Server cache on a cloud cache](/infrastructure/server-cache). |
+| `AIN331` | `{target}` on cloud queue `{queue}`: the retry policy allows `{n}` attempts, but `deadLetter.after` is `{after}`; attempts must stay below `deadLetter.after` (every Retry consumes a delivery). Or: the retry policy waits up to `{ms}` ms, but a cloud queue holds a retry for at most 600000 ms | error | Lower `attempts` or raise the queue's `deadLetter(after:)`; keep `backoff` and `maxBackoff` at 10 minutes or less. |
+| `AIN332` | Workload "`{workload}`": delivery on a Pub/Sub queue is not available in a local GCP sandbox (the task-record store needs Firestore, which the sandbox does not serve); remove `deliver` to keep delivery on Redis in `{env}` | error | Remove `deliver` for emulated Google Cloud environments. |
 | `AIN333` | Grant on `{target}` needs a resource-side policy on a resource owned by another project; bind a resource this project owns | error | Bind a resource this project owns. |
+| `AIN334` | Workload "`{workload}`": `deliver(queue: {queue})` names `{target}`, which is not a job, consumer or webhook of backend `{backend}`. Or: `{targets}` is (are) routed to no queue; name it in a `deliver` or add `deliver(queue:, targets: ["*"])` | error | Fix the target name, or route every target. See [Background jobs on cloud queues](/infrastructure/messaging). |
+| `AIN335` | Workload "`{workload}`": `{target}` is routed to both `{queue}` and `{queue}`; route each delivery target once | error | Name the target in one `deliver` only. |
+| `AIN336` | Workload "`{workload}`": its jobs are routed to `{provider}` queues, but `{scheduler}` is on `{provider}`; choose a scheduler on the queues' provider | error | Use a scheduler on the same provider kind as the routed queues. |
+| `AIN337` | Schedule `{name}` of backend `{backend}`: `{reason}`; `{scheduler}` cannot fire it on `{provider}`. Reasons: an interval shorter than one minute; not a whole number of minutes; on `gcp`, not a whole divisor of an hour, not a whole number of hours, not a whole divisor of a day, or longer than a day | error | Change the schedule's timing to one the provider accepts. See [Interval rules](/infrastructure/schedules#interval-rules). |
+| `AIN338` | Workload "`{workload}`": backend `{backend}` has schedules and `{provider}` has `{n}` schedulers (`{list}`); add `scheduler:` to the workload | error | Add `scheduler: Schedulers.<name>` to the workload. |
+| `AIN339` | Workload "`{workload}`": queue `{queue}` carries `{targets}` but has no `deadLetter` in `{env}`; a queue that delivers tasks needs `deadLetter(after:)` | error | Add `deadLetter: deadLetter(after: <n>)` to the queue. |
 | `AIN340`, `AIN341` | As for the backend codes above, checked again against the contract the backend is linked with | error | Rebuild the backend. |
 | `AIN343` | Secret source for `{name}` (`{export}`) is not allowed on host hosted; hosted backends read axiom-cloud secrets only, and binding an infrastructure secret there is available in a later release. Also: Secret source (a `credential` configuration value) is not allowed on host hosted; declare a secret for `{name}` instead of a credential value | error | Hosted targets cannot read an imported secret yet. A `credential` field in a resource's own configuration is refused on hosted; an `httpClient` resource with no secret is not, and gets an empty credential. |
 | `AIN350` | `{env}` is a live environment: its authority needs an approved change set; link an emulated environment. Also: `{workload}` requests `{grants}`, not approved in `{env}`; link an emulated environment | error | Link an emulated environment. |
@@ -416,7 +440,8 @@ reader prints `AIN393` as `AIN393: contracts.{n}.baseUrlFrom: {message}`. See
 
 `axiom infra plan`, `apply`, `drift`, `destroy`, `outputs`, `status` and
 `axiom infra sandbox` print these codes, as `axiom infra: {code}: {message}`
-on stderr and as `error.code` with `--json`. A command can also fail with an
+on stderr and as `error.code` with `--json`. `axiom test --sandbox` prints
+them as `axiom test: {code}: {message}`. A command can also fail with an
 `AIN` code, such as `AIN112` for a live environment or `AIN303` for a project
 that does not compile. The exit status is 1 unless the row says otherwise.
 See [Plan and apply](/infrastructure/plan-and-apply) and
@@ -431,7 +456,7 @@ stable.
 
 | Code | Message | What to do |
 | --- | --- | --- |
-| `AXINFRA_CHANGE_APPROVAL_REQUIRED` | The change set has `{n}` flagged risk(s); pass the `--allow-*` switches it lists. Or: the change set needs `{flags}` (`--strict-flags`); nothing was applied. Exit status 4 | Review the change set, then pass the listed switches. See [Risks and approval](/infrastructure/plan-and-apply#risks-and-approval). |
+| `AXINFRA_CHANGE_APPROVAL_REQUIRED` | The change set has `{n}` flagged risk(s); pass the `--allow-*` switches it lists. Or: the change set needs `{flags}` (`--strict-flags`); nothing was applied. Or, from `sandbox purge`: purging `{queue}` deletes every message in it; confirm in a terminal or pass --yes; or not confirmed; nothing was purged from `{queue}`. Exit status 4 | Review the change set, then pass the listed switches. See [Risks and approval](/infrastructure/plan-and-apply#risks-and-approval). For `purge`, confirm at the prompt or pass `--yes`. |
 | `AXINFRA_RUN_DESTRUCTIVE` | The infrastructure of `{env}` has changes `axiom run` does not apply (`{action} {resource}`, …); it applies creates and in-place updates only. Review the plan with `axiom infra plan --env {env}`, then apply it in `{folder}`, followed by the `axiom infra apply` command with the switches it needs. Printed by `axiom run` as `Error: AXINFRA_RUN_DESTRUCTIVE: {message}` | Review the plan, run the `apply` command shown, then run the backend again. See [Apply from `axiom run`](/infrastructure/plan-and-apply#apply-from-axiom-run). |
 | `AXINFRA_CHANGE_PROTECTED` | `{resources}` is `protect`; change the declaration first (no flag overrides it). Exit status 4 | Change `removal: RemovalPolicy.protect` on the resource before you delete or replace it. |
 | `AXINFRA_CHANGE_STALE` | Change set inputs moved since it was computed: `{which}` | Run `axiom infra plan` again and apply the new change set. |
@@ -463,7 +488,7 @@ stable.
 | `AXINFRA_STATE_MISMATCH` | The state document belongs to another project, environment or instance | Restore the environment's own state file. |
 | `AXINFRA_STATE_VERSION` | The state was written by a newer Axiom CLI | Use that CLI version or a later one. |
 | `AXINFRA_STATE_MODE_MISMATCH` | A state row was written for another environment mode | Restore the environment's own state file. |
-| `AXINFRA_STATE_MISSING` | `{env}` has no state yet, or `{resource}` has no state row in `{env}` (`sandbox show`) | Run `axiom infra apply --env {env}` first. |
+| `AXINFRA_STATE_MISSING` | `{env}` has no state yet, or `{resource}` has no state row in `{env}` | Run `axiom infra apply --env {env}` first. |
 | `AXINFRA_STATE_IO` | A state file could not be read, written or moved aside | Check the permissions and free space of `.axiom/infrastructure/state`. |
 
 ### Documents
@@ -498,11 +523,25 @@ stable.
 | `AXINFRA_SANDBOX_CLASS` | `{resource}` (`{kind}` on `{provider}`) cannot run in a sandbox: it needs Docker, which the sandbox does not run; pin the resource to a live environment (sandbox class: unsupported). For a kind that does not need Docker the reason is only: pin the resource to a live environment. Or: `{resources}` is realised by the bundled local database | Remove the resource from the emulated environment. See [Providers and resource kinds](/infrastructure/sandbox#providers-and-resource-kinds). |
 | `AXINFRA_SANDBOX_NOT_READY` | No sandbox is running for `{env}`; or the sandbox for `{env}` is `{status}`; or has no deployer key; or has no logs yet | Run `axiom infra sandbox up`. |
 | `AXINFRA_SANDBOX_START_FAILED` | The emulator exited during start (status `{n}`), lost three port races in a row, or could not start; the end of its log follows | Read the log lines, then run `axiom infra sandbox up` again. |
-| `AXINFRA_SANDBOX_LOCKED` | Sandbox `{env}` is locked by `{pid}`, `{command}`; try again when it finishes | Wait for the other command, then run yours again. |
+| `AXINFRA_SANDBOX_LOCKED` | Sandbox `{env}` is locked by `{pid}`, `{command}`; try again when it finishes. Or: sandbox `{env}` is already watched by pid `{pid}`, `{command}` (since `{time}`); stop that watcher first | Wait for the other command, then run yours again. Only one [watcher](/infrastructure/developer-loop#one-watcher-per-sandbox) runs per sandbox. |
 | `AXINFRA_SANDBOX_IDENTITY` | The process on the sandbox port is not the recorded emulator, or engine process(es) are still running after the stop | Run `axiom infra sandbox status`; stop the process named if it is yours. |
 | `AXINFRA_SANDBOX_CONFIG_DRIFT` | The emulator does not reflect its configuration. Or: a sandbox for `{env}` made by an earlier version of the CLI is at `{path}`; it is stale. Run `axiom infra sandbox destroy --env {env}` to stop and remove it, then run the command again | For a configuration mismatch, run `axiom infra sandbox down`, then `up`. For a stale sandbox, run the `destroy` command shown. See [A sandbox made by an earlier CLI](/infrastructure/sandbox#a-sandbox-made-by-an-earlier-cli). |
-| `AXINFRA_SANDBOX_INSPECT` | `sandbox show` could not read the resource's data | Check that the sandbox is running. |
-| `AXINFRA_SANDBOX_IO` | A sandbox file or local HTTP call failed | Check the permissions and free space of `.axiom/infrastructure/.sandbox`. |
+| `AXINFRA_SANDBOX_INSPECT` | `sandbox show` or `purge` refused the request or could not read the data: `{input}` is not a resource of this project; names more than one resource; `{resource}` is not applied yet in `{env}`; `show` has no view for the kind; an option does not apply to the resource; --reveal applies to secrets only; --reveal prints a secret value only to a terminal; purge empties queues only | Do what the message says. See [Look inside the sandbox](/infrastructure/sandbox-inspect). |
+| `AXINFRA_SANDBOX_IO` | A sandbox file or local HTTP call failed. Also: `{file}` exists; --out writes a new file only | Check the permissions and free space of `.axiom/infrastructure/.sandbox`. Give `--out` a path that does not exist. |
+| `AXINFRA_SEED_KIND` | `{file}`: a `{kind}` takes no seed data; seeds are for bucket, collection, queue and secret | Remove the seed file. See [Seed data](/infrastructure/seeds). |
+| `AXINFRA_SEED_INVALID` | `{file}` (at `{field}`): `{reason}`, such as not JSON, an unknown field, a missing key field, a duplicate key or `dedup`, a resource that is not in the plan or is imported, a file outside the project, a size limit, or a live environment. Never shows a seeded value | Fix the seed file as the message says. |
+
+### Test runs
+
+`axiom test --sandbox` prints these, then
+`axiom test: the sandbox could not be prepared; no test ran against it`, and
+exits with status 2. See [Test on a sandbox](/infrastructure/testing-on-a-sandbox).
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_TEST_NO_INFRASTRUCTURE` | `{backend}` imports no infrastructure; `--sandbox` tests a backend that does. Run `axiom test` without it | Run `axiom test` without `--sandbox`. |
+| `AXINFRA_TEST_REMOTE_SUITE` | a sandbox run tests the local backend only: suite baseUrl is not a loopback address: `{suite}` (`{url}`) | Remove the suite's `baseUrl`, point it at a loopback address, or leave the suite out with `--tag`. |
+| `AXINFRA_TEST_BACKEND` | start the backend: `{error}`; or the backend exited with code `{n}` before it served; or the backend did not listen on port `{port}` within 180 s, followed by the end of its log | Read the log lines. Run the backend with `axiom run` to see the failure. |
 
 ## Other diagnostic code families
 

@@ -107,6 +107,8 @@ An interpolation whose placeholders are all known, such as
 | `import "path.acore"` | any file | See [Manifest](/infrastructure/manifest#entry-file-and-imports). |
 | `use infrastructure Alias from "alias"` | any file, top level | Imports an infrastructure package declared in the manifest. See [Cross-project imports](/infrastructure/cross-project). |
 | `workload name(...) { bind(...) }` | top level | See [Declare a workload](/infrastructure/link#declare-a-workload). |
+| `scheduler name(...)` | top level | See [Schedules](/infrastructure/schedules). |
+| `notify(from:, events:, to:)` | top level | See [Upload events](/infrastructure/object-events). |
 
 ## `provider`
 
@@ -337,6 +339,7 @@ nearest member suggested.
 | `BucketAccess` | `private`, `publicRead` |
 | `CorsMethod` | `get`, `head`, `put`, `post`, `delete` |
 | `QueueOrdering` | `unordered`, `perKey` |
+| `BucketEvent` | `created`, `deleted` |
 | `CacheEngine` | `valkey8` |
 | `SqlEngine` | `postgres16`, `postgres17` |
 | `SqlSize` | `dev`, `small`, `medium`, `large`, `xlarge` |

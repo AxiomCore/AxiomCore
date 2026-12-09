@@ -243,6 +243,10 @@ With `--json`, the object holds the change set fields of `plan`, plus
 `complete`, `serial` (the new state serial), `retained`, `scheduled`,
 `outputsPath` and `fidelity`.
 
+In the sandbox, `apply` then loads the [seed data](/infrastructure/seeds) of
+every resource that has not been seeded yet and prints a `Seeds loaded:`
+line. With `--json`, the result is under `seeds`.
+
 ### Apply a saved change set
 
 `apply --plan change.json` applies exactly the change set `plan` wrote. It is

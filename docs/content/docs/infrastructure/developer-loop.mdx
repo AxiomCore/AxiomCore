@@ -1,0 +1,220 @@
+---
+title: Watch mode
+description: Keep an emulated environment's sandbox in step with your infrastructure source with axiom infra sandbox up --watch and axiom run --watch, and confirm changes that would lose data.
+pageType: reference
+---
+
+Watch mode keeps the sandbox in step with your source. Each time you save an
+infrastructure file, the CLI compiles the project, plans the change against
+the running sandbox and applies it. A new queue or bucket is live in a few
+seconds, in the same emulator, without a restart. A change that would delete
+or replace data waits for you to confirm it.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Watch mode is Experimental and is not in any released Axiom CLI yet. Its
+output, prompts and event log can change between releases.
+</StatusNote>
+
+```mermaid title="One watch round"
+flowchart LR
+  E[file saved] --> C[compile]
+  C --> P[plan against the sandbox]
+  P --> D{deletes or replaces data?}
+  D -- no --> A[apply now]
+  D -- yes --> T{terminal?}
+  T -- yes --> Q[ask y/N]
+  T -- no --> H[hold and print the apply command]
+  Q -- y --> A
+  Q -- n --> H
+```
+
+## Start watching
+
+From the infrastructure project:
+
+```bash title="Terminal: infra/"
+axiom infra sandbox up --watch
+```
+
+```text title="Output"
+Sandbox `sandbox` is ready.
+AWS: started aws-emulator at http://127.0.0.1:56949 (pid 30667, port 56949, ready in 11573 ms)
+Classes: bucket.uploads emulated, secret.paymentKey emulated, sqlDatabase.main localEngine
+[23:00:56] applied 3 change(s)
+  created bucket.uploads
+  created secret.paymentKey
+  created sqlDatabase.main
+Watching /work/shop/infra for changes to `sandbox` (Ctrl-C stops watching; the sandbox keeps running).
+```
+
+`up --watch` starts or reuses the sandbox as [`sandbox up`](/infrastructure/sandbox#axiom-infra-sandbox-up)
+does, applies the project once, then keeps watching. It takes `--env <NAME>`
+like every sandbox command; without it, the project must have exactly one
+emulated environment.
+
+Add a queue to the source and save:
+
+```acore title="Acore excerpt: infra/main.acore"
+queue orders(visibility: 30s)
+```
+
+```text title="Output"
+[23:00:59] applied 1 change(s)
+  created queue.orders
+```
+
+Press Ctrl-C to stop watching. The sandbox keeps running, as after `up`:
+
+```text title="Output"
+Stopped watching. The sandbox keeps running; stop it with `axiom infra sandbox down --env sandbox`.
+```
+
+## What applies at once and what is held
+
+Every round prints one line per resource: `created`, `kept` (a stateful
+resource updated in place) or `lost` (data a replace or delete removes).
+
+| Change | In watch mode |
+| --- | --- |
+| Creates, in-place updates, replacing a resource that holds no data, authority and exposure changes | Applied at once |
+| Deleting or replacing a `bucket`, `queue`, `topic`, `subscription`, `collection`, `secret`, `encryptionKey` or `sqlDatabase` | Held |
+| Any change the plan marks as losing data | Held |
+
+When any action is held, the whole change set is held, so what you confirm is
+exactly the change set that was planned. The list of held kinds is wider than
+the data-loss risk of [`axiom infra plan`](/infrastructure/plan-and-apply#risks-and-approval):
+replacing a queue loses its messages, so a queue is held too.
+
+### Confirm at a terminal
+
+With a terminal on standard input, watch shows the held actions and asks:
+
+```text title="Output"
+Held: these changes delete or replace data and are not applied in watch mode until confirmed:
+  replace queue.orders (replaces a queue: ordering changed)
+  lost queue.orders messages (replaced: ordering changed)
+Apply these changes? [y/N] y
+[23:01:18] applied 1 change(s)
+  lost queue.orders messages (replaced: ordering changed)
+```
+
+Any answer other than `y` or `yes` applies nothing and prints
+`Nothing applied. Watching for the next change.` Watch asks again at the
+next save that still plans a held change.
+
+### Without a terminal
+
+In CI, from an agent or with standard input from a pipe, a held set is never
+applied. Watch prints it once with the command that applies it, then keeps
+watching:
+
+```text title="Output"
+Held: these changes delete or replace data and are not applied in watch mode until confirmed:
+  replace queue.orders (replaces a queue: ordering changed)
+  lost queue.orders messages (replaced: ordering changed)
+Not applied: watch applies these only after confirmation at a terminal. Review and apply them in /work/shop/infra:
+  axiom infra apply --env sandbox --allow-replace
+```
+
+No flag confirms a held set in advance: `up --watch` does not accept `--yes`.
+Run the printed `axiom infra apply` command yourself, or edit the source so
+the change no longer deletes or replaces data. The next plan then applies
+without a prompt.
+
+## Which files are watched
+
+- The files the last compile read: the project's `.acore` sources, its
+  `AxiomDeps.toml`, Terraform inputs and the projects lock. The list is
+  refreshed after each compile, so a newly imported file is watched from the
+  next change.
+- Any new `.acore`, `.toml`, `.tf` or `.tfvars` file, even before a compile
+  lists it.
+- The `seeds/` folder. See [Seed data](/infrastructure/seeds).
+
+Folders whose name starts with a dot, including `.axiom/`, are never watched.
+Saves that arrive within 300 ms of each other are planned once.
+
+A source that does not compile prints its diagnostics and keeps watching; the
+next save tries again. Every other error is printed the same way and the loop
+continues.
+
+## The engine stops or changes
+
+Watch checks the emulator every 5 seconds. If it has stopped, watch starts it
+again on the same port with its saved data and applies the plan:
+
+```text title="Output"
+[23:01:15] restarted the sandbox engine (pid 30667 is not running): pid 34405, port 56949; data kept
+```
+
+If the emulator is lost three times within 60 seconds, watch stops with exit
+status 1 and prints the end of the emulator's log.
+
+## One watcher per sandbox
+
+Only one watcher can run for an environment. A second one fails at once:
+
+```text title="Output"
+Error: AXINFRA_SANDBOX_LOCKED: sandbox "sandbox" is already watched by pid 30615, "axiom infra sandbox up --watch" (since 2026-12-08T23:00:34Z); stop that watcher first
+```
+
+Other commands still work while watch runs. `show`, `status` and `logs` read
+the sandbox, and `axiom infra apply` takes the sandbox lock as usual; watch
+plans against the new state on its next round.
+
+## axiom run --watch
+
+For a backend that imports infrastructure, `axiom run --watch` watches the
+infrastructure project as `up --watch` does, and also runs the backend:
+
+```bash title="Terminal: backend/"
+axiom run main.acore --watch
+```
+
+| Change | What happens to the backend |
+| --- | --- |
+| An infrastructure change that changes no generated file of the backend, such as a queue no backend binds | Keeps running: `backend unchanged (no binding changed); it keeps running` |
+| An infrastructure change that changes the backend's generated `deployment.json`, `delivery.json` or `secrets.toml` | Restarted: `restarting the backend (its bindings changed)` |
+| A backend source change (`.acore`, `.toml` or `.json` under the backend folder) | Restarted: `restarting the backend (its source changed)` |
+| The backend exits on its own | Started again after the next change |
+
+The backend is restarted, not reloaded, because its providers are built when
+it starts. A held infrastructure change behaves as above and leaves the
+backend running. On Ctrl-C the backend stops and the sandbox keeps running.
+
+The watched sandbox is the one `axiom run` would use; see
+[Link and run](/infrastructure/link#run-a-backend-with-axiom-run).
+
+## The event log
+
+Watch, and every sandbox command, appends one line per event to
+`.axiom/infrastructure/.sandbox/<env>/events.jsonl`. The
+[Inspector sandbox page](/infrastructure/inspector-sandbox) shows the most
+recent ones.
+
+```json title="One line of events.jsonl"
+{"format":"axiom-sandbox-event/v1","at":"2026-12-08T23:00:56.102Z","environment":"sandbox","kind":"apply","summary":"created bucket.uploads; created secret.paymentKey; created sqlDatabase.main","changeSha256":"e9d4251c8688cafd709e3f04823a2b16147b8521f08f181208ed8a4692e62b5b","actor":"watch"}
+```
+
+| Field | Values |
+| --- | --- |
+| `format` | `axiom-sandbox-event/v1` |
+| `at` | UTC time with milliseconds |
+| `environment` | The environment name |
+| `kind` | `up`, `down`, `reset`, `destroy`, `plan`, `apply`, `held`, `confirmed`, `declined`, `engineRestart`, `seed` or `error` |
+| `summary` | What happened, naming resources only |
+| `changeSha256` | The digest of the change set applied or held, when there is one |
+| `actor` | `watch`, `cli`, `run` or `test` |
+
+Each line is one JSON object of at most 4 KiB. The file is rotated at 1 MiB.
+No secret, key, message body or object content is ever written to it.
+Starting and stopping a watcher are written as `up` and `down` lines with
+actor `watch`. `destroy` deletes the folder that holds the log, so it leaves
+no line.
+
+## Related
+
+- [Sandbox](/infrastructure/sandbox)
+- [Look inside the sandbox](/infrastructure/sandbox-inspect)
+- [Seed data](/infrastructure/seeds)
+- [Plan and apply](/infrastructure/plan-and-apply)

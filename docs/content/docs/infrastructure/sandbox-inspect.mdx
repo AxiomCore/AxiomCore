@@ -1,0 +1,266 @@
+---
+title: Look inside the sandbox
+description: Read the objects, messages, items, subscriptions, secrets, keys and captured mail in a sandbox with axiom infra sandbox show, and empty a queue with sandbox purge.
+pageType: reference
+---
+
+`axiom infra sandbox show` reads one resource's data in a running sandbox:
+the objects in a bucket, the messages waiting in a queue, the items in a
+collection, and so on. It never changes anything. `axiom infra sandbox purge`
+is the one command beside it that does: it empties a queue.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+`sandbox show` and `sandbox purge` are Experimental and are not in any
+released Axiom CLI yet. Their output and the `axiom-sandbox-show/v1` document
+can change between releases.
+</StatusNote>
+
+```text title="Usage"
+axiom infra sandbox show [OPTIONS] <RESOURCE> [KEY]
+axiom infra sandbox purge [OPTIONS] <QUEUE>
+```
+
+## Name a resource
+
+`<RESOURCE>` is one of:
+
+| Form | Example | Meaning |
+| --- | --- | --- |
+| Logical id | `bucket.uploads` | The resource with that id. |
+| Bare name | `uploads` | The resource with that name, when no other kind has a resource of the same name. |
+| `mail` | `mail` | Mail the sandbox captured instead of sending. |
+
+The physical name and native ids come from the environment's state: what the
+sandbox actually holds after the last apply. A resource the project declares
+but that was never applied fails with `AXINFRA_SANDBOX_INSPECT`:
+
+```text title="Output"
+axiom infra: AXINFRA_SANDBOX_INSPECT: bucket.uploads is not applied yet in `sandbox`; run `axiom infra apply --env sandbox`
+```
+
+A bare name that matches several resources is refused, listing them; use the
+full id.
+
+## Options
+
+| Option | Applies to | Meaning |
+| --- | --- | --- |
+| `--env <NAME>` | all | The environment. Defaults to the single emulated environment. |
+| `--limit <N>` | lists | The most items to list. Defaults to 50; at most 1000. |
+| `--next <TOKEN>` | bucket and collection lists | Continue from the token the previous page printed. |
+| `--prefix <PREFIX>` | bucket lists | Only object keys that start with this prefix. |
+| `[KEY]` | buckets | Show one object instead of the list. |
+| `--key <VALUE>` | collections | Look up items by partition key value. |
+| `--sort <VALUE>` | collections, with `--key` | Look up one item by its sort key value too. |
+| `--to <ADDRESS>` | `mail` | Only mail sent to this address. |
+| `--id <ID>` | `mail` | One captured message by id. |
+| `--reveal` | secrets | Show the secret's value. See [Secrets](#secrets). |
+| `--out <FILE>` | an object, or a secret with `--reveal` | Write the bytes to a new file, readable by its owner only. |
+| `--json` | all | Print the [`axiom-sandbox-show/v1`](#json-output-axiom-sandbox-showv1) document. |
+
+An option that does not apply to the resource is refused rather than ignored:
+
+```text title="Output"
+axiom infra: AXINFRA_SANDBOX_INSPECT: --key/--sort does not apply to topic.orderEvents
+```
+
+## What each kind shows
+
+| Kind | `show` reads | View |
+| --- | --- | --- |
+| `bucket` | The objects, with key, size and last change. With `[KEY]`, one object. | `objects`, `object` |
+| `queue` | The messages, without receiving them. | `messages` |
+| `collection` | The items. With `--key` (and `--sort`), the matching items. | `items`, `item` |
+| `topic` | The subscriptions on the topic. | `subscriptions` |
+| `subscription` | Its topic, protocol, endpoint, raw delivery and filter. | `subscription` |
+| `secret` | Its versions and dates. Never the value without `--reveal`. | `secret` |
+| `encryptionKey` | Its key id, state, usage, key spec and rotation. | `key` |
+| `mail` | Captured messages, with sender, recipients and subject. | `mail` |
+
+Other kinds have no view. A `sqlDatabase` runs on your machine, not in the
+sandbox; `show` points you at `axiom database` for it. Any other kind is
+refused with the list of kinds `show` supports.
+
+On a Google Cloud emulator, `show` reads buckets only.
+
+### Buckets
+
+```bash title="Terminal: infra/"
+axiom infra sandbox show bucket.uploads --prefix docs/
+axiom infra sandbox show bucket.uploads docs/hello.txt
+```
+
+```text title="Output: one object"
+bucket.uploads (shop-infra-uploads-sandbox-wx2kqpyy) docs/hello.txt: text/plain, 14 B
+hello sandbox
+```
+
+`show` prints the first 64 KiB of an object when it is UTF-8 text. For
+anything else it prints the content type and size. To get the bytes, write
+them to a file:
+
+```bash title="Terminal: infra/"
+axiom infra sandbox show bucket.uploads blob.bin --out ./blob.bin
+```
+
+`--out` writes a new file only, readable by its owner (mode `0600`), and never
+overwrites one that exists. It writes objects up to 256 MiB.
+
+When a list has more items than `--limit`, the output ends with
+`More: --next <token>`; pass that token to read the next page.
+
+### Queues
+
+```text title="Output: axiom infra sandbox show queue.orders"
+queue.orders (shop-infra-orders-sandbox-isp3hb): 2 message(s), peeked (not received)
+  7d24deef-4dc2-4e94-8d87-8dd5eab65442  received 1x  in flight  {"order":1}
+  0651ac1d-8fa7-463c-a04d-56854904890a  received 0x  visible  {"order":2}
+```
+
+`show` peeks at a queue: it does not receive messages, so their receive
+counts and visibility stay as they were, and a backend consuming the queue is
+not disturbed. A message another reader has received is listed as
+`in flight`. Receipt handles are never printed; JSON shows `<redacted>` in
+their place.
+
+### Collections
+
+```text title="Output: axiom infra sandbox show collection.sessions"
+collection.sessions (shop-infra-sessions-sandbox-3uogvr): 2 item(s)
+  {"n":3,"pk":"s1","user":"ada"}
+  {"pk":"s2","user":"bob"}
+```
+
+Without `--key`, `show` scans the collection page by page. With `--key`, it
+reads the items with that partition key; with `--key` and `--sort`, the one
+item. A lookup that finds nothing prints `no items` and, in JSON, the note
+`no item has this key`.
+
+### Secrets
+
+```text title="Output: axiom infra sandbox show secret.paymentKey"
+secret.paymentKey (shop-infra-paymentKey-sandbox-birsr3lz)
+  arn          arn:aws:secretsmanager:us-east-1:000000000000:secret:shop-infra-paymentKey-sandbox-birsr3lz-LQCESC
+  created      2026-12-08T19:38:10Z
+  last changed 2026-12-08T19:38:17Z
+  rotation     false
+  version 0a43bfa5-ff0a-42bc-81af-5b42599d3c1a  AWSCURRENT  2026-12-08T19:38:17Z
+```
+
+A secret's value is never part of the normal output or of the JSON document.
+`--reveal` shows it in two cases only:
+
+| Command | Result |
+| --- | --- |
+| `show secret.x --reveal` with standard output on a terminal | The value is printed after the details, on a `Value:` line. |
+| `show secret.x --reveal --out FILE` | The value is written to a new file, readable by its owner only. The output says where. |
+| `show secret.x --reveal` piped, or with `--json` and no `--out` | Refused. Nothing is read. |
+
+```text title="Output: axiom infra sandbox show secret.paymentKey --reveal | cat"
+axiom infra: AXINFRA_SANDBOX_INSPECT: --reveal prints a secret value only to a terminal; to keep it, write it to a new file with --out FILE
+```
+
+The [Inspector sandbox page](/infrastructure/inspector-sandbox) has no way to
+reveal a value.
+
+## Fidelity notes
+
+When the last [fidelity report](/infrastructure/sandbox#the-fidelity-report)
+has something to say about the resource or its emulator, `show` adds it on a
+`Note:` line, such as `class localEngine` or `probe failed: missingGrant`.
+In JSON these are the strings in `notes`.
+
+## JSON output: `axiom-sandbox-show/v1`
+
+`--json` prints one document. The Inspector's `GET /api/v1/sandbox/show`
+returns the same document.
+
+```json title="Output: axiom infra sandbox show queue.orders --json"
+{
+  "command": "sandbox show",
+  "environment": "sandbox",
+  "exitCode": 0,
+  "format": "axiom-sandbox-show/v1",
+  "items": [
+    {
+      "attributes": {
+        "ApproximateReceiveCount": "0",
+        "SentTimestamp": "1796758695160"
+      },
+      "body": "{\"order\":2}",
+      "md5OfBody": "34f5e526ff8636eff39f267dc90a3b9f",
+      "messageAttributes": {},
+      "messageId": "0651ac1d-8fa7-463c-a04d-56854904890a",
+      "receiptHandle": null
+    }
+  ],
+  "kind": "queue",
+  "next": null,
+  "notes": [],
+  "ok": true,
+  "physicalName": "shop-infra-orders-sandbox-isp3hb",
+  "provider": "aws",
+  "resource": "queue.orders",
+  "truncated": false,
+  "view": "messages"
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `format` | string | `axiom-sandbox-show/v1` |
+| `environment` | string | The environment. |
+| `resource` | string | The logical id, or `mail`. |
+| `kind` | string | `bucket`, `queue`, `collection`, `topic`, `subscription`, `secret`, `encryptionKey` or `mail`. |
+| `provider` | string | `aws` or `gcp`. |
+| `physicalName` | string or null | The name in the emulator, from state. |
+| `view` | string | `objects`, `object`, `messages`, `items`, `item`, `subscriptions`, `subscription`, `secret`, `key` or `mail`. |
+| `items` | array of objects | The entries of the view. See the table below. |
+| `next` | string or null | The token for the next page. |
+| `truncated` | boolean | More items exist than were returned. |
+| `notes` | array of strings | [Fidelity notes](#fidelity-notes). |
+
+The CLI adds `command`, `ok` and `exitCode`, as every `--json` output does;
+the Inspector API does not.
+
+| View | Each item has |
+| --- | --- |
+| `objects` | `key`, `size`, and `lastModified` and `etag` when the emulator reports them. |
+| `object` | `key`, `size`, `contentType`, `truncated`, and `text` when the first 64 KiB are UTF-8. Never the raw bytes. With `--out`, also `writtenTo` and `writtenBytes`. |
+| `messages` | `messageId`, `body`, `receiptHandle` (`null` when visible, `<redacted>` when in flight), `attributes`, `messageAttributes`. |
+| `items`, `item` | The item as the emulator stores it. |
+| `subscriptions` | `subscriptionArn`, `protocol`, `endpoint`, `pendingConfirmation`. |
+| `secret` | `name`, `versions`, dates and rotation. Never a value. With `--reveal --out`, also `valueWrittenTo`. |
+| `mail` | `id`, `source`, `to`, and the other captured headers. |
+
+## axiom infra sandbox purge
+
+Delete every message in a sandbox queue.
+
+```bash title="Terminal: infra/"
+axiom infra sandbox purge queue.orders
+```
+
+| Argument or option | Meaning |
+| --- | --- |
+| `<QUEUE>` | The queue's logical id or bare name. |
+| `--env <NAME>` | The environment. Defaults to the single emulated environment. |
+| `--yes` | Purge without asking. |
+
+At a terminal, `purge` asks `Delete every message in queue.orders (…)? [y/N]`.
+Without a terminal, or with `CI` set, it needs `--yes`; otherwise it refuses
+with exit status 4 and purges nothing:
+
+```text title="Output"
+axiom infra: AXINFRA_CHANGE_APPROVAL_REQUIRED: purging queue.orders deletes every message in it; confirm in a terminal or pass --yes
+```
+
+`purge` empties visible and in-flight messages. It works on queues in the AWS
+sandbox only; any other resource is refused.
+
+## Related
+
+- [Sandbox](/infrastructure/sandbox)
+- [Watch mode](/infrastructure/developer-loop)
+- [Seed data](/infrastructure/seeds)
+- [Inspector sandbox page](/infrastructure/inspector-sandbox)

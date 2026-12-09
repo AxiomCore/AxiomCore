@@ -126,6 +126,10 @@ sandbox.
 
 Start the environment's sandbox, installing the emulator on first use.
 
+| Option | Meaning |
+| --- | --- |
+| `--watch` | Keep running, and plan and apply each change to the infrastructure sources. See [Watch mode](/infrastructure/developer-loop). |
+
 `up` reuses a sandbox that is already running with the same configuration,
 and recovers one left behind by an interrupted command: if the CLI was
 stopped while the emulator was starting, the next `up` finds the recorded
@@ -223,22 +227,19 @@ Logs over 50 MB are rotated by the next `status` or `up`.
 
 Show one resource's data in the sandbox, read-only.
 
-| Argument or option | Meaning |
-| --- | --- |
-| `<RESOURCE>` | The resource's logical id, such as `bucket.uploads`. |
-| `--limit <N>` | The most items to list. Defaults to 50. |
-
-For a bucket, `show` lists its objects:
-
 ```text title="Output: axiom infra sandbox show bucket.uploads"
 bucket.uploads (shop-infra-uploads-sandbox-5wbg6vwf): 2 object(s)
-  avatars/ada.png  48213 B
-  avatars/grace.png  51022 B
+  avatars/ada.png  48213 B  2026-12-08T19:38:13Z
+  avatars/grace.png  51022 B  2026-12-08T19:38:14Z
 ```
 
-For any other kind, it prints the resource's physical name, status and the
-names of its attributes. A resource that was never applied fails with
-`AXINFRA_STATE_MISSING`.
+`show` lists a bucket's objects or shows one object, peeks at a queue's
+messages without receiving them, scans or looks up a collection's items,
+lists a topic's subscriptions and shows the settings of subscriptions,
+secrets and keys. A secret's value appears only with `--reveal`.
+`axiom infra sandbox purge` empties a queue. See
+[Look inside the sandbox](/infrastructure/sandbox-inspect) for every option
+and the JSON format.
 
 ## axiom infra sandbox reset
 
@@ -252,7 +253,8 @@ The sandbox must be running. The emulator keeps running on the same port.
 The environment's old state is
 moved aside to a file beside it ending in `.retired-<time>`, and its outputs
 are removed, because the resources they describe are gone. The new apply
-gives resources new physical names.
+gives resources new physical names and loads every
+[seed file](/infrastructure/seeds) again.
 
 ## axiom infra sandbox down
 
@@ -361,6 +363,10 @@ again. A version quarantined on purpose is refused with
 | `.axiom/infrastructure/.sandbox/<env>/fidelity.json` | The last fidelity report. |
 | `.axiom/infrastructure/.sandbox/<env>/logs/` | The emulator's logs. |
 | `.axiom/infrastructure/.sandbox/<env>/aws/` | The emulator's data, kept across `down` and `up`. |
+| `.axiom/infrastructure/.sandbox/<env>/events.jsonl` | The [event log](/infrastructure/developer-loop#the-event-log): one line per up, apply, reset, hold, seed and error. |
+| `.axiom/infrastructure/.sandbox/<env>/seeded.json` | What [seed data](/infrastructure/seeds) was loaded, readable by its owner only. |
+| `.axiom/infrastructure/.sandbox/<env>/watch.pid` | The running watcher, while `up --watch` runs. |
+| `.axiom/infrastructure/sandbox/.test/<run id>/` | A [test run](/infrastructure/testing-on-a-sandbox), removed when the run ends. |
 
 Add `.axiom/` to `.gitignore`. The sandbox folder is separate from
 `.axiom/infrastructure/<env>/`, which holds the environment's outputs and the
@@ -388,6 +394,10 @@ afterwards: the environment's state is moved aside, as for `reset`.
 ## Related
 
 - [Plan and apply](/infrastructure/plan-and-apply)
+- [Watch mode](/infrastructure/developer-loop)
+- [Look inside the sandbox](/infrastructure/sandbox-inspect)
+- [Seed data](/infrastructure/seeds)
+- [Test on a sandbox](/infrastructure/testing-on-a-sandbox)
 - [Local development](/infrastructure/local-development)
 - [Link and run](/infrastructure/link)
 - [Error codes](/reference/error-codes#infrastructure-engine-and-sandbox-codes-axinfra)

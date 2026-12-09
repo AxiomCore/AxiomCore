@@ -176,8 +176,10 @@ not a case your flow handles: it aborts the action as a provider fault. A
 backend failure with the same code as an interface failure must have the same
 declaration (`AIN326`).
 
-Integrations such as `multipart` and `serverCache` cannot use a `from:`
-resource yet (`AIN330`). Declare a separate hand-written resource for them.
+Integrations such as `multipart` cannot use a `from:` resource yet
+(`AIN330`). Declare a separate hand-written resource for them. A
+`serverCache` can use a resource declared `from:` a `cache`; see
+[Server cache on a cloud cache](/infrastructure/server-cache).
 
 ## 5. Import secrets with `secret x(from:)`
 

@@ -75,12 +75,17 @@ kind = "backend"
 | `memory` | `Size` | `512Mi` | `128Mi` to `32Gi` (`AIN125`). |
 | `instances` | `scale(min:, max:)` | | `min` 0 to 100, `max` 1 to 1000, and `min` at most `max` (`AIN125`). `min: 0` on an `aws` provider is `AIN201`. |
 | `ingress` | `Ingress` | `Ingress.internal` | `none`, `internal` or `public`. |
+| `scheduler` | `Schedulers.<name>` | the only scheduler on the workload's provider | Which scheduler fires the backend's schedules. See [Schedules](/infrastructure/schedules#choose-a-workloads-scheduler). |
 
 `memory`, `instances` and `ingress` are checked but not used yet: nothing is
 provisioned for a workload. Other arguments (`labels`, `name`, `network`, `on`,
 `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention`) are
 `AIN112`, and so is a `workload` inside a composite-kind body. Two workloads
 with one name are `AIN114`. A workload is never part of the public contract.
+
+Besides `bind`, a workload can hold `deliver` children, which route the
+backend's jobs, consumers and webhooks to queues. See
+[Background jobs on cloud queues](/infrastructure/messaging).
 
 ## Bind backend resources
 
@@ -154,7 +159,7 @@ infra/.axiom/infrastructure/<environment>/<workload>/
 | `deployment.json` | The backend deployment (`axiom-server-deployment/v1`): one binding per backend resource, the operations granted, the capabilities and authentication. It holds references to configuration values, never the values. |
 | `link.json` | The link record (`axiom-infrastructure-link/v1`): the digests of the inputs, each binding and where it came from, the authority the workload requests and the cloud permissions that authority maps to, each configuration name and its source, the secrets, and the digests of the generated files. |
 | `secrets.toml` | Secret bindings for this environment (`axiom-secret-bindings/v1`). See [Secrets](#secrets). |
-| `delivery.json` | The delivery deployment, when the backend plan declares delivery. |
+| `delivery.json` | The delivery deployment, when the backend plan declares delivery: Redis (`axiom-delivery-deployment/v1`), or the infrastructure project's queues (`axiom-delivery-deployment/v2`) when the workload has a `deliver`. See [Background jobs on cloud queues](/infrastructure/messaging). |
 | `outputs.json` | The environment's outputs, filtered to what this workload reads. |
 
 Every file is readable by its owner only, and so are its folders. A link that
@@ -362,9 +367,12 @@ error[AIN362]: files: `files` needs the awsS3 adapter, which this Axiom server d
 axiom run: AIN362: the backend cannot start: `files` needs the awsS3 adapter
 ```
 
-`--bindings`, `--delivery`, `--fixtures`, `--identities` and `--watch` do not
-apply to a backend that imports infrastructure: its deployment comes from the
-link step. `axiom run` with `--deployment` uses the deployment you pass instead
+`--bindings`, `--delivery`, `--fixtures` and `--identities` do not apply to a
+backend that imports infrastructure: its deployment comes from the link step.
+`--watch` keeps the sandbox in step with the infrastructure source and
+restarts the backend when its bindings or source change; see
+[Watch mode](/infrastructure/developer-loop#axiom-run---watch). `axiom run`
+with `--deployment` uses the deployment you pass instead
 and does not link.
 
 ## Generate a deployment with `axiom server deployment`

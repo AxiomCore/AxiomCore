@@ -1,0 +1,212 @@
+---
+title: Background jobs on cloud queues
+description: Route a backend's jobs, consumers and webhooks to the queues of an infrastructure project with deliver, the dead-letter rule, the task-record store and the delivery files the link step writes.
+pageType: reference
+---
+
+A backend's jobs, consumers and webhooks run through a delivery queue. By
+default that queue is a Redis server (see
+[Events, jobs and schedules](/backend/events-and-jobs)). With `deliver`, a
+workload sends them to queues the infrastructure project declares instead:
+Amazon SQS on AWS, Pub/Sub on Google Cloud. The link step writes the delivery
+files, and the engine creates a small collection that holds the state of each
+task.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+`deliver` and delivery on cloud queues are Experimental and are not in any
+released Axiom CLI yet. The source forms, checks and generated files can
+change between releases.
+</StatusNote>
+
+## Route delivery to queues
+
+```acore title="Acore excerpt: infra/main.acore"
+queue orders(deadLetter: deadLetter(after: 5))
+queue mail(visibility: 60s, deadLetter: deadLetter(after: 5))
+
+workload api(backend: "shop", runtime: WorkloadRuntime.container) {
+  deliver(queue: Queues.mail, targets: ["job:sendReceipt", "webhook:stripe"])
+  deliver(queue: Queues.orders)
+}
+```
+
+Here the `sendReceipt` job and the `stripe` webhook go to `mail`, and every
+other job, consumer and webhook of the `shop` backend goes to `orders`.
+
+### `deliver`
+
+A child of `workload`. Each `deliver` routes delivery targets to one queue.
+
+| Argument | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `queue` | `Queues.<name>` | required | A queue of this project on the workload's provider kind. |
+| `targets` | list of strings | `["*"]` | 1 to 256 targets. |
+
+| Target | Routes |
+| --- | --- |
+| `job:<name>` | The backend's `job <name>`. |
+| `consumer:<name>` | The backend's `consumer <name>`. |
+| `webhook:<name>` | The backend's `webhook <name>`. |
+| `*` | Every target of the backend that no other `deliver` names. |
+
+A workload with no `deliver` keeps delivery on Redis, unchanged. A workload
+with at least one `deliver` must route every target of its backend: name each
+one, or add a `deliver` with `*`.
+
+### Compile-time checks
+
+| Problem | Code |
+| --- | --- |
+| `queue` names something other than a queue | `AIN141` |
+| `queue` is imported from another project | `AIN265` |
+| The queue is on another provider kind than the workload | `AIN202` |
+| A target that is not `*`, `job:<name>`, `consumer:<name>` or `webhook:<name>` | `AIN125` |
+| Two `deliver` children with the same queue, a target listed twice, or two `deliver` children with `*` | `AIN114` |
+
+## The dead-letter rule
+
+Every queue that carries tasks needs a dead-letter queue, so a task that keeps
+failing ends up somewhere you can inspect instead of being retried forever.
+The link step refuses a routed queue without `deadLetter` with `AIN339`:
+
+```text title="Output"
+error[AIN339]: workload.api: Workload "api": queue queue.orders carries job:invoice, consumer:fulfil but has no `deadLetter` in sandbox; a queue that delivers tasks needs `deadLetter(after:)`
+```
+
+The backend's retry policy must also fit the queue (`AIN331`):
+
+- A job's or consumer's `attempts` must stay below the queue's
+  `deadLetter(after:)`, because every retry uses one delivery of the message.
+- The longest wait between attempts (`backoff` or `maxBackoff`) can be at most
+  10 minutes, the longest a cloud queue holds a retry.
+
+```text title="Output"
+error[AIN331]: workload.api: job:invoice on cloud queue queue.orders: the retry policy allows 5 attempts, but `deadLetter.after` is 5; attempts must stay below `deadLetter.after` (every Retry consumes a delivery)
+```
+
+## Link-time checks
+
+`axiom infra link`, `axiom run` and `axiom server deployment` check the routes
+against the backend:
+
+| Problem | Code |
+| --- | --- |
+| A target names no job, consumer or webhook of the backend | `AIN334` |
+| A target of the backend is routed to no queue | `AIN334` |
+| A target is routed by two `deliver` children | `AIN335` |
+| A routed queue has no `deadLetter` | `AIN339` |
+| A retry policy the queue cannot honour | `AIN331` |
+| Pub/Sub delivery in an emulated Google Cloud environment | `AIN332` |
+
+```text title="Output"
+error[AIN334]: workload.api: Workload "api": job:cleanup is routed to no queue; name it in a `deliver` or add `deliver(queue:, targets: ["*"])`
+```
+
+On Google Cloud the task-record store needs Firestore, which the sandbox does
+not serve, so `deliver` works in live Google Cloud environments only. Remove
+`deliver` to keep delivery on Redis in an emulated Google Cloud environment.
+
+## Task records
+
+Delivery on cloud queues keeps the state of each task (attempts, leases and
+results) in a record store. The engine creates it for every workload with at
+least one `deliver`, as a collection with the id
+`collection.$delivery.<workload>`:
+
+| Setting | Value |
+| --- | --- |
+| Kind | `collection`: DynamoDB on AWS, Firestore on Google Cloud |
+| Key | `pk`, sort key `sk`, expiry attribute set |
+| Physical name | Chosen by the usual naming rule, so two environments never share one |
+| Lease of a running task | 30 seconds |
+| Records kept | 1 day |
+
+You do not declare the record store, and you cannot seed it. It appears in
+`axiom infra plan` and `apply` as an ordinary create. Removing the last
+`deliver` of a workload deletes it: at once in an emulated environment, and
+only with `--allow-destroy` in a live one.
+
+## Grants
+
+The link step adds the cloud permissions delivery needs to the workload's
+authority, beside its other grants, so `axiom infra plan` shows them for
+approval:
+
+| Grant | Reason |
+| --- | --- |
+| Send, receive, change visibility and delete on each routed queue (publish and consume on Google Cloud) | Delivering and acknowledging tasks |
+| Send to, receive from and delete on each routed queue's dead-letter queue | Dead letters and redrive |
+| `kms:Decrypt` and `kms:GenerateDataKey` on the queue's key | `the queue is encrypted with a customer-managed key`, only for such a queue |
+| `get`, `put`, `delete` and `query` on `collection.$delivery.<workload>` | `delivery task records` |
+
+The grants are named `delivery:<role>`, such as `delivery:queue.send`, in the
+plan's authority section.
+
+## Generated files
+
+For a workload with `deliver`, the link step writes `delivery.json` in the
+`axiom-delivery-deployment/v2` format beside the workload's `deployment.json`
+(see [Generated files](/infrastructure/link#generated-files)). Like every
+generated file, it holds references to configuration values, never the
+values:
+
+```json title=".axiom/infrastructure/sandbox/api/delivery.json (excerpt)"
+{
+  "format": "axiom-delivery-deployment/v2",
+  "leaseMs": 30000,
+  "queue": {
+    "kind": "sqs",
+    "endpoint": "env:INFRA_DELIVERY_ENDPOINT",
+    "region": "env:INFRA_DELIVERY_REGION",
+    "queues": [
+      {"name": "mail", "url": "env:INFRA_MAIL_URL", "deadLetterUrl": "env:INFRA_MAIL_DLQ_URL"},
+      {"name": "orders", "url": "env:INFRA_ORDERS_URL", "deadLetterUrl": "env:INFRA_ORDERS_DLQ_URL"}
+    ],
+    "routes": [
+      {"queue": "orders", "target": "job:invoice"},
+      {"queue": "mail", "target": "job:sendReceipt"},
+      {"queue": "mail", "target": "webhook:stripe"}
+    ]
+  },
+  "records": {
+    "kind": "dynamoDb",
+    "table": "env:INFRA_DELIVERY_RECORDS_TABLE",
+    "region": "env:INFRA_DELIVERY_REGION",
+    "endpoint": "env:INFRA_DELIVERY_ENDPOINT"
+  },
+  "retentionMs": 86400000,
+  "scheduler": {"kind": "queue"}
+}
+```
+
+| Provider | Queue entry | Records |
+| --- | --- | --- |
+| AWS | `url` and `deadLetterUrl` of each SQS queue | `dynamoDb` table |
+| Google Cloud | The queue's `topic`, its `subscriptions` and its `deadLetterTopic` and `deadLetterSubscription` | `firestore` database |
+
+On Google Cloud, `subscriptions` lists the queue's own subscription plus one
+for each `subscription` that targets the queue, so a backend receives
+fan-out messages from a topic on the same queue.
+
+`scheduler` is `queue` when the workload's schedules run on a cloud scheduler
+(see [Schedules](/infrastructure/schedules)) and `inProcess` otherwise.
+
+A workload without `deliver` keeps writing the `axiom-delivery-deployment/v1`
+file for Redis, byte for byte as before.
+
+## Boundaries
+
+- The development host that `axiom run` starts does not include the queue
+  adapters yet, as for other cloud bindings; see
+  [Run a backend with `axiom run`](/infrastructure/link#run-a-backend-with-axiom-run).
+- `deliver` routes to queues only. A topic is reached through a
+  `subscription` to a queue.
+- Queues on provider kinds other than `aws` and `gcp` have no delivery
+  adapter (`AIN362`).
+
+## Related
+
+- [Events, jobs and schedules](/backend/events-and-jobs)
+- [Schedules](/infrastructure/schedules)
+- [Upload events](/infrastructure/object-events)
+- [Link and run](/infrastructure/link)

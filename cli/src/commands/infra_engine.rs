@@ -598,10 +598,6 @@ impl Store {
             Self::Gcs(s) => s.note_serial(env_key, serial),
         }
     }
-
-    fn is_remote(&self) -> bool {
-        !matches!(self, Self::Local(_))
-    }
 }
 
 /// A store whose writer lock records the operation (`apply`, `destroy`):

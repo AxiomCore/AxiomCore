@@ -1,0 +1,134 @@
+---
+title: Workload identities
+description: The IAM role or Google service account Axiom derives for each workload in a live environment, with least-privilege grants, permissionsBoundary, verifyPrincipals and per-workload keys in the AWS sandbox.
+pageType: reference
+---
+
+Every workload gets its own cloud identity in each environment: an IAM role on
+AWS, a service account on Google Cloud. Axiom derives it from the grants the
+[link step](/infrastructure/link) computed for the workload's backend, so the
+identity holds exactly the permissions the backend's code uses, on exactly the
+resources it binds, and nothing else. You do not declare it.
+
+<StatusNote status="experimental" title="Experimental, not certified on real clouds">
+Workload identities are Experimental and are not in any released Axiom CLI
+yet. They are tested against cloud emulators and fake IAM services only, not
+against real AWS or Google Cloud accounts. Names and policy shapes can change.
+No workload runs in the cloud yet; until one does, an identity can be assumed
+only by the principals listed in `verifyPrincipals`.
+</StatusNote>
+
+## What Axiom creates
+
+The plan shows the identity as a derived resource, `identity.<workload>`, and
+its grants in the change set's authority section.
+
+| | AWS | Google Cloud |
+| --- | --- | --- |
+| Identity | One IAM role per workload and environment, named `ax-<hash>-<environment>-<workload>` (at most 64 characters). | One service account per workload and environment, named `ax-<hash>-…` (6 to 30 characters). |
+| Permissions | One inline policy, `axiom-workload`, with one statement per resource the workload binds, listing only the data-plane actions its operations need. The policy is limited to 10,240 characters. | Bindings on each resource: the bucket, topic, subscription (and its dead-letter topic), secret and key. A Firestore database gets a project binding with a condition naming that database. |
+| Roles | Not used. | A predefined role only when its permissions match the needed set exactly, such as `roles/pubsub.publisher`. Otherwise a project custom role `axiom_<hash>`, shared by every identity that needs the same permission set. |
+| Who may assume it | Only the principals in `verifyPrincipals`. With none, the trust policy allows nobody. | Only the members in `verifyPrincipals`, as token creators on the service account. |
+
+A workload that creates signed URLs also gets permission to sign with its own
+service account, and nothing else on it.
+
+Google Cloud allows 300 custom roles per project. Axiom counts the custom
+roles a change would need and refuses it with `AIN205`, before writing
+anything, when it would exceed the limit. Custom roles are never deleted, because Google Cloud
+does not let a deleted role id be reused.
+
+## Least privilege, kept current
+
+The grants come from the link step's authority request, the operations each
+backend calls on each bound resource. When a backend starts calling a new
+operation, the next plan shows an `authorityIncrease` risk and an `Authority:`
+line for the new grant. Removing the call removes the grant.
+
+Apply changes an identity in a safe order:
+
+1. **Widen first.** New grants are written before the resources that need
+   them change, and apply waits up to two minutes until the provider shows
+   them.
+2. **Narrow after.** Grants that are no longer needed are removed after
+   creates and updates, and before deletes.
+
+`axiom infra drift` reports a grant someone added or removed outside Axiom.
+
+## `permissionsBoundary` (AWS)
+
+A permissions boundary caps what any role Axiom creates can do, even if its
+policy were wider. Set it on the AWS provider in an environment:
+
+```acore title="Acore excerpt: infra/main.acore"
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter account(value: "123456789012")
+  provider cloud(
+    region: "ap-south-1",
+    account: Parameters.account,
+    permissionsBoundary: "arn:aws:iam::123456789012:policy/axiom-boundary",
+  )
+}
+```
+
+When it is set, every role Axiom creates carries it: each workload role, and
+the execution role of [schedulers](/infrastructure/schedules). Set it whenever
+the deployer may create IAM roles. Without a boundary, a deployer that can
+create roles can create one more powerful than itself.
+
+| Setting | Type | Rule |
+| --- | --- | --- |
+| `permissionsBoundary` | `String` | An IAM managed-policy ARN. Another value is `AIN223`. |
+
+## `verifyPrincipals`
+
+`verifyPrincipals` lists who may assume a workload identity before any
+workload runs in the cloud, for example to check its permissions from a test
+job. It is an optional provider setting in an environment and is empty by
+default.
+
+```acore title="Acore excerpt: infra/main.acore"
+environment staging(mode: EnvironmentMode.live) {
+  parameter account(value: "210987654321")
+  provider cloud(
+    region: "ap-south-1",
+    account: Parameters.account,
+    verifyPrincipals: ["arn:aws:iam::210987654321:role/axiom-deployer"],
+  )
+}
+```
+
+| Provider kind | Each entry |
+| --- | --- |
+| `aws` | An IAM principal ARN. |
+| `gcp` | A member: `user:<email>`, `serviceAccount:<email>` or `group:<email>`. |
+
+| Rule | Code |
+| --- | --- |
+| Not a list (`AIN123`), or an empty list (`AIN125`). | `AIN123`, `AIN125` |
+| An entry of the wrong form for the provider kind, or a duplicate. | `AIN223` |
+| Set in a protected environment. A protected environment never lets a person or CI job assume a workload identity. | `AIN233` |
+
+Adding or removing an entry is an authority change and shows in the plan.
+
+## Per-workload keys in the AWS sandbox
+
+In an emulated AWS environment, the [sandbox](/infrastructure/sandbox)
+derives the same identities. Each backend started by `axiom run`,
+`axiom infra watch` or `axiom test --sandbox` gets its own workload's key,
+limited by the same policy a live role would have. A call the live role would
+refuse is refused in the sandbox too, so a missing grant shows up locally
+instead of after deployment. The deployer key stays with the engine.
+
+{/* TODO-CLILIVE: verify */}
+
+The Google Cloud sandbox does not derive workload identities yet: backends
+there use the sandbox's deployer credential. The
+[fidelity report](/infrastructure/sandbox#the-fidelity-report) says so.
+
+## Related
+
+- [Link and run](/infrastructure/link)
+- [Live environments](/infrastructure/live-environments)
+- [Environments](/infrastructure/environments#provider-settings)
+- [Plan and apply](/infrastructure/plan-and-apply#risks-and-approval)

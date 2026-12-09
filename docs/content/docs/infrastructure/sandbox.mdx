@@ -77,7 +77,7 @@ Rosetta translates it. Progress lines go to stderr.
 | `--project <DIR>` | The infrastructure project folder, or any folder inside it. Defaults to the current directory. |
 | `--json` | Print one JSON object on stdout instead of text, as the [plan and apply commands](/infrastructure/plan-and-apply#common-options) do. |
 
-A live environment has no sandbox: `up` refuses it with `AIN112`.
+A live environment has no sandbox: `up` and the other sandbox commands refuse it with `AIN231`. See [Live environments](/infrastructure/live-environments).
 
 `status`, `env`, `logs`, `down` and `destroy` work even when the project no
 longer compiles, so you can always stop a sandbox. When the project does not

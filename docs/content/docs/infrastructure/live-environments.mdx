@@ -1,0 +1,229 @@
+---
+title: Live environments
+description: Plan and apply an infrastructure project against a real AWS account or Google Cloud project, with the developer credential chain, CI federation through GitHub OIDC and the account guard.
+pageType: reference
+---
+
+A live environment is one whose resources exist in a cloud account:
+`environment production(mode: EnvironmentMode.live)`. `axiom infra plan`,
+`apply`, `destroy`, `drift`, `outputs` and `status` work on live environments
+as they do on emulated ones, with three additions: credentials come from your
+cloud login, every command first checks that the login reaches the declared
+account, and state lives in a shared [state store](/infrastructure/state-stores)
+instead of a local folder.
+
+<StatusNote status="experimental" title="Experimental, not certified on real clouds">
+Live environments are Experimental and are not in any released Axiom CLI yet.
+They are built and tested against cloud emulators and fake AWS, Google Cloud
+and GitHub services only. They have **not** been run against real AWS accounts
+or Google Cloud projects. Do not point them at an account that holds data you
+cannot lose. Commands, flags, output and exit codes can change.
+</StatusNote>
+
+```mermaid title="What a live command does before it reads state"
+flowchart LR
+  C[compile project] --> E[select environment]
+  E --> S[select state store]
+  S --> K[resolve credentials per provider]
+  K --> G[account guard]
+  G --> R[read state and plan]
+```
+
+## Which commands work on a live environment
+
+| Command | Live environment |
+| --- | --- |
+| `axiom infra plan`, `apply`, `destroy`, `drift`, `outputs`, `status` | Yes. See [Plan and apply](/infrastructure/plan-and-apply). |
+| `axiom infra approve`, `axiom infra adopt`, `axiom infra state` | Yes. See [Approvals](/infrastructure/approvals), [External resources](/infrastructure/external-resources#adopt-an-existing-resource) and [State stores](/infrastructure/state-stores). |
+| `axiom infra link`, `axiom server deployment` | Yes. A live link reads the outputs of the last live apply. |
+| `axiom infra sandbox`, `axiom infra watch`, `axiom test --sandbox`, `axiom run` | No. These run only against an emulated environment and refuse a live one with `AIN231`. Running a backend on your machine against a live account is not supported. |
+
+{/* TODO-CLILIVE: verify */}
+
+```text title="Output: axiom infra sandbox up --env production"
+axiom infra: AIN231: `sandbox up` runs only against an emulated environment; `production` is live
+```
+
+## Declare a live environment
+
+A live environment sets the account (AWS) or project (Google Cloud) and the
+region of every provider its resources use. See
+[Provider settings](/infrastructure/environments#provider-settings).
+
+```acore title="Acore excerpt: infra/main.acore"
+provider cloud(kind: ProviderKind.aws, default: true)
+
+parameter account(type: String)
+
+environment staging(mode: EnvironmentMode.live) {
+  parameter account(value: "210987654321")
+  provider cloud(region: "ap-south-1", account: Parameters.account)
+}
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter account(value: "123456789012")
+  provider cloud(region: "ap-south-1", account: Parameters.account)
+}
+```
+
+The region always comes from the environment, never from your AWS profile or
+gcloud configuration. Where the environment keeps its state is set in the
+manifest's `[state]` table; see [State stores](/infrastructure/state-stores).
+A protected environment needs an approved, saved change set; see
+[Approvals](/infrastructure/approvals).
+
+## Credentials on a developer machine
+
+Each provider resolves its own credentials. The first source that has a
+credential wins. Axiom never prints a credential, a token or the contents of
+a credential file, and no error message contains one.
+
+### AWS
+
+The AWS chain reads the same files and variables as the AWS CLI:
+
+| Order | Source |
+| --- | --- |
+| 1 | `AXIOM_INFRA_<PROVIDER>_ROLE_ARN`: a role assumed with the GitHub Actions OIDC token. Only in CI; see [CI with GitHub OIDC](#ci-with-github-oidc). |
+| 2 | `AXIOM_INFRA_<PROVIDER>_PROFILE`: a profile chosen for this provider only. |
+| 3 | `AWS_PROFILE` naming a profile whose role has `credential_source = Environment`. |
+| 4 | The environment keys `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. |
+| 5 | Web identity from `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`. |
+| 6 | The profile named by `AWS_PROFILE`, else `default`: static keys, a role with `source_profile`, `credential_source` or `web_identity_token_file`, or IAM Identity Center (SSO). |
+| 7 | ECS or EKS container credentials. |
+| 8 | EC2 instance metadata (IMDSv2), unless `AWS_EC2_METADATA_DISABLED=true`. |
+
+`<PROVIDER>` is the provider's name in upper case, with every character other
+than a letter or digit replaced by `_`. For a provider named `cloud`, the
+variables are `AXIOM_INFRA_CLOUD_PROFILE` and `AXIOM_INFRA_CLOUD_ROLE_ARN`.
+A per-provider profile lets two AWS providers in one project use two accounts.
+
+To use IAM Identity Center, sign in first and select the profile:
+
+{/* TODO-CLILIVE: verify */}
+
+```bash title="Terminal: infra/"
+aws sso login --profile shop-staging
+AXIOM_INFRA_CLOUD_PROFILE=shop-staging axiom infra plan --env staging
+```
+
+A profile that assumes a role (`role_arn` with `source_profile` or
+`credential_source`) works the same way. `credential_process` and
+`login_session` profiles are refused.
+
+### Google Cloud
+
+| Order | Source |
+| --- | --- |
+| 1 | `GOOGLE_APPLICATION_CREDENTIALS`: a credential file. |
+| 2 | gcloud's application default credentials file, written by `gcloud auth application-default login`. It is read from `$CLOUDSDK_CONFIG`, else `~/.config/gcloud`, or `%APPDATA%\gcloud` on Windows. |
+| 3 | The metadata server, on Google Cloud compute. |
+
+A credential file can be any of these types:
+
+| Type | Written by |
+| --- | --- |
+| `authorized_user` | `gcloud auth application-default login`: your own Google account. |
+| `impersonated_service_account` | `gcloud auth application-default login --impersonate-service-account=<email>`: you act as a service account that you may impersonate. |
+| `service_account` | A downloaded service account key. Prefer impersonation: a key file is a long-lived secret. |
+| `external_account` | Workload identity federation, such as GitHub Actions. |
+
+When your login has expired, the command fails with `AXINFRA_CREDENTIALS` and
+says to run `gcloud auth application-default login` again.
+
+{/* TODO-CLILIVE: verify */}
+
+```bash title="Terminal: infra/"
+gcloud auth application-default login \
+  --impersonate-service-account=deployer@shop-staging-41.iam.gserviceaccount.com
+axiom infra plan --env staging
+```
+
+### When no credential is found
+
+The command stops with `AXINFRA_CREDENTIALS` before any cloud call. The
+message names the provider and the sources that were tried, never their
+contents.
+
+## The account guard
+
+Before a live command reads state or plans, it checks each credential against
+the environment:
+
+| Provider | Check | Passes when |
+| --- | --- | --- |
+| `aws` | STS `GetCallerIdentity` | The caller's account equals the environment's `account`. |
+| `gcp` | `projects.get` on the environment's `project` | The call succeeds and returns the same project id. A `403` or `404` fails. |
+
+A failed check stops the command with `AXINFRA_ACCOUNT_MISMATCH` (exit status
+1). Nothing has been read from state or changed. This catches the most common
+live accident: running a command with the wrong profile selected.
+
+{/* TODO-CLILIVE: verify */}
+
+```text title="Output: axiom infra plan --env production, with the staging profile selected"
+axiom infra: AXINFRA_ACCOUNT_MISMATCH: provider cloud: the credential is for AWS account 210987654321, but `production` declares account 123456789012
+```
+
+A live environment always uses the provider's public endpoints. Endpoint
+overrides, such as `AWS_ENDPOINT_URL`, are not applied in a live environment,
+so a stray variable cannot send live writes somewhere else.
+
+## CI with GitHub OIDC
+
+In GitHub Actions, Axiom exchanges the job's OIDC token for short-lived cloud
+credentials. No access key or key file is stored in the repository or in
+GitHub secrets. The token is requested from `ACTIONS_ID_TOKEN_REQUEST_URL` and
+kept in memory only, so the job needs `permissions: id-token: write`.
+
+| Provider | Setup |
+| --- | --- |
+| `aws` | Create an IAM role that trusts `token.actions.githubusercontent.com` for your repository, and set `AXIOM_INFRA_<PROVIDER>_ROLE_ARN` to its ARN. Axiom calls `AssumeRoleWithWebIdentity`. Setting the variable outside such a job is an error, never a fallback to another source. |
+| `gcp` | Configure workload identity federation for GitHub and commit its `external_account` configuration file (it holds no secret). Point `GOOGLE_APPLICATION_CREDENTIALS` at it. |
+| Axiom Cloud state store | The job exchanges its OIDC token with Axiom Cloud for a short-lived token. See [State stores](/infrastructure/state-stores#axiom-cloud). |
+
+{/* TODO-CLILIVE: verify */}
+
+```yaml title=".github/workflows/infra.yml (excerpt)"
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AXIOM_INFRA_CLOUD_ROLE_ARN: arn:aws:iam::210987654321:role/shop-deployer
+    steps:
+      - uses: actions/checkout@v4
+      - run: axiom infra plan --env staging --out change.json
+        working-directory: infra
+```
+
+## How a run is detected as CI
+
+A run is a **CI run** when any of these is true:
+
+- a provider's credential came from federation: GitHub Actions OIDC, a web
+  identity token file, or a Google `external_account` file;
+- standard input is not a terminal;
+- the `CI` environment variable is set.
+
+Otherwise it is an **interactive run**. A federated credential makes a run CI
+even when it has a terminal, because it identifies a workload, not a person.
+
+| Behaviour | Interactive run | CI run |
+| --- | --- | --- |
+| Apply to an unprotected live environment | Asks you to type the environment name, after showing the change set. | Needs the `--allow-*` switches the change set lists; nothing is asked. |
+| Apply to a protected environment | Needs an approved saved change set. | The same, and the approval must come from someone other than the CI identity. |
+| `axiom infra state unlock` | Allowed. | Refused. |
+
+See [Approvals](/infrastructure/approvals) for protected environments.
+
+## Related
+
+- [State stores](/infrastructure/state-stores)
+- [Approvals](/infrastructure/approvals)
+- [Workload identities](/infrastructure/workload-identities)
+- [External resources and protection](/infrastructure/external-resources)
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Error codes](/reference/error-codes#credentials-and-accounts)

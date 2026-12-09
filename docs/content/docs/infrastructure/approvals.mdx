@@ -1,0 +1,145 @@
+---
+title: Approvals
+description: Apply changes to a protected live environment with a saved change set, approve it by its hash with axiom infra approve, register signed approvers with the [approvers] table, and the no-self-approval rule.
+pageType: reference
+---
+
+A protected environment, `environment production(mode: EnvironmentMode.live,
+protected: true)`, never applies a change set nobody has reviewed. You save
+the change set with `plan --out`, someone approves that exact file by its
+SHA-256 digest, and `apply --plan` applies it. A change to the project or the
+state after the approval makes the saved change set stale, so an approval
+can never cover a change it did not show.
+
+<StatusNote status="experimental" title="Experimental, not certified on real clouds">
+Approvals are Experimental and are not in any released Axiom CLI yet. They
+are tested against cloud emulators and fake services only, not against real
+AWS or Google Cloud accounts. Commands, files and output can change.
+</StatusNote>
+
+```mermaid title="Approving and applying a protected change"
+sequenceDiagram
+  participant A as Author (or CI)
+  participant S as State store
+  participant R as Approver
+  A->>A: axiom infra plan --out change.json
+  A->>R: change.json (pull request, artifact)
+  R->>R: axiom infra approve --env production change.json
+  R->>S: approval record for the change set digest
+  A->>S: axiom infra apply --plan change.json
+  S-->>A: approval found, apply proceeds
+```
+
+## How environments differ
+
+| Environment | Risky changes (`--allow-*`) | Approval |
+| --- | --- | --- |
+| Emulated | Approved automatically, unless `--strict-flags`. | Never needed. |
+| Live, not protected | Interactive run: type the environment name to confirm. CI run: pass the `--allow-*` switches the change set lists. | Never needed. |
+| Live, protected | The `--allow-*` switches are ignored, with a warning. | Every change set needs an approval by hash, and must be applied with `apply --plan`. |
+
+A resource with `removal: RemovalPolicy.protect` is never deleted or
+replaced, in any environment, whatever is approved. See
+[External resources and protection](/infrastructure/external-resources#protect-a-resource).
+
+## Apply a protected change
+
+### 1. Save the change set
+
+{/* TODO-CLILIVE: verify */}
+
+```bash title="Terminal: infra/"
+axiom infra plan --env production --out change.json
+```
+
+The file holds the change set, its resource actions and its authority
+section (the workload grants it adds or removes). Its canonical bytes give the
+digest an approval names. Share the file the way you share any review: a pull
+request, a CI artifact.
+
+`apply` without `--plan` in a protected environment stops with
+`AXINFRA_CHANGE_APPROVAL_REQUIRED` and prints the `plan --out` and `approve`
+commands.
+
+### 2. Approve it
+
+{/* TODO-CLILIVE: verify */}
+
+```text title="Usage"
+axiom infra approve --env <NAME> <FILE | SHA256> [--key <PATH>]
+```
+
+`approve` prints the change set and its authority section, then asks the
+approver to type the environment name. It writes an approval record for the
+change set's digest to the environment's state store:
+
+| State store | Approval record |
+| --- | --- |
+| Axiom Cloud | Stored by Axiom Cloud for the approver's account. The Axiom Cloud state service is not deployed yet; see [State stores](/infrastructure/state-stores#axiom-cloud). |
+| Bucket | A file `approvals/<changeSha256>.json` beside the state, signed with the approver's Ed25519 private key, given with `--key`. Axiom never stores the private key. |
+
+Only a person can approve: `approve` refuses a CI run.
+
+### 3. Apply exactly that file
+
+{/* TODO-CLILIVE: verify */}
+
+```bash title="Terminal: infra/"
+axiom infra apply --env production --plan change.json
+```
+
+`apply --plan` looks up an approval for the file's digest. It applies only
+when one is found that is signed by a registered approver (bucket store) or
+recorded by Axiom Cloud, has not expired, has not been revoked, and passes the
+self-approval rule below. With the Axiom Cloud store, the service checks the
+approval again before it accepts the new state.
+
+If the project, the state or an imported project's outputs changed since the
+plan, `apply --plan` stops with `AXINFRA_CHANGE_STALE`. Plan, review and
+approve again.
+
+## Signed approvers for a bucket store: `[approvers]`
+
+A bucket store has no server to record who approved, so approvals are signed
+files. The public keys that may sign them are registered in the
+infrastructure manifest:
+
+```toml title="infra/AxiomDeps.toml (excerpt)"
+[approvers.alice]
+publicKey = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+principal = "arn:aws:iam::123456789012:user/alice"
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `publicKey` | yes | `ed25519:` followed by the standard base64 of the 32-byte public key. |
+| `principal` | no | The approver's own cloud identity: an AWS principal ARN, or a Google Cloud member such as `user:alice@example.com`. Used by the self-approval rule. |
+
+`[approvers]` is allowed only in an infrastructure manifest (`AIN131`). An
+entry without `publicKey`, or with an unknown key, is `AIN135`.
+
+A protected environment on a bucket store with no `[approvers]` table cannot
+be approved, so its change sets cannot be applied. Keep each private key with
+its owner, never in the repository.
+
+## No self-approval
+
+An approval counts only when it came from a person other than the identity
+that applies it:
+
+- an approval is always made by a person, never by a CI run;
+- a CI run whose cloud identity equals an approver's `principal` cannot use
+  that approver's signature;
+- with the Axiom Cloud store, the account that approves must be a person, and
+  a CI token can never approve.
+
+In practice the author plans, a second person approves, and a CI job with its
+own federated identity applies the approved file.
+
+## Related
+
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Live environments](/infrastructure/live-environments)
+- [State stores](/infrastructure/state-stores)
+- [Environments](/infrastructure/environments#protected-environments)
+- [Error codes](/reference/error-codes#change-sets-and-approval)

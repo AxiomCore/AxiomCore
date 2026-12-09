@@ -347,7 +347,8 @@ What `axiom run` does for a backend that imports infrastructure:
    when the package changed.
 2. Chooses the environment: `--env <name>` (also spelled `--environment`), or
    the single emulated environment. An unknown name, no emulated environment
-   or several of them is `AIN310`. A live environment is `AIN112`.
+   or several of them is `AIN310`. A live environment is `AIN231`: `axiom run`
+   never runs a backend against a live account.
 3. Builds the backend and links it with the workload that names this backend,
    or with `_dev`. The backend folder must be a `[projects.<alias>]` entry with
    `kind = "backend"` in the infrastructure manifest (`AIN306`).
@@ -422,9 +423,14 @@ environment is `AIN362` on every target.
 
 ## Live environments
 
-Linking a live environment is not available yet. `axiom infra link --env <live>`
-is `AIN112` unless you add `--dry-run`, which prints the derivation and writes
-nothing. See [`axiom infra link`](/infrastructure/cli#axiom-infra-link).
+`axiom infra link --env <live>` and `axiom server deployment` link a live
+environment from the outputs of its last live apply, so apply it first. A
+grant that the last apply did not approve is `AIN350`. `--dry-run` prints the
+derivation and writes nothing. Live linking is Experimental and tested against
+emulators only. See [`axiom infra link`](/infrastructure/cli#live-environments-and-dry-runs)
+and [Live environments](/infrastructure/live-environments).
+
+{/* TODO-CLILIVE: verify */}
 
 ## Related
 

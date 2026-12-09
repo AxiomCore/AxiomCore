@@ -120,6 +120,9 @@ pub enum InfraAction {
     /// Pin the backend and database projects' current artifacts in
     /// .axiom/AxiomProjects.lock (owner-only). Builds nothing.
     Lock,
+    /// Read a Terraform root's evidence and report what Axiom can use from it
+    /// (`capture`, `status`, `report`). Never writes to Terraform resources.
+    Import(super::infra_import::ImportArgs),
     /// Compute the change set of an environment against its state (Experimental).
     ///
     /// Reads the cloud (the local sandbox for an emulated environment) and
@@ -228,6 +231,9 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
             )
             .await
         }
+        InfraAction::Import(import) => {
+            super::infra_import::execute(import, args.project.as_deref(), args.entry.as_deref(), args.json)
+        }
         InfraAction::Plan { .. }
         | InfraAction::Apply { .. }
         | InfraAction::Drift { .. }
@@ -308,6 +314,9 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         }
         InfraAction::Link { .. } => bail!("internal: `infra link` runs through `handle`"),
         InfraAction::Lock => super::infra_link::infra_lock(&start, args.json),
+        InfraAction::Import(import) => {
+            super::infra_import::execute(import, args.project.as_deref(), args.entry.as_deref(), args.json)
+        }
         InfraAction::Plan { .. }
         | InfraAction::Apply { .. }
         | InfraAction::Drift { .. }
@@ -335,6 +344,7 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Graph { .. }
         | InfraAction::Link { .. }
         | InfraAction::Lock
+        | InfraAction::Import(_)
         | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),
     }
 }

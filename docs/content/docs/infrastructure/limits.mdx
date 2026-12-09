@@ -46,7 +46,6 @@ refuses each one with `AIN112`.
 - Reading a frontend's public configuration, other than a contract's base URL,
   from infrastructure outputs (`[configuration.<name>]`). A base URL can be
   read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
-- Reading existing Terraform or OpenTofu configuration.
 - Schedulers, bucket notifications, networks, ingress, hostnames, certificates,
   registries, identity providers, sites, alerts and notifications.
 - References to existing resources that the project does not manage, and
@@ -60,7 +59,6 @@ refuses each one with `AIN112`.
 | `workload` arguments `labels`, `name`, `network`, `on`, `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `scheduler`, `notify` | `AIN112` |
-| `amends`, `use terraform`, `terraform(...)`, `from:` | `AIN112` |
 | `external` | `AIN112` |
 | `network`, `ingress`, `hostname`, `certificate`, `registry` | `AIN112` |
 | `identity`, `site` | `AIN112` |
@@ -68,6 +66,7 @@ refuses each one with `AIN112`.
 | `native` | `AIN112` |
 | `environment(instances:)` | `AIN112` |
 | `ProviderKind.local`, `axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
+| `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |
 | `axiom infra link` on a live environment without `--dry-run` | `AIN112` |
 

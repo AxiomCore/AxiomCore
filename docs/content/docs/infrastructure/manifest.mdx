@@ -25,6 +25,7 @@ targets = ["server"]
 | `targets` | yes | Must be exactly `["server"]`. |
 | `[projects.<alias>]` | no | Sibling projects that resources and workloads refer to. See below. |
 | `[packages.<alias>]` | no | Infrastructure packages this project imports. See below. |
+| `[terraform.<alias>]` | no | Terraform or OpenTofu roots read with `use terraform` (Experimental). See below. |
 
 ## The `projects` table
 
@@ -88,6 +89,28 @@ and database manifests, a `[packages.<alias>]` entry with
 `kind = "infrastructure"` is `AIN112`. A frontend reads an infrastructure
 project's public outputs through `[infrastructure.<alias>] project` instead;
 see [Frontend wiring](/infrastructure/frontend-wiring).
+
+## The `terraform` table
+
+Each `[terraform.<alias>]` entry names a Terraform or OpenTofu root that the
+project reads with `use terraform`. See [Import Terraform](/infrastructure/terraform).
+
+```toml title="infra/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+
+[terraform.legacy-net]
+path = "../terraform/network"
+```
+
+| Rule | Code |
+| --- | --- |
+| The alias matches `[a-z][a-z0-9-]{0,62}` and is not also a `[projects]` or `[packages]` alias. | `AIN131` |
+| `path` is a relative, portable, normal directory path inside the workspace. | `AIN131`, `AIN401` |
+| Two aliases do not name the same root. | `AIN418` |
+
+The `terraform` table is allowed only in an infrastructure manifest. In any
+other manifest type it is `AIN131`.
 
 ## Keys an infrastructure manifest refuses
 

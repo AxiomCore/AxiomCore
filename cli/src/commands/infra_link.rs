@@ -84,6 +84,9 @@ pub struct InfraProject {
     pub plan: Plan,
     pub contract: InfrastructureContractIR,
     pub artifact_sha256: Sha256Digest,
+    /// Terraform entries of the sandbox fidelity report (reference mode;
+    /// empty without a Terraform root).
+    pub terraform_fidelity: Vec<infra_model::fidelity::TerraformFidelity>,
 }
 
 fn read_manifest(dir: &Path) -> Result<AxiomDepsManifestV2> {
@@ -117,12 +120,14 @@ fn compile_infra(root: &Path) -> Result<(InfraProject, Compiled)> {
         eprint!("{}", infra::render_diagnostics(&compiled.output.diagnostics, &compiled.input));
         return Err(failed(format!("AIN303: the infrastructure project {} does not compile", root.display())));
     };
+    let terraform_fidelity = super::infra_engine::terraform_fidelity(&compiled.output.terraform, &plan);
     let project = InfraProject {
         manifest: read_manifest(&compiled.root)?,
         root: compiled.root.clone(),
         plan,
         contract,
         artifact_sha256: Sha256Digest::of(&package),
+        terraform_fidelity,
     };
     Ok((project, compiled))
 }

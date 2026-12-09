@@ -1,0 +1,231 @@
+---
+title: Terraform evidence
+description: Capture sanitised plan, state or outputs evidence for a Terraform root with axiom infra import capture, choose the evidence tier, and check evidence status.
+pageType: reference
+---
+
+Evidence is a sanitised record of what a Terraform plan, state or outputs
+said about a root. With evidence, the compiler knows values that source alone
+cannot give it, such as the instances of a `for_each` over a variable or a
+bucket's ARN. `axiom infra import capture` writes evidence;
+`axiom infra import status` tells you whether it is still usable.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+Terraform evidence and the `axiom infra import` commands are Experimental and
+are not in any released Axiom CLI yet. Flags, output and file formats can
+change between releases.
+</StatusNote>
+
+## Evidence tiers
+
+`terraform(evidence:)` sets the tier the compiler reads a root at. A higher
+tier never falls back to a lower one: if its evidence is missing or stale, the
+project does not compile.
+
+| `evidence:` | Report tier | Reads | Needs |
+| --- | --- | --- | --- |
+| `TerraformEvidence.source` | `declared` | The `.tf` files and var files only. | Nothing. Evidence, when present and fresh, is not used. |
+| `TerraformEvidence.plan` | `planned` | Source plus a plan capture. | A fresh plan capture (`AIN440` when missing). |
+| `TerraformEvidence.state` | `deployed` | Source plus a state capture. | A fresh state capture (`AIN440` when missing). |
+
+## Files
+
+Capture writes two files in the infrastructure project, each atomically:
+
+| File | Content | Commit it |
+| --- | --- | --- |
+| `.axiom/terraform/<root>/evidence.json` | The sanitised captures for one root (`axiom-terraform-evidence/v1`). `<root>` is the root's path from the workspace folder. | Yes, unless you pass `--no-commit-evidence`. |
+| `.axiom/terraform/evidence.lock.json` | One entry per root: digests of the evidence, the root's source files, var files and provider lock, the tool, and each capture's time (`axiom-terraform-evidence-lock/v1`). | Yes. |
+
+The evidence is written first, then the lock. If a capture is interrupted
+between the two, the evidence no longer matches its lock and is `invalid`,
+which is never used. Run the capture again.
+
+With `--no-commit-evidence`, capture also writes a `.gitignore` next to the
+evidence so only the lock is committed. Other machines then see the evidence
+as `missing`.
+
+Compilation never writes these files.
+
+## axiom infra import capture
+
+```text title="Usage"
+axiom infra import capture --from-json <FILE> --kind <plan|state|outputs> [OPTIONS]
+axiom infra import capture --plan [OPTIONS]
+axiom infra import capture --state [OPTIONS]
+axiom infra import capture --outputs [OPTIONS]
+```
+
+Exactly one of `--from-json`, `--plan`, `--state` and `--outputs` is required.
+The command also takes the common `--project`, `--entry` and `--json` options of
+[`axiom infra`](/infrastructure/cli#common-options).
+
+### From a JSON file
+
+Use `--from-json` when you already produce plan or state JSON, for example in
+CI with `tofu show -json`. No network is used and no tool runs.
+
+```bash title="Terminal: apps/infra"
+tofu -chdir=../../terraform/main show -json plan.out > /secure/plan.json
+axiom infra import capture --from-json /secure/plan.json --kind plan --tool opentofu --tool-version 1.13.11
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--from-json <FILE>` | The JSON to read, at most 256 MiB (`AIN458`). The file is never copied. |
+| `--kind plan\|state\|outputs` | What the file holds: `show -json` of a plan, `show -json` of state, or `output -json`. |
+| `--tool opentofu\|terraform` | The tool that wrote the JSON. Without it, the capture is recorded as unidentified (`AIN447`, information). |
+| `--tool-version <VERSION>` | That tool's version. Needs `--tool`. |
+| `--allow-config-drift` | Accept a plan whose configuration differs from the current source. Without it, a difference is `AIN457` and nothing is written. The lock records the override. |
+
+### By running OpenTofu
+
+`--plan`, `--state` and `--outputs` run OpenTofu on a private copy of the root
+against the root's real backend:
+
+| Flag | Runs |
+| --- | --- |
+| `--plan` | `init`, `plan -lock=false`, then `show -json` of the plan. |
+| `--state` | `init`, then `show -json` of the current state. The state's lineage is compared with the previous state capture (`AIN459` when it changed). |
+| `--outputs` | `init`, then `output -json`. |
+
+Nothing is ever applied, and no state lock is taken. The binary plan and the
+private copy are deleted before the command returns, also on error. Tool output
+is never copied into messages or logs.
+
+The tool is the managed OpenTofu 1.13.11 unless you pass `--tool <PATH>`. The
+managed binary is looked up under `$AXIOM_INFRA_ENGINE_DIR`, the CLI's own
+`engines/` and `../share/axiom/engines/` folders, and `~/.axiom/engines/`, at
+`opentofu/1.13.11/bin/tofu`, and is used only when its digest matches the
+pinned one. Axiom never downloads `terraform`. A root whose
+`required_version` the tool does not satisfy is `AIN408`.
+
+| Option | Meaning |
+| --- | --- |
+| `--tool <PATH>` | A `tofu` or `terraform` binary to run instead of the managed OpenTofu. |
+| `--var-file <FILE>` | A var file for the plan. Repeatable. Paths must be inside the workspace (`AIN401`). |
+| `--workspace <NAME>` | The Terraform workspace (default `default`). The compiler reads the default workspace, so evidence from another workspace shows as `stale`. |
+| `--pass-env <NAME>` | Pass this environment variable to the tool. Repeatable. The name is printed; the value never is. |
+| `--no-default-env` | Do not pass the default credential variables and files listed below. |
+
+### Credentials
+
+The tool runs with an isolated environment and its own home folder. It gets
+only:
+
+- variables named with `--pass-env`;
+- unless `--no-default-env` is given, these variables when they are set:
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+  `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`,
+  `CLOUDSDK_CORE_PROJECT`, `CLOUDFLARE_API_TOKEN` and every `TF_VAR_*`;
+- unless `--no-default-env` is given, `AWS_SHARED_CREDENTIALS_FILE` and
+  `AWS_CONFIG_FILE` pointing at your `~/.aws/credentials` and `~/.aws/config`,
+  and `GOOGLE_APPLICATION_CREDENTIALS` pointing at the gcloud application
+  default credentials, when those files exist and the variables are unset.
+
+Variables that control isolation, such as `HOME` and `TF_CLI_ARGS_*`, cannot
+be passed. The summary lists the names passed.
+
+### Options for every capture
+
+| Option | Meaning |
+| --- | --- |
+| `--root <DIR>` | The root to capture: its directory as written, its path or its alias. Needed when the project reads more than one root. |
+| `--var-file <FILE>` | With `--from-json`: the var files that produced the plan, so their digests are recorded. Without it, the evidence is flagged `varFilesUnverified`. |
+| `--no-commit-evidence` | Write the evidence with a generated `.gitignore` entry. |
+
+### What is withheld
+
+Before anything is written, capture removes sensitive values in memory. The
+reasons it prints are `sensitiveMark` (Terraform marked the value sensitive),
+`sensitiveVariable`, `sensitiveOutput`, `providerSchema` (the provider schema
+marks the attribute sensitive), `secretName` and `secretType` (the attribute
+or resource type holds a secret), `secretValueResource` (a resource that
+stores a secret value) and `valuePropagation` (a value derived from a withheld
+one). It then scans the result for every withheld
+value in raw, base64 and hex form. A hit is `AIN450` and nothing is written.
+A sensitive value used as an instance or map key is `AIN451`, also with
+nothing written. The summary prints how many values were withheld and why
+(`AIN452`). A provider that is not in the catalog gets no schema-based
+redaction (`AIN455`).
+
+### Output
+
+For a project at `/work/infra` that reads the root `tf` at tier `plan`:
+
+```bash title="Terminal: /work/infra"
+axiom infra import capture --from-json plan.json --kind plan --tool opentofu --tool-version 1.13.11 --var-file p2.tfvars
+```
+
+```text title="Output"
+Captured plan evidence for `tf` with opentofu 1.13.11
+  withheld: 3 (sensitiveVariable: 1, sensitiveMark: 1, sensitiveOutput: 1); canary passed
+  wrote /work/infra/.axiom/terraform/tf/evidence.json
+  wrote /work/infra/.axiom/terraform/evidence.lock.json
+info[AIN452]: 3 values withheld (SensitiveVariable: 1, SensitiveMark: 1, SensitiveOutput: 1)
+```
+
+A capture that runs OpenTofu also prints `environment passed:` with the names
+of the variables it passed.
+
+One root keeps one capture of each kind. A new capture replaces the previous
+capture of its kind. Captures of the other kinds are kept only while they are
+still fresh, with the same var files and workspace; otherwise they are dropped
+and listed under `dropped (no longer fresh)`.
+
+With `--json`, the command prints one object with `root`, `kind`, `tool`,
+`evidence`, `lock`, `committed`, `withheld`, `byReason`, `canary`,
+`passedEnv`, `keptCaptures`, `droppedCaptures` and `findings`.
+
+## axiom infra import status
+
+```bash title="Terminal: apps/infra"
+axiom infra import status
+```
+
+Prints each root's evidence state, its captures with their age, and the
+findings for the requested tier. It exits with status 1 when any root's
+requested tier cannot be used.
+
+```text title="Output before the capture (exit status 1)"
+tf  missing  requested: plan  (unusable)
+  error[AIN440]: `evidence: Plan` requested for `tf` but no capture exists; run `axiom infra import capture`
+```
+
+```text title="Output after the capture"
+tf  fresh  requested: plan
+  plan  captured 2026-12-08T20:45:42Z (0 days)
+```
+
+| State or flag | Meaning |
+| --- | --- |
+| `fresh` | The lock matches the evidence and the current source. |
+| `stale` | The root's source files, its var files or its provider lock changed since the capture. The reasons are listed. |
+| `missing` | No evidence for the root. |
+| `invalid` | The evidence does not match its lock digest or format (`AIN444`, `AIN445`). |
+| `aged` (flag) | The evidence is more than 30 days old (`AIN448`). |
+| `varFilesUnverified` (flag) | The capture did not declare its var files (`AIN442`). |
+
+| Option | Meaning |
+| --- | --- |
+| `--root <DIR>` | Only this root. |
+| `--json` | Print `{"usable": ..., "roots": [...]}` with each root's state, flags, reasons, captures and findings. |
+
+## Staleness and the compiler
+
+| Evidence state | At `source` | At `plan` or `state` |
+| --- | --- | --- |
+| `fresh` | Not used. | Used. |
+| `stale` | Warning `AIN441`. | Error: `AIN441`, `AIN442` (var files) or `AIN443` (provider lock). |
+| `missing` | Nothing. | Error `AIN440`. |
+| `invalid` | Error `AIN444` or `AIN445`. | Error `AIN444` or `AIN445`. |
+
+Evidence and source can still disagree on details. The compiler reports those
+as `AIN453` and `AIN454` and uses the evidence for the values it holds.
+
+## Related
+
+- [Import Terraform](/infrastructure/terraform)
+- [Promote Terraform resources](/infrastructure/terraform-promotion)
+- [Terraform import error codes](/reference/error-codes#terraform-import)

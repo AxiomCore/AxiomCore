@@ -40,6 +40,7 @@ use infra_sandbox::classes::{PlannedResource, SandboxClass};
 use infra_sandbox::config::{Mode as SandboxMode, Permissions};
 use infra_sandbox::engine::{EngineNote, ProviderKind as SbProvider};
 use infra_sandbox::fidelity::{self, EngineInput, ProbeFailure, ProbeOutcome, ReportInput, ResourceInput};
+use infra_sandbox::fidelity::{SandboxClass as FidelityClass, TerraformFidelity, TerraformFidelityReason};
 use infra_sandbox::sigv4::AccessKey;
 use infra_sandbox::supervisor::{EngineRecord, Liveness, SandboxStatus, Supervisor};
 use serde_json::{json, Value};
@@ -965,6 +966,7 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
             notes: vec![EngineNote::UnverifiedEngine],
         }],
         resources,
+        terraform: p.infra.terraform_fidelity.clone(),
     };
     let report = fidelity::build(&input)?;
     let bytes = fidelity::canonical_bytes(&report)?;
@@ -1122,9 +1124,129 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
     Ok(Done::ok(json!({"namespace": plan_doc.namespace, "planSha256": plan_sha.to_hex(), "environments": rows}), human))
 }
 
+// ---------------------------------------------------------------------------
+// Reference-mode sandbox: Terraform fidelity entries
+
+/// The Terraform part of the sandbox fidelity report (reference mode): each
+/// promoted row whose Terraform resource has arguments the mapping does not
+/// carry over is `terraformCarried` (the promoted id, the carried argument
+/// paths); every managed Terraform resource that is not promoted is
+/// `terraformUnpromoted` (not emulated). Computed from the compiler's
+/// Terraform report, so it matches `axiom infra import report`.
+pub(super) fn terraform_fidelity(roots: &[acore::infrastructure::terraform::RootRead], plan: &Plan) -> Vec<TerraformFidelity> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let report = acore::infrastructure::terraform::report(roots);
+    let mut out: BTreeMap<(String, &'static str), TerraformFidelity> = BTreeMap::new();
+    let rows: Vec<&axiom_terraform::report::ResourceRow> = report.roots.iter().flat_map(|r| r.resources.iter()).collect();
+    for r in &plan.resources {
+        let infra_model::plan::Origin::Terraform { address } = &r.origin else { continue };
+        let config = strip_instance_keys(address);
+        let Some(row) = rows.iter().find(|x| strip_instance_keys(&x.address) == config) else { continue };
+        let mut arguments: Vec<String> = row.carried.iter().filter(|p| !p.is_empty()).map(|p| p.join(".")).collect();
+        arguments.sort();
+        arguments.dedup();
+        if arguments.is_empty() {
+            continue;
+        }
+        out.insert(
+            (address.clone(), "carried"),
+            TerraformFidelity {
+                address: address.clone(),
+                resource: Some(r.id.clone()),
+                class: FidelityClass::Substituted,
+                reason: TerraformFidelityReason::TerraformCarried,
+                arguments,
+            },
+        );
+    }
+    for row in rows.iter().filter(|x| x.result != "promoted") {
+        out.entry((row.address.clone(), "unpromoted")).or_insert_with(|| TerraformFidelity {
+            address: row.address.clone(),
+            resource: None,
+            class: FidelityClass::Unsupported,
+            reason: TerraformFidelityReason::TerraformUnpromoted,
+            arguments: vec![],
+        });
+    }
+    out.into_values().collect()
+}
+
+/// `module.a["x"].aws_s3_bucket.b[0]` → `module.a.aws_s3_bucket.b`: the
+/// configuration address a report row is keyed by.
+fn strip_instance_keys(address: &str) -> String {
+    let mut out = String::with_capacity(address.len());
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for c in address.chars() {
+        if depth > 0 {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '[' if !quoted => depth += 1,
+                ']' if !quoted => depth -= 1,
+                _ => {}
+            }
+        } else if c == '[' {
+            depth = 1;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TF_SOURCE: &str = "amends \"axiom-terraform:tf\"\nproject(id: \"fixture.tsbx\", version: \"0.1.0\")\n\
+        provider cloud(kind: ProviderKind.aws, default: true)\nterraform(evidence: TerraformEvidence.source)\n\
+        bucket uploads(from: Terraform.aws_s3_bucket.uploads)\nbucket archive(from: Terraform.aws_s3_bucket.counted[0])\n\
+        environment sandbox(mode: EnvironmentMode.emulated)\n";
+    const TF_ROOT: &str = "resource \"aws_s3_bucket\" \"uploads\" {\n  bucket        = \"acme-shop-uploads\"\n  force_destroy = true\n  tags = { team = \"shop\" }\n}\n\
+        resource \"aws_s3_bucket\" \"counted\" {\n  count  = 2\n  bucket = \"acme-archive-${count.index}\"\n}\n\
+        resource \"aws_sqs_queue\" \"jobs\" {\n  name = \"jobs\"\n}\n";
+
+    /// Reference mode: carried arguments of promoted rows and every resource
+    /// not promoted, from the compiler's Terraform report.
+    #[test]
+    fn terraform_fidelity_lists_carried_and_unpromoted() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), TF_SOURCE);
+        std::fs::create_dir_all(dir.path().join("tf")).unwrap();
+        std::fs::write(dir.path().join("tf/main.tf"), TF_ROOT).unwrap();
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        let t = &p.infra.terraform_fidelity;
+        let got: Vec<(&str, &str, Option<&str>, Vec<&str>)> = t
+            .iter()
+            .map(|x| (x.address.as_str(), x.reason.as_str(), x.resource.as_deref(), x.arguments.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("aws_s3_bucket.uploads", "terraformCarried", Some("bucket.uploads"), vec!["force_destroy", "tags"]),
+                ("aws_sqs_queue.jobs", "terraformUnpromoted", None, vec![]),
+            ],
+            "{t:?}"
+        );
+        infra_model::fidelity::validate_terraform_fidelity(t).unwrap();
+        // The promoted rows are origin.terraform rows of the plan.
+        let origin = |id: &str| p.plan().resources.iter().find(|r| r.id == id).map(|r| r.origin.clone());
+        assert!(matches!(origin("bucket.archive"), Some(infra_model::plan::Origin::Terraform { address }) if address == "aws_s3_bucket.counted[0]"));
+        // A project without Terraform has none.
+        let plain = tempfile::tempdir().unwrap();
+        project(plain.path(), SOURCE);
+        assert!(Project::load(plain.path()).unwrap_or_else(|f| panic!("{}", f.message)).infra.terraform_fidelity.is_empty());
+    }
+
+    #[test]
+    fn instance_keys_are_stripped() {
+        assert_eq!(strip_instance_keys("aws_s3_bucket.b[0]"), "aws_s3_bucket.b");
+        assert_eq!(strip_instance_keys("module.a[\"x]y\"].aws_s3_bucket.b"), "module.a.aws_s3_bucket.b");
+        assert_eq!(strip_instance_keys("module.a.t.n"), "module.a.t.n");
+    }
 
     #[test]
     fn allow_flags_map_to_risk_classes() {

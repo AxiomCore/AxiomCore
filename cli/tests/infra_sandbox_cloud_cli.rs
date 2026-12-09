@@ -124,7 +124,7 @@ const AWS_SOURCE: &str = "project(id: \"demo.infra\", version: \"1.0.0\")\nmodul
 
 /// C15-12: an Axiom Cloud contract (all, or mixed with AWS) never reaches the control plane.
 /// This compiler still refuses the `axiomCloud` kind itself (`AIN112`); once it accepts it, the
-/// CLI's own check answers `AIN290` (HS-15). Either way: no request.
+/// CLI's own check answers `AIN297` (HS-15). Either way: no request.
 #[test]
 fn axiom_cloud_contracts_are_refused_before_any_request() {
     let cloud = Recorder::start();
@@ -140,7 +140,7 @@ fn axiom_cloud_contracts_are_refused_before_any_request() {
         let code = v["error"]["code"].as_str().unwrap_or_default().to_owned();
         let stderr = String::from_utf8_lossy(&out.stderr);
         // AIN303 wraps the compiler's own refusal of the kind (`error[AIN112]`).
-        assert!(code == "AIN290" || code == "AIN112" || (code == "AIN303" && stderr.contains("error[AIN112]")), "{source}: {v}\n{stderr}");
+        assert!(code == "AIN297" || code == "AIN112" || (code == "AIN303" && stderr.contains("error[AIN112]")), "{source}: {v}\n{stderr}");
     }
     assert_eq!(cloud.seen.lock().unwrap().len(), 0, "no request: {:?}", cloud.seen.lock().unwrap());
 }

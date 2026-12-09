@@ -918,6 +918,7 @@ mod tests {
             grants: Default::default(),
             authentication: None,
             coordination: None,
+            egress_hosts: Vec::new(),
         };
         let (c, p, dep) = (dir.path().join("backend.axiom"), dir.path().join("backend.server.json"), dir.path().join("deployment.json"));
         std::fs::write(&c, serde_json::to_vec(&contract).unwrap()).unwrap();

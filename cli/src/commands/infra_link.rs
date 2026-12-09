@@ -1187,6 +1187,7 @@ mod development_host_tests {
             grants: Default::default(),
             authentication: None,
             coordination: None,
+            egress_hosts: Vec::new(),
         };
         super::check_providers(&deployment).unwrap();
         deployment.bindings.insert("hot".into(), binding("nope"));

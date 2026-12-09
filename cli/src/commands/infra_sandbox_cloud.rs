@@ -34,9 +34,9 @@ use std::time::{Duration, Instant};
 #[cfg(all(feature = "hosted-sandbox-test-domain", not(debug_assertions)))]
 compile_error!("the `hosted-sandbox-test-domain` feature is for tests only; a release build must not enable it");
 
-/// HS-15: `up --cloud` on a contract with an `axiomCloud` provider (provisional number; the
-/// lead assigns it at merge, L15-4).
-pub const AXIOM_CLOUD_REFUSAL: &str = "AIN290";
+/// HS-15: `up --cloud` on a contract with an `axiomCloud` provider (lead ruling L15-4:
+/// `AIN297`; `AIN290` is the registry's external-subnet egress warning).
+pub const AXIOM_CLOUD_REFUSAL: &str = "AIN297";
 /// The bundle format the instance reseeds from (axiom-infra `infra-sandbox-host/src/reseed.rs`).
 pub const BUNDLE_FORMAT: &str = "axiom-sandbox-bundle/v1";
 /// Default wait for `up --cloud` to report ready.

@@ -953,6 +953,7 @@ pub fn handle(action: &ServerAction) -> Result<()> {
                     *static_key,
                     (*oauth_clients).into(),
                 )?,
+                egress_hosts: Vec::new(),
             };
             security.validate_provider(deployment.authentication.as_ref())?;
             if let Some(authentication) = &deployment.authentication {

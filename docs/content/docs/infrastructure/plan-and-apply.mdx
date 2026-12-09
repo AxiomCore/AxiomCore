@@ -1,6 +1,6 @@
 ---
 title: Plan and apply
-description: Compute an emulated environment's change set, apply it to the local sandbox, check for drift, read outputs and destroy the environment with axiom infra.
+description: Compute an environment's change set, apply it to the local sandbox or a live cloud account, check for drift, read outputs and destroy the environment with axiom infra.
 pageType: reference
 ---
 
@@ -12,9 +12,11 @@ local state. `drift`, `outputs`, `status` and `destroy` complete the set.
 
 <StatusNote status="experimental" title="Experimental, not yet released">
 These commands are Experimental and are not in any released Axiom CLI yet.
-They work on **emulated** environments only, against the local
-[sandbox](/infrastructure/sandbox). Their flags, output and exit codes can
-change between releases.
+The examples on this page use an **emulated** environment and the local
+[sandbox](/infrastructure/sandbox). Live environments are tested against
+cloud emulators and fake services only, not against real cloud accounts; see
+[Live environments](/infrastructure/live-environments). Flags, output and
+exit codes can change between releases.
 </StatusNote>
 
 ```mermaid title="From the project to applied resources"
@@ -59,21 +61,27 @@ with its diagnostic code, such as `AIN303`, and nothing is read or changed.
 
 ## Live environments
 
-Planning and applying a live environment is available in a later release.
-Every command on this page refuses a live environment with `AIN112` before
-it reads any credential or contacts any cloud:
+Every command on this page also works on a live environment. Before it reads
+state, a live command resolves your cloud credentials and checks that they
+reach the environment's account or project (`AXINFRA_ACCOUNT_MISMATCH`
+otherwise). State lives in the environment's
+[state store](/infrastructure/state-stores), and a protected environment
+applies only an [approved](/infrastructure/approvals) saved change set. See
+[Live environments](/infrastructure/live-environments).
 
-```text title="Output: axiom infra plan --env production"
-axiom infra: AIN112: `production` is a live environment; planning and applying live environments is available in a later release
-```
-
-`axiom infra status` lists live environments but reports nothing about them.
+| Difference | Emulated | Live |
+| --- | --- | --- |
+| Where commands act | The local sandbox. | The cloud account or project. |
+| Credentials | The sandbox's own keys. | Your cloud login or CI federation. |
+| State | `.axiom/infrastructure/state/` | A bucket or Axiom Cloud store. |
+| Flagged risks | Approved automatically, unless `--strict-flags`. | Typed confirmation, or `--allow-*` switches in CI. Protected: approval by hash. |
+| Seed data and fidelity report | Yes. | No. |
 
 ## Common options
 
 | Option | Meaning |
 | --- | --- |
-| `--env <NAME>` | The environment. Defaults to the single emulated environment. |
+| `--env <NAME>` | The environment. Defaults to the single emulated environment; a live environment is always named. |
 | `--project <DIR>` | The infrastructure project folder, or any folder inside it. Defaults to the current directory. |
 | `--json` | Print one JSON object on stdout instead of text. |
 
@@ -99,12 +107,12 @@ codes are listed under
 ## axiom infra plan
 
 Compute the change set of an environment against its state. `plan` reads the
-sandbox and changes nothing there.
+sandbox or the cloud and changes nothing there.
 
 | Option | Meaning |
 | --- | --- |
 | `--out <FILE>` | Write the change set to this file, for `apply --plan`. The file is readable by its owner only. |
-| `--refresh` | Read every resource from the sandbox again before comparing, instead of trusting state. |
+| `--refresh` | Read every resource from the sandbox or cloud again before comparing, instead of trusting state. A change made by hand is planned back to the declaration only with `--refresh`; see [Changes made by hand](/infrastructure/external-resources#changes-made-by-hand). |
 
 ```bash title="Terminal: infra/"
 axiom infra plan --env sandbox --out change.json
@@ -206,6 +214,10 @@ Create, update and delete resources so the environment matches the project.
 | `--allow-authority-increase` | Allow a workload's authority to widen. |
 | `--strict-flags` | Require each flagged risk's `--allow-*` switch even though emulated environments approve it automatically. |
 
+In a protected live environment, `apply` needs `--plan` with an approved
+change set, and the `--allow-*` switches are ignored with a warning. See
+[Approvals](/infrastructure/approvals).
+
 ```bash title="Terminal: infra/"
 axiom infra apply --env sandbox
 ```
@@ -252,7 +264,8 @@ line. With `--json`, the result is under `seeds`.
 `apply --plan change.json` applies exactly the change set `plan` wrote. It is
 refused with `AXINFRA_CHANGE_STALE` when its inputs have moved since it was
 computed: the project, the state or the outputs of a project it imports. Run
-`plan` again.
+`plan` again. In a protected environment this is the only way to apply, and
+the saved file must be approved first; see [Approvals](/infrastructure/approvals).
 
 ### Risks and approval
 
@@ -270,7 +283,9 @@ Some changes carry a risk class:
 In an emulated environment, `apply` approves flagged risks automatically,
 because the sandbox holds disposable data. Pass `--strict-flags` to require
 the switches anyway, for example in a script that must behave as it will for
-a live environment. Without them, `apply` exits with status 4 and
+a live environment. In an unprotected live environment, an interactive run
+shows the change set and asks you to type the environment name instead, and a
+CI run needs the switches. Without them, `apply` exits with status 4 and
 `AXINFRA_CHANGE_APPROVAL_REQUIRED`, lists the missing switches in
 `missingFlags` and applies nothing:
 
@@ -310,8 +325,9 @@ backend again. See [Local development](/infrastructure/local-development#run-the
 
 ## axiom infra drift
 
-Compare the sandbox with state, resource by resource. `drift` changes
-nothing.
+Compare the sandbox or cloud with state, resource by resource. `drift`
+changes nothing. An external resource that no longer exists is reported as
+`missing`; see [External resources](/infrastructure/external-resources).
 
 ```text title="Output: no drift"
 No drift in `sandbox` (6 rows read)
@@ -349,7 +365,7 @@ nothing to compare and exits 0.
 ## axiom infra outputs
 
 Print an environment's outputs as the last complete apply wrote them. Reads
-only the local outputs file: no sandbox is needed.
+only the local outputs file: no sandbox or cloud call is needed.
 
 ```text title="Output: axiom infra outputs"
 Outputs of `sandbox` (state serial 13):
@@ -374,12 +390,16 @@ Show each environment's state, sandbox and outputs. `status` reads local
 files and asks the sandbox who it is; it reads no credentials and changes
 nothing, not even creating a state folder.
 
-```text title="Output: axiom infra status"
+```text title="Output: axiom infra status (emulated environment)"
 shop.infra (plan 42220f3993fc):
-  production   live      (planned and applied in a later release)
   sandbox      emulated  serial 13, 6 row(s) (6 ready); up to date with the plan; sandbox running
-  staging      live      (planned and applied in a later release)
 ```
+
+For a live environment, `status` reads the environment's state store, which
+needs your credentials. `axiom infra state status` also shows the store and
+its lock holder; see [State stores](/infrastructure/state-stores#axiom-infra-state).
+
+{/* TODO-CLILIVE: verify */}
 
 For an emulated environment, the line says whether the project changed since
 the last apply (`the plan changed since the last apply`) or an apply was
@@ -396,7 +416,7 @@ axiom infra destroy --env sandbox
 ```
 
 `destroy` takes the same `--allow-*` switches as `apply`. Resources with
-`removal: RemovalPolicy.retain` are left in the sandbox and reported on a
+`removal: RemovalPolicy.retain` are left in the sandbox or cloud and reported on a
 `Retained (left in the cloud, rows removed):` line. A resource with
 `removal: RemovalPolicy.protect` stops the command with
 `AXINFRA_CHANGE_PROTECTED`. When no state row is left, the outputs file is
@@ -409,7 +429,7 @@ and remove its data, use [`axiom infra sandbox destroy`](/infrastructure/sandbox
 
 | Path, under the project | Contents |
 | --- | --- |
-| `.axiom/infrastructure/state/` | The state of each environment: one row per resource with its physical name, status and attributes. |
+| `.axiom/infrastructure/state/` | The state of each emulated environment: one row per resource with its physical name, status and attributes. Live environments keep state in their [state store](/infrastructure/state-stores). |
 | `.axiom/infrastructure/<env>/outputs.json` | The outputs of the last complete apply. |
 | `.axiom/infrastructure/.sandbox/<env>/` | The environment's sandbox. See [Sandbox files](/infrastructure/sandbox#files). |
 
@@ -418,6 +438,8 @@ sandbox's keys.
 
 ## Related
 
+- [Live environments](/infrastructure/live-environments)
+- [Approvals](/infrastructure/approvals)
 - [Sandbox](/infrastructure/sandbox)
 - [Local development](/infrastructure/local-development)
 - [Environments](/infrastructure/environments)

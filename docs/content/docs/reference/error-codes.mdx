@@ -266,6 +266,7 @@ codes are stable.
 | `AIN130` | Package targets must be `[server]`, and the namespace must equal the package name | error | Rebuild the package. |
 | `AIN131` | manifest restriction for type = "infrastructure": `{detail}` | error | Remove the named key. See [Manifest](/infrastructure/manifest). |
 | `AIN134` | typed payload is `{size}` bytes; the limit is 1 MiB | error | Reduce the number of resources or split the project. |
+| `AIN135` | Malformed manifest table: `{detail}`. For example: `state.{env}` with store = "bucket" requires `{field}`; `[state.{env}]` names no environment of this project; `state.{env}.key` is an AWS KMS key, but provider `{p}` is gcp; live environment `{env}` uses the bucket store (`state.default`) but has no [state.`{env}`] row; `approvers.{name}` requires `publicKey` | error | Fix the `[state]` or `[approvers]` table as the message says. See [State stores](/infrastructure/state-stores#choose-a-store-the-state-table) and [Approvals](/infrastructure/approvals#signed-approvers-for-a-bucket-store-approvers). |
 | `AIN158` | infrastructure declarations require the offline infrastructure compiler | error | Use `axiom infra check` or `axiom infra build`, not `axiom run` or the backend compiler. |
 
 ### References and composite kinds
@@ -310,6 +311,17 @@ codes are stable.
 | `AIN281` | Data-bearing `{kind}` `{resource}` has effective `removal: destroy` in protected environment `{env}` | warning | Use `retain` or `protect` if the data matters. |
 | `AIN282` | Queue `{q}` in `{env}`: `deadLetter.retention` `{d}` must be at least the queue's `retention` `{r}` and at most 14d | error | Raise `deadLetter.retention` or lower the queue's `retention`. |
 | `AIN305` | `sqlDatabase(project: "{alias}")`: unknown alias, or alias is not kind database. At link time: engine family differs from the database contract (`{engine}` vs `{engine}`) | error | Declare `[projects.{alias}]` with `kind = "database"`, and use an engine of the database project's family. |
+
+### Live environments and state
+
+{/* TODO-CLILIVE: verify the AIN231 message against the CLI */}
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN231` | `{command}` runs only against an emulated environment; `{env}` is live | error | Name an emulated environment. `axiom infra sandbox`, `axiom infra watch`, `axiom test --sandbox` and `axiom run` never act on a live environment. This refusal is permanent. See [Live environments](/infrastructure/live-environments#which-commands-work-on-a-live-environment). |
+| `AIN232` | Emulated environment `{env}` always uses the local state store; remove [state.`{env}`]. Or: Live environment `{env}` cannot use the `local` state store; use store = "axiomCloud" or "bucket" | error | Remove the row for an emulated environment, or choose `axiomCloud` or `bucket`. See [State stores](/infrastructure/state-stores). |
+| `AIN233` | `verifyPrincipals` is not allowed in protected environment `{env}`; only unprotected environments may let a listed principal assume workload identities | error | Remove `verifyPrincipals` from the protected environment. See [Workload identities](/infrastructure/workload-identities#verifyprincipals). |
+| `AIN205` | GCP project `{project}` would hold `{n}` custom roles after apply; the limit is 300 and cannot be raised | error | Reduce the distinct permission sets the workloads need, or use another project. See [Workload identities](/infrastructure/workload-identities). |
 
 ### Values and outputs
 
@@ -382,7 +394,6 @@ text form is `error[{code}]: {subject}: {message}`. See
 
 | Code | Message | Severity | What to do |
 | --- | --- | --- | --- |
-| `AIN112` | `{environment}` is a live environment; linking a live environment is available in a later release | error | Link an emulated environment, or add `--dry-run` to `axiom infra link`. |
 | `AIN302` | The infrastructure contract is not locked for backend `{alias}`; run `axiom packages resolve` in the backend, or The infrastructure contract changed since backend `{alias}` locked it; run `axiom packages resolve` in the backend; The infrastructure plan was built from another contract. Also: `--dry-run` links what is already built, and the package or lock entry is missing or older than the project. From the projects lock (`axiom infra link`): project `{alias}` changed (`{why}`); run `axiom infra lock`, where `{why}` is: it has no entry in the projects lock; locked as `{kind}`, declared as `{kind}`; artifact `{path}` is not under `{dir}`; it is no longer a backend or database project in AxiomDeps.toml; artifact digest differs; contract digest differs; server plan digest differs. Also `{file}` is not a valid projects lock; and project `{alias}` has no built artifact `{path}`; build it first | error | Run `axiom infra link` or `axiom run` once (they refresh the backend's lock entry), or `axiom packages resolve` in the backend. For a projects-lock mismatch, run `axiom infra lock` again after building the siblings. See [The projects lock](/infrastructure/cli#the-projects-lock). |
 | `AIN303` | The infrastructure project, the backend or a database project does not compile; `{path}` is not a `{kind}` project; project `{alias}` does not exist; the backend has no main.acore and no built contract; no AxiomDeps.toml at or above `{dir}` | error | Fix the named project, or the `[projects]` path. |
 | `AIN304` | `{namespace}` exports no `{kind}` `{name}`; rebuild the backend against the current infrastructure contract | error | Rebuild the backend. |
@@ -407,7 +418,7 @@ text form is `error[{code}]: {subject}: {message}`. See
 | `AIN339` | Workload "`{workload}`": queue `{queue}` carries `{targets}` but has no `deadLetter` in `{env}`; a queue that delivers tasks needs `deadLetter(after:)` | error | Add `deadLetter: deadLetter(after: <n>)` to the queue. |
 | `AIN340`, `AIN341` | As for the backend codes above, checked again against the contract the backend is linked with | error | Rebuild the backend. |
 | `AIN343` | Secret source for `{name}` (`{export}`) is not allowed on host hosted; hosted backends read axiom-cloud secrets only, and binding an infrastructure secret there is available in a later release. Also: Secret source (a `credential` configuration value) is not allowed on host hosted; declare a secret for `{name}` instead of a credential value | error | Hosted targets cannot read an imported secret yet. A `credential` field in a resource's own configuration is refused on hosted; an `httpClient` resource with no secret is not, and gets an empty credential. |
-| `AIN350` | `{env}` is a live environment: its authority needs an approved change set; link an emulated environment. Also: `{workload}` requests `{grants}`, not approved in `{env}`; link an emulated environment | error | Link an emulated environment. |
+| `AIN350` | `{workload}` requests `{grants}`, not approved in `{env}` | error | Plan and apply the environment so the change set approves the grants, then link again. |
 | `AIN360` | Workload `{id}`: runtime `{runtime}` is available in a later release | error | Use `WorkloadRuntime.container`. |
 | `AIN361` | Workload `{workload}`: the host cannot honour `{requirement}` | error | Remove the capability or binding the target cannot run. |
 | `AIN362` | Binding `{name}` → `{kind}` `{id}` on `{provider}`: there is no adapter, a cache needs an emulator this development host does not run, or a GCP collection has no emulator. When starting: `{name}` needs the `{provider}` adapter, which this Axiom server does not include yet | error | The development host serves storage and `app` bindings only. Remove the call or use a hand-written resource. |
@@ -547,11 +558,11 @@ stable.
 
 ## Infrastructure engine and sandbox codes (`AXINFRA`)
 
-`axiom infra plan`, `apply`, `drift`, `destroy`, `outputs`, `status` and
-`axiom infra sandbox` print these codes, as `axiom infra: {code}: {message}`
+`axiom infra plan`, `apply`, `drift`, `destroy`, `outputs`, `status`,
+`approve`, `adopt`, `state` and `axiom infra sandbox` print these codes, as `axiom infra: {code}: {message}`
 on stderr and as `error.code` with `--json`. `axiom test --sandbox` prints
 them as `axiom test: {code}: {message}`. A command can also fail with an
-`AIN` code, such as `AIN112` for a live environment or `AIN303` for a project
+`AIN` code, such as `AIN231` for a sandbox command on a live environment or `AIN303` for a project
 that does not compile. The exit status is 1 unless the row says otherwise.
 See [Plan and apply](/infrastructure/plan-and-apply) and
 [Sandbox](/infrastructure/sandbox).
@@ -567,6 +578,7 @@ stable.
 | --- | --- | --- |
 | `AXINFRA_CHANGE_APPROVAL_REQUIRED` | The change set has `{n}` flagged risk(s); pass the `--allow-*` switches it lists. Or: the change set needs `{flags}` (`--strict-flags`); nothing was applied. Or, from `sandbox purge`: purging `{queue}` deletes every message in it; confirm in a terminal or pass --yes; or not confirmed; nothing was purged from `{queue}`. Exit status 4 | Review the change set, then pass the listed switches. See [Risks and approval](/infrastructure/plan-and-apply#risks-and-approval). For `purge`, confirm at the prompt or pass `--yes`. |
 | `AXINFRA_RUN_DESTRUCTIVE` | The infrastructure of `{env}` has changes `axiom run` does not apply (`{action} {resource}`, …); it applies creates and in-place updates only. Review the plan with `axiom infra plan --env {env}`, then apply it in `{folder}`, followed by the `axiom infra apply` command with the switches it needs. Printed by `axiom run` as `Error: AXINFRA_RUN_DESTRUCTIVE: {message}` | Review the plan, run the `apply` command shown, then run the backend again. See [Apply from `axiom run`](/infrastructure/plan-and-apply#apply-from-axiom-run). |
+| `AXINFRA_CHANGE_APPROVAL_REQUIRED` (protected environment) | `{env}` is protected: apply a saved, approved change set with `apply --plan`; the message prints the `plan --out` and `approve` commands. Also: no live approval for change set `{sha256}`. Exit status 4 | Save the change set, have someone else approve it, then apply the file. See [Approvals](/infrastructure/approvals). |
 | `AXINFRA_CHANGE_PROTECTED` | `{resources}` is `protect`; change the declaration first (no flag overrides it). Exit status 4 | Change `removal: RemovalPolicy.protect` on the resource before you delete or replace it. |
 | `AXINFRA_CHANGE_STALE` | Change set inputs moved since it was computed: `{which}` | Run `axiom infra plan` again and apply the new change set. |
 | `AXINFRA_CHANGE_CYCLE` | Dependency cycle: `{a} -> {b} -> {a}` | Remove one of the references that form the cycle. |
@@ -585,6 +597,7 @@ stable.
 | `AXINFRA_PROVIDER_ERROR` | A provider call failed: `{category}`, with the provider's message | Read the message. In the sandbox, `axiom infra sandbox logs` shows the emulator's side. |
 | `AXINFRA_PROVIDER_UNMAPPED` | The provider returned an error code the driver does not know | Report it, with the message. |
 | `AXINFRA_PROVIDER_UNBOUND` | Provider `{p}` (`{kind}`) has no driver in this build; or `{env}` declares no AWS or GCP provider; there is nothing to start | Use a provider kind the command supports. |
+| `AXINFRA_EXTERNAL_MISSING` | `{dependent}` depends on external `{external}`, and `{id}` was not found; Axiom never creates an external resource. Create it (or fix the id) first. Nothing was planned or applied | Create the resource or fix its `id`, then plan again. See [External resources](/infrastructure/external-resources). |
 | `AXINFRA_ADOPT_UNOWNED` | The resource exists in the cloud and is not owned by this project and environment | Remove or rename the existing resource, or give this resource another name. |
 | `AXINFRA_ADOPT_WRITER_CONFLICT` | The change set would write a resource that another project or tool owns | Change the resource in the project that owns it. |
 
@@ -592,13 +605,26 @@ stable.
 
 | Code | Message | What to do |
 | --- | --- | --- |
-| `AXINFRA_STATE_LOCKED` | State writer lock for `{env}` is held by `{holder}`, or is contended | Wait for the other command to finish, then run yours again. |
+| `AXINFRA_STATE_LOCKED` | State writer lock for `{env}` is held by `{holder}`, or is contended. For a remote store the message names the `axiom infra state unlock` command | Wait for the other command to finish, then run yours again. Break a remote lock only when its run has stopped. See [Locking](/infrastructure/state-stores#locking). |
 | `AXINFRA_STATE_CONFLICT` | The stored state changed under the writer lock | Run `axiom infra plan` again. Do not edit state by hand. |
 | `AXINFRA_STATE_MISMATCH` | The state document belongs to another project, environment or instance | Restore the environment's own state file. |
 | `AXINFRA_STATE_VERSION` | The state was written by a newer Axiom CLI | Use that CLI version or a later one. |
 | `AXINFRA_STATE_MODE_MISMATCH` | A state row was written for another environment mode | Restore the environment's own state file. |
 | `AXINFRA_STATE_MISSING` | `{env}` has no state yet, or `{resource}` has no state row in `{env}` | Run `axiom infra apply --env {env}` first. |
+| `AXINFRA_STATE_ENVELOPE` | The state object failed authentication (changed bytes or context), is not a state envelope, or was wrapped by another key than the configured one | Do not edit state objects by hand. Check that `[state.{env}] key` names the key the state was written with. See [Envelope encryption](/infrastructure/state-stores#envelope-encryption). |
+| `AXINFRA_STATE_ROLLBACK` | The state object for `{env}` is serial `{n}`, older than serial `{m}` already seen; an older version was restored | Restore the newest version of the state object, or plan again from the current state. |
+| `AXINFRA_STATE_KMS` | AWS KMS or Cloud KMS `{operation}` on `{key}` failed: `{detail}` | Give the identity `Encrypt` and `Decrypt` on the key, and check that the key is enabled. |
+| `AXINFRA_STATE_STORE_UNSAFE` | Bucket `{bucket}` has object versioning `{status}`; the state store keeps its history in object versions, so versioning must be Enabled | Turn on object versioning for the bucket. See [Set up the bucket](/infrastructure/state-stores#set-up-the-bucket). |
 | `AXINFRA_STATE_IO` | A state file could not be read, written or moved aside | Check the permissions and free space of `.axiom/infrastructure/state`. |
+
+### Credentials and accounts
+
+{/* TODO-CLILIVE: verify */}
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_CREDENTIALS` | No credential found for provider `{p}`; it names the sources tried, never their contents. Also: a login has expired, or a CI role is set but the GitHub Actions OIDC variables are not | Sign in (`aws sso login`, `gcloud auth application-default login`), or give the job `permissions: id-token: write`. See [Live environments](/infrastructure/live-environments#credentials-on-a-developer-machine). |
+| `AXINFRA_ACCOUNT_MISMATCH` | Provider `{p}`: the credential is for account or project `{a}`, but `{env}` declares `{b}`; or the project cannot be read with this credential | Select the profile or login for the environment's account. See [The account guard](/infrastructure/live-environments#the-account-guard). |
 
 ### Documents
 

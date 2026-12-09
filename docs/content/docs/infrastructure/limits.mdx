@@ -39,10 +39,8 @@ later.
 The items below are planned. None of them can be used today, and the compiler
 refuses each one with `AIN112`.
 
-- Planning, applying, checking drift of and destroying a live environment.
-  Emulated environments run in the local [sandbox](/infrastructure/sandbox).
-- Linking a live environment, provisioning a workload, and workload runtimes
-  other than containers.
+- Provisioning a workload in the cloud, and workload runtimes other than
+  containers.
 - Reading a frontend's public configuration, other than a contract's base URL,
   from infrastructure outputs (`[configuration.<name>]`). A base URL can be
   read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
@@ -52,8 +50,7 @@ refuses each one with `AIN112`.
   [Upload events](/infrastructure/object-events).
 - Networks, ingress, hostnames, certificates, registries, identity providers,
   sites, alerts and notifications.
-- References to existing resources that the project does not manage, and
-  provider-native resources.
+- Provider-native resources (`native`, and `external native`).
 - Provider kinds other than `aws`, `gcp` and `local`, and environment instances.
 </StatusNote>
 
@@ -63,7 +60,7 @@ refuses each one with `AIN112`.
 | `workload` arguments `labels`, `name`, `network`, `on`, `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
-| `external` | `AIN112` |
+| `external native`, `external identity` | `AIN112` |
 | `network`, `ingress`, `hostname`, `certificate`, `registry` | `AIN112` |
 | `identity`, `site` | `AIN112` |
 | `alert`, `notification` | `AIN112` |
@@ -72,8 +69,12 @@ refuses each one with `AIN112`.
 | `ProviderKind.axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
 | `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |
-| `axiom infra link` on a live environment without `--dry-run` | `AIN112` |
-| `axiom infra plan`, `apply`, `drift`, `destroy`, `outputs` or `sandbox up` on a live environment | `AIN112` |
+
+Live environments, `external` and the `[state]` and `[approvers]` manifest
+tables are available as Experimental features; see
+[Live environments](/infrastructure/live-environments). Commands that run
+only against an emulated environment, such as `axiom infra sandbox up`, refuse
+a live one with `AIN231`, which is permanent, not a later release.
 
 `domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any
 other unknown word is `AIN110` with the nearest known word.

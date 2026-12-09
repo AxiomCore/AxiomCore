@@ -68,7 +68,7 @@ validates; the authority the plan shows is the cache operations they map to.
 | Environment | Result |
 | --- | --- |
 | Emulated | Refused with `AIN362`: the sandbox runs no cache, because a cache needs Docker. See [Providers and resource kinds](/infrastructure/sandbox#providers-and-resource-kinds). |
-| Live | Linking a live environment is not available yet (`AIN112`). `axiom infra link --dry-run` checks the binding. |
+| Live | A cache cannot be created in a live environment yet: cloud caches need a private network, which is not available. `axiom infra link --dry-run` checks the binding. |
 
 Until caches can be created in a live environment, keep a hand-written cache
 resource for local runs.

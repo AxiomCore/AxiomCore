@@ -1,0 +1,266 @@
+---
+title: State stores
+description: Choose where a live environment keeps its state with the [state] manifest table, set up an S3 or GCS team bucket with versioning, a lock lifecycle rule and a KMS key, and manage locks and history with axiom infra state.
+pageType: reference
+---
+
+State is Axiom's record of what an environment holds: one row per resource
+with its physical name, status and attributes, and a serial that grows with
+every apply. An emulated environment keeps state in the project's
+`.axiom/infrastructure/state/` folder. A live environment keeps it in a
+shared **state store**, so every developer and every CI job sees the same
+state and only one of them writes at a time.
+
+<StatusNote status="experimental" title="Experimental, not certified on real clouds">
+State stores are Experimental and are not in any released Axiom CLI yet. The
+bucket stores are tested against cloud emulators and fake S3, Cloud Storage
+and KMS services only, not against real AWS or Google Cloud accounts. The
+manifest table, object layout and commands can change.
+</StatusNote>
+
+| Store | Where state lives | Who holds the encryption key |
+| --- | --- | --- |
+| `axiomCloud` | The Axiom Cloud state service. | Axiom Cloud. |
+| `bucket` | An S3 or Cloud Storage bucket that your team owns. | Your team, in AWS KMS or Cloud KMS. |
+| `local` | The project folder. Emulated environments only. | Not encrypted. |
+
+## Choose a store: the `[state]` table
+
+The `[state]` table goes in the infrastructure project's `AxiomDeps.toml`. It
+is committed, so every developer uses the same store. It does not change the
+contract.
+
+```toml title="infra/AxiomDeps.toml"
+type = "infrastructure"
+targets = ["server"]
+
+[state]
+default = "axiomCloud"
+
+[state.production]
+store = "bucket"
+provider = "cloud"
+bucket = "acme-shop-state"
+prefix = "shop/"
+key = "arn:aws:kms:ap-south-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `default` | no | The store of a live environment that has no `[state.<environment>]` table: `"axiomCloud"` (the default) or `"bucket"`. Never `"local"`. |
+| `[state.<environment>]` | no | One live environment's store. |
+| `store` | yes | `"axiomCloud"` or `"bucket"`. |
+| `provider` | bucket only | The name of a root `aws` or `gcp` provider. Its credentials reach the bucket and the key. |
+| `bucket` | bucket only | The S3 or Cloud Storage bucket name: 3 to 63 lower-case letters, digits, `-` and `.`. |
+| `prefix` | no | An object-name prefix inside the bucket, such as `shop/`. 1 to 512 bytes, no leading `/`, no `.` or `..` segment. |
+| `key` | bucket only | An AWS KMS key or alias ARN (`arn:aws:kms:<region>:<account>:key/<id>`) for an `aws` provider, or a Cloud KMS key name (`projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`) for a `gcp` provider. |
+
+| Rule | Code |
+| --- | --- |
+| `[state]` appears only in an infrastructure manifest. | `AIN131` |
+| A key is unknown or has the wrong type; a bucket row lacks `provider`, `bucket` or `key`; `provider`, `bucket`, `prefix` or `key` appears on a row that is not a bucket store. | `AIN135` |
+| `[state.<environment>]` names an environment the project does not declare. | `AIN135` |
+| The provider is not a root `aws` or `gcp` provider, or the key belongs to the other cloud. | `AIN135` |
+| `default = "bucket"` and a live environment has no `[state.<environment>]` table naming its bucket. | `AIN135` |
+| An emulated environment has a `[state.<environment>]` table (it always uses the local store), or a live environment uses `store = "local"`. | `AIN232` |
+
+An environment named `default` cannot have a `[state]` table, because
+`state.default` names the default store.
+
+## Bucket stores on S3 and Cloud Storage
+
+A bucket store keeps two objects per environment:
+
+| Object | Contents |
+| --- | --- |
+| `<prefix><namespace>/<environment>.state` | The state document, encrypted. |
+| `<prefix><namespace>/<environment>.lock` | The writer lock: who holds it, on which host, for which operation, and its last heartbeat. Not encrypted; it holds no resource data. |
+
+`<namespace>` is the project's namespace, such as `shop.infra`. Several
+projects can share one bucket.
+
+Every write is conditional. On S3 Axiom uses `If-None-Match` and `If-Match`
+on the object's ETag; on Cloud Storage it uses generation preconditions. Two
+writers can never both commit: the second fails with `AXINFRA_STATE_CONFLICT`
+or `AXINFRA_STATE_LOCKED` and writes nothing.
+
+### Set up the bucket
+
+The bucket belongs to your team. Axiom does not create it, change its
+settings or set its lifecycle rules.
+
+1. **Turn on object versioning.** It is required. Axiom keeps the state's
+   history in object versions and checks versioning before its first read,
+   lock or history call. A bucket without it is refused with
+   `AXINFRA_STATE_STORE_UNSAFE`.
+2. **Block public access**, and keep the bucket in the account or project of
+   the environment, or in a dedicated state account.
+3. **Create a KMS key** for the bucket store and name it in `key`. See
+   [Envelope encryption](#envelope-encryption).
+4. **Add a lifecycle rule for old lock versions.** With versioning on, each
+   heartbeat leaves an old version of the `.lock` object, about 60 for every
+   hour a lock is held, and each release leaves a delete marker. Axiom never
+   reads them. Expire old versions so they do not pile up.
+5. **Grant the deployer access** to the objects under the prefix and to the
+   key.
+
+On S3, a lifecycle rule cannot match an object suffix. Keep the newest old
+versions of every object, so the state keeps its history, and expire the rest:
+
+{/* TODO-CLILIVE: verify */}
+
+```json title="s3-lifecycle.json (for aws s3api put-bucket-lifecycle-configuration)"
+{
+  "Rules": [
+    {
+      "ID": "axiom-state-old-versions",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "shop/" },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 30,
+        "NewerNoncurrentVersions": 100
+      },
+      "Expiration": { "ExpiredObjectDeleteMarker": true }
+    }
+  ]
+}
+```
+
+On Cloud Storage, a rule can match the `.lock` suffix, so lock versions can
+go sooner without touching state history:
+
+{/* TODO-CLILIVE: verify */}
+
+```json title="gcs-lifecycle.json (for gcloud storage buckets update --lifecycle-file)"
+{
+  "rule": [
+    {
+      "action": { "type": "Delete" },
+      "condition": { "isLive": false, "daysSinceNoncurrentTime": 1, "matchesSuffix": [".lock"] }
+    }
+  ]
+}
+```
+
+The deployer identity that runs `plan` and `apply` needs these permissions:
+
+{/* TODO-CLILIVE: verify */}
+
+| Cloud | On the bucket and prefix | On the key |
+| --- | --- | --- |
+| AWS | `s3:GetObject`, `s3:GetObjectVersion`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucketVersions`, `s3:GetBucketVersioning` | `kms:Encrypt`, `kms:Decrypt` |
+| Google Cloud | `storage.objects.get`, `storage.objects.create`, `storage.objects.delete`, `storage.objects.list`, `storage.buckets.get` | `roles/cloudkms.cryptoKeyEncrypterDecrypter` |
+
+### Envelope encryption
+
+Axiom encrypts the whole state document on your machine before it uploads
+it. Each write uses a fresh 256-bit data key and AES-256-GCM. The data key is
+wrapped by your KMS key (AWS KMS `Encrypt` or Cloud KMS `encrypt`), and only
+the wrapped key is stored. Reading state needs `Decrypt` on the same key.
+
+The stored object is a JSON envelope with the format, the key id, the
+algorithm, the wrapped key, the nonce and the ciphertext. It also carries, in
+clear, the namespace, environment, lineage and serial it was written for.
+These are bound into the encryption, so:
+
+- an object copied to another environment's path is refused
+  (`AXINFRA_STATE_MISMATCH`);
+- a changed byte anywhere is refused (`AXINFRA_STATE_ENVELOPE`);
+- an object wrapped by a different key than the one in `key` is refused
+  (`AXINFRA_STATE_ENVELOPE`). Rotating key material inside one KMS key is
+  transparent; moving to a different key is a migration;
+- an older version restored over the current one is refused when the CLI
+  already knows a newer serial, for example the base serial of a saved change
+  set (`AXINFRA_STATE_ROLLBACK`).
+
+A KMS call that is refused, such as a missing `Decrypt` permission or a
+disabled key, fails with `AXINFRA_STATE_KMS`. Nothing is written.
+
+## Axiom Cloud
+
+With `store = "axiomCloud"`, or with no `[state]` table at all, a live
+environment keeps its state in the project's Axiom Cloud workspace. Axiom
+Cloud encrypts it at rest with a per-environment key that it holds, keeps the
+last 50 serials, and records every lock, commit, lock break and approval in
+an audit log. It also enforces approvals for protected environments itself:
+a commit to a protected environment without a live approval for its change
+set is refused by the service, not only by the CLI.
+
+<StatusNote status="coming-soon" title="Axiom Cloud state service: coming soon">
+The Axiom Cloud state service is not deployed yet. Until it is, a live
+environment that uses `axiomCloud` cannot be planned or applied. Give each
+live environment a bucket store.
+</StatusNote>
+
+A developer reaches the Axiom Cloud store with their `axiom login` session. A
+GitHub Actions job exchanges its OIDC token for a short-lived Axiom Cloud
+token; no long-lived deploy token is stored. A CI identity can read state,
+take and release the lock and commit, but cannot break a lock or approve a
+change set.
+
+## Locking
+
+Every command that writes state (`apply` and `destroy`) takes the
+environment's writer lock first and holds it until it finishes. `plan`,
+`drift`, `outputs` and `status` read without the lock.
+
+| | Remote stores (bucket and Axiom Cloud) | Local store |
+| --- | --- | --- |
+| Heartbeat | Every 60 seconds, from a background task. | Each commit. |
+| Stale after | 10 minutes without a heartbeat. | 70 minutes. |
+| Taken over automatically | Only when the lock is stale, was taken on **this** host, and its process is no longer running. | The same rule. |
+
+A lock held by another host is never broken automatically, however old it
+is. The command fails with `AXINFRA_STATE_LOCKED`, names the holder, and
+prints the unlock command:
+
+{/* TODO-CLILIVE: verify */}
+
+```text title="Output: axiom infra apply --env production"
+axiom infra: AXINFRA_STATE_LOCKED: state writer lock for production is held by ci@runner-7 (apply, pid 2211, last heartbeat 14 min ago); if that run is gone, break the lock with `axiom infra state unlock --env production --lock 6f0c2a1e`
+```
+
+If a running apply loses its lock, because someone broke it, the apply stops
+before its next commit and writes nothing more.
+
+## axiom infra state
+
+{/* TODO-CLILIVE: verify */}
+
+```text title="Usage"
+axiom infra state status --env <NAME>
+axiom infra state unlock --env <NAME> --lock <ID>
+axiom infra state pull --env <NAME>
+```
+
+| Command | Does |
+| --- | --- |
+| `state status` | Shows the store (kind and location, never a key), the current serial, whether versioning is on for a bucket store, and the lock holder, if any. |
+| `state unlock` | Breaks the lock with the given id. It prints the holder and asks you to confirm. It runs only in an interactive run, never in CI. On Axiom Cloud, only a project owner or admin can break a lock, and the break is audited. If the lock changed since you looked (another heartbeat or a new holder), nothing is broken. |
+| `state pull` | Prints the decrypted state document on stdout, for support and inspection. It never prints a sealed value. |
+
+Break a lock only when you are sure the run that holds it has stopped. A
+broken lock lets the next apply start while the old one, if it is still
+running, can no longer commit.
+
+## History
+
+Each commit keeps the previous state as history:
+
+| Store | History |
+| --- | --- |
+| Bucket | The bucket's object versions. Keep as many as your lifecycle rule allows. |
+| Axiom Cloud | The last 50 serials. |
+
+History is for audit and recovery. Axiom never reads an older version
+silently: `plan` and `apply` use the current object, and an older version
+restored over it is refused with `AXINFRA_STATE_ROLLBACK` when the CLI knows
+a newer serial. Do not edit or restore state objects by hand during normal
+work.
+
+## Related
+
+- [Live environments](/infrastructure/live-environments)
+- [Approvals](/infrastructure/approvals)
+- [Manifest](/infrastructure/manifest)
+- [Error codes](/reference/error-codes#state)

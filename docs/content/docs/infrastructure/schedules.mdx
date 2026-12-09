@@ -132,7 +132,25 @@ left alone. A scheduler with no cloud schedules is an empty schedule group on
 AWS and nothing on Google Cloud.
 
 In an emulated AWS environment, the [sandbox](/infrastructure/sandbox) runs
-EventBridge Scheduler, so schedules fire locally.
+EventBridge Scheduler, so schedules fire locally. Under `axiom run`, the
+in-process delivery worker runs each tick (see
+[Run delivery with `axiom run`](/infrastructure/messaging#run-delivery-with-axiom-run)).
+To list a scheduler's schedules in the sandbox, use `sandbox show`:
+
+```bash title="Terminal: infra/"
+axiom infra sandbox show scheduler.ticks
+```
+
+It lists the schedules of the scheduler's group, with each one's expression,
+time zone, state, job and target queue (see
+[Look inside the sandbox](/infrastructure/sandbox-inspect#what-each-kind-shows)).
+
+<Callout type="warn" title="Google Cloud: no local schedules, no schedule view">
+Cloud schedules do not run in a local Google Cloud sandbox, because delivery
+on Pub/Sub is refused there with `AIN332`. `sandbox show scheduler.<name>`
+reads the AWS sandbox only: there is no view of a Google Cloud scheduler's
+schedules yet.
+</Callout>
 
 ## Errors
 

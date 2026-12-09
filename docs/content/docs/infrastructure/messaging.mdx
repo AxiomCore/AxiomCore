@@ -103,8 +103,10 @@ error[AIN334]: workload.api: Workload "api": job:cleanup is routed to no queue; 
 ```
 
 On Google Cloud the task-record store needs Firestore, which the sandbox does
-not serve, so `deliver` works in live Google Cloud environments only. Remove
-`deliver` to keep delivery on Redis in an emulated Google Cloud environment.
+not serve, so `deliver` works in live Google Cloud environments only. Delivery
+on cloud queues is not available in a local Google Cloud sandbox: the link
+refuses it with `AIN332`. Remove `deliver` to keep delivery on Redis in an
+emulated Google Cloud environment.
 
 ## Task records
 
@@ -192,13 +194,88 @@ fan-out messages from a topic on the same queue.
 (see [Schedules](/infrastructure/schedules)) and `inProcess` otherwise.
 
 A workload without `deliver` keeps writing the `axiom-delivery-deployment/v1`
-file for Redis, byte for byte as before.
+file for Redis.
+
+### Delivery references in `secrets.toml`
+
+`secrets.toml` lists every reference that `delivery.json` makes, so a server
+started with it as its secrets profile resolves delivery like any other
+reference:
+
+- The `env:` references, such as `INFRA_ORDERS_URL`,
+  `INFRA_DELIVERY_RECORDS_TABLE` and webhook URLs, are in the `configuration`
+  section.
+- The values the server treats as secrets are `secret:` references in
+  `delivery.json` and are listed in the `secrets` section. These are the
+  credential for each job and consumer (`INFRA_DELIVERY_JOB_<NAME>_AUTH`,
+  `INFRA_DELIVERY_CONSUMER_<NAME>_AUTH`), each webhook's signing key and, for
+  Redis delivery, `INFRA_DELIVERY_URL`.
+
+Each entry reads the environment variable of the same name. The file never
+contains a value:
+
+```toml title=".axiom/infrastructure/sandbox/api/secrets.toml (excerpt)"
+[environments.sandbox.secrets.INFRA_DELIVERY_JOB_INVOICE_AUTH]
+source = "environment"
+key = "INFRA_DELIVERY_JOB_INVOICE_AUTH"
+
+[environments.sandbox.configuration.INFRA_ORDERS_URL]
+source = "environment"
+key = "INFRA_ORDERS_URL"
+```
+
+On the `hosted` target the delivery credentials stay `env:` references.
+
+## Run delivery with `axiom run`
+
+`axiom run` against an emulated AWS environment runs delivery on the sandbox's
+queues. For a workload with `deliver`, it also starts a delivery worker in the
+same process as the backend:
+
+```text title="Output"
+Linked shop for sandbox (workload api): /work/shop/infra/.axiom/infrastructure/sandbox/api/deployment.json
+Development API key: axiom_dev_<32 hexadecimal characters>
+Backend: http://127.0.0.1:8080
+Delivery worker: running in this process (cloud queues)
+```
+
+The worker:
+
+- runs one task at a time from the routed SQS queues, and keeps each task's
+  record in the sandbox's DynamoDB table;
+- fires the backend's schedules that stay in the backend, and runs the ticks
+  that EventBridge Scheduler puts on a queue (see
+  [Schedules](/infrastructure/schedules));
+- delivers [upload events](/infrastructure/object-events) to their consumers.
+
+`axiom run` fills the `INFRA_` delivery values itself: the queue URLs and the
+record table come from the environment's state, and the region and endpoint
+come from the running sandbox. When you have not set a job or consumer
+credential, `axiom run` sets it to a development service key. That key
+authenticates delivery attempts as a service. `axiom run` then reads every
+value through the generated `secrets.toml`.
+
+The worker stops when the backend stops. A provider error is reported as
+`delivery worker: <code>` and the worker retries. It never stops the backend.
+A workload without `deliver` keeps Redis delivery, which runs in its own
+`axiom server worker`.
+
+To look at what delivery left in the sandbox, use
+[`axiom infra sandbox show`](/infrastructure/sandbox-inspect). For example,
+`show queue.orders` lists the messages waiting on a queue without receiving
+them.
+
+<Callout type="warn" title="Google Cloud: no local delivery, no queue or schedule view">
+Delivery on Pub/Sub does not run in a local Google Cloud sandbox: the link
+refuses it with `AIN332`. On a Google Cloud emulator, `axiom infra sandbox
+show` reads buckets only: it has no view of the messages on a queue and no
+view of a scheduler's schedules yet.
+</Callout>
 
 ## Boundaries
 
-- The development host that `axiom run` starts does not include the queue
-  adapters yet, as for other cloud bindings; see
-  [Run a backend with `axiom run`](/infrastructure/link#run-a-backend-with-axiom-run).
+- Delivery under `axiom run` needs an emulated AWS environment. In an emulated
+  Google Cloud environment, `deliver` is refused with `AIN332`.
 - `deliver` routes to queues only. A topic is reached through a
   `subscription` to a queue.
 - Queues on provider kinds other than `aws` and `gcp` have no delivery

@@ -136,24 +136,6 @@ pub(super) fn load_host_with_resolver(
     delivery: Option<&std::path::Path>,
     secrets: Option<Arc<axiom_server::secret_runtime::RuntimeSecrets>>,
 ) -> Result<Arc<ActionHost>> {
-    load_host_delivery(contract, plan, deployment, bindings, delivery, secrets, false)
-}
-
-/// As [`load_host_with_resolver`]; with `delivery_from_env`, `delivery.json`
-/// resolves its references from the process environment even when a secret
-/// profile serves the bindings. `axiom run` against a sandbox sets those
-/// values itself (the `INFRA_` delivery values from state, the delivery
-/// credentials the link names), and the generated profile lists only the
-/// deployment's references.
-pub(super) fn load_host_delivery(
-    contract: &std::path::Path,
-    plan: &std::path::Path,
-    deployment: &std::path::Path,
-    bindings: Option<&std::path::Path>,
-    delivery: Option<&std::path::Path>,
-    secrets: Option<Arc<axiom_server::secret_runtime::RuntimeSecrets>>,
-    delivery_from_env: bool,
-) -> Result<Arc<ActionHost>> {
     let contract: AxiomFile = axiom_server::serve::read_json(contract, 16_777_216)?;
     let plan: ServerPlan = axiom_server::serve::read_json(plan, 16_777_216)?;
     plan.validate(&contract)?;
@@ -168,8 +150,8 @@ pub(super) fn load_host_delivery(
     )?;
     let delivery_resolver: Arc<dyn axiom_server::providers::ConfigurationResolver + Send + Sync> =
         match &secrets {
-            Some(value) if !delivery_from_env => value.clone(),
-            _ => Arc::new(|key: &str| std::env::var(key).ok()),
+            Some(value) => value.clone(),
+            None => Arc::new(|key: &str| std::env::var(key).ok()),
         };
     attach_delivery_with_resolver(&contract, &plan, &mut registry, delivery, delivery_resolver)?;
     let host = Arc::new(ActionHost::configured(
@@ -226,10 +208,13 @@ pub(super) fn delivery_worker_v2(
     let resolver: &dyn axiom_server::providers::ConfigurationResolver =
         secrets.as_deref().map(|value| value as &dyn axiom_server::providers::ConfigurationResolver).unwrap_or(&legacy);
     let registry = axiom_server::serve::registry_from_file_with_resolver(&contract, &plan, None, resolver)?;
-    // As the server's controller (`load_host_delivery`): delivery
-    // references resolve from the process environment `axiom run` set.
-    let delivery_resolver: Arc<dyn axiom_server::providers::ConfigurationResolver + Send + Sync> =
-        Arc::new(|key: &str| std::env::var(key).ok());
+    // As the server's controller (`load_host_with_resolver`): with a secret
+    // profile, delivery references resolve through it (the link lists every
+    // one in `secrets.toml`).
+    let delivery_resolver: Arc<dyn axiom_server::providers::ConfigurationResolver + Send + Sync> = match &secrets {
+        Some(value) => value.clone(),
+        None => Arc::new(|key: &str| std::env::var(key).ok()),
+    };
     let controller = axiom_server::delivery::DeliveryController::connect(contract, plan, config, delivery_resolver)?;
     Ok(Some(Arc::new(axiom_server::delivery::DeliveryWorker::new(controller, deployment, registry)?)))
 }

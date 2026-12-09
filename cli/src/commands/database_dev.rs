@@ -1594,8 +1594,9 @@ pub async fn run_backend_with(
             Ok(text) => {
                 let document = axiom_lib::secrets::SecretBindings::parse(&text)?;
                 // The generated profile lists every configuration reference
-                // of the deployment as an environment source (the server
-                // resolves them through the profile only).
+                // of the deployment and every delivery reference (the
+                // server and the delivery worker resolve them through the
+                // profile only), so it is read after the values are set.
                 let bindings = document
                     .environments
                     .get(&session.environment)
@@ -1613,7 +1614,7 @@ pub async fn run_backend_with(
         let (output, plan_path, deployment_path) = (output.clone(), plan_path.clone(), dir.join("deployment.json"));
         let delivery = delivery.is_file().then_some(delivery);
         let (server, worker) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let server = super::serve::load_host_delivery(&output, &plan_path, &deployment_path, None, delivery.as_deref(), secrets.clone(), true)?;
+            let server = super::serve::load_host_with_resolver(&output, &plan_path, &deployment_path, None, delivery.as_deref(), secrets.clone())?;
             // Delivery on cloud queues (v2): an in-process worker runs the
             // tasks and the backend's schedules.
             let worker = match &delivery {

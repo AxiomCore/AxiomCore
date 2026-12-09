@@ -245,8 +245,13 @@ A server started with this file as its secrets profile
 (`axiom server run --secrets`) reads configuration only through that
 section, so the listing is what lets it find each value.
 
-`secrets.toml` is written when the backend imports a secret or the deployment
-refers to any configuration name. A backend secret declared without `from:`
+When the link writes `delivery.json`, `secrets.toml` also lists every
+reference that file makes. Delivery credentials and webhook signing keys are
+listed in the `secrets` section. See
+[Delivery references in `secrets.toml`](/infrastructure/messaging#delivery-references-in-secretstoml).
+
+`secrets.toml` is written when the backend imports a secret, the deployment
+refers to any configuration name, or the backend has delivery. A backend secret declared without `from:`
 is not listed in it: it keeps its own binding in the backend's
 `AxiomSecrets.toml`.
 

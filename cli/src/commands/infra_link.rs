@@ -771,7 +771,9 @@ fn dev_key_credentials(output: &LinkOutput) -> BTreeSet<String> {
     credentials
         .values()
         .filter_map(|i| i.headers.get(header))
-        .map(|r| r.strip_prefix("env:").unwrap_or(r).to_owned())
+        // `secret:<NAME>`: a `secrets.toml` binding whose environment
+        // source is `<NAME>` (`env:` on a hosted target).
+        .map(|r| r.strip_prefix("secret:").or_else(|| r.strip_prefix("env:")).unwrap_or(r).to_owned())
         .collect()
 }
 

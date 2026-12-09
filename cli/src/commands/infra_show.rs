@@ -37,7 +37,7 @@ pub const OBJECT_PREVIEW_BYTES: u64 = 64 * 1024;
 /// Largest object `--out` writes.
 const OBJECT_OUT_MAX: u64 = 256 * 1024 * 1024;
 /// The kinds `show` has a view for.
-pub const SHOWN_KINDS: [&str; 7] = ["bucket", "queue", "collection", "topic", "subscription", "secret", "encryptionKey"];
+pub const SHOWN_KINDS: [&str; 8] = ["bucket", "queue", "collection", "topic", "subscription", "secret", "encryptionKey", "scheduler"];
 /// Reserved resource word for captured mail.
 pub const MAIL: &str = "mail";
 
@@ -383,6 +383,12 @@ pub(super) async fn view(p: &Project, env: &str, req: &ShowRequest) -> std::resu
             doc.view = "key".into();
             doc.items = to_values(&[v]);
         }
+        // The schedules of the scheduler's group (IF6: ESCHED's view).
+        ResourceKind::Scheduler => {
+            let schedules = insp.describe_schedules(phys).await?;
+            doc.view = "schedules".into();
+            doc.items = to_values(&schedules);
+        }
         _ => unreachable!("check_kind admits only shown kinds"),
     }
     Ok(Shown { doc, object, secret, inspector: Some(insp) })
@@ -696,6 +702,22 @@ pub(super) fn render(d: &ShowDoc) -> String {
                 s(&x["spec"]),
                 s(&x["rotationEnabled"])
             )
+        }
+        "schedules" if n == 0 => format!("{head}: no schedules"),
+        "schedules" => {
+            let mut t = format!("{head}: {n} schedule(s)");
+            for x in &d.items {
+                t.push_str(&format!(
+                    "\n  {}  {} ({})  {}  job {}  → {}",
+                    s(&x["name"]),
+                    s(&x["expression"]),
+                    s(&x["timezone"]),
+                    s(&x["state"]),
+                    s(&x["job"]),
+                    s(&x["target"])
+                ));
+            }
+            t
         }
         "mail" if n == 0 => "No captured mail.".to_owned(),
         "mail" => {

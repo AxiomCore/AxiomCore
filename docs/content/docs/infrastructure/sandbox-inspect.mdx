@@ -75,6 +75,7 @@ axiom infra: AXINFRA_SANDBOX_INSPECT: --key/--sort does not apply to topic.order
 | `subscription` | Its topic, protocol, endpoint, raw delivery and filter. | `subscription` |
 | `secret` | Its versions and dates. Never the value without `--reveal`. | `secret` |
 | `encryptionKey` | Its key id, state, usage, key spec and rotation. | `key` |
+| `scheduler` | The schedules of its group, with expression, time zone, state, job and target. AWS sandbox only. | `schedules` |
 | `mail` | Captured messages, with sender, recipients and subject. | `mail` |
 
 Other kinds have no view. A `sqlDatabase` runs on your machine, not in the
@@ -211,7 +212,7 @@ returns the same document.
 | `format` | string | `axiom-sandbox-show/v1` |
 | `environment` | string | The environment. |
 | `resource` | string | The logical id, or `mail`. |
-| `kind` | string | `bucket`, `queue`, `collection`, `topic`, `subscription`, `secret`, `encryptionKey` or `mail`. |
+| `kind` | string | `bucket`, `queue`, `collection`, `topic`, `subscription`, `secret`, `encryptionKey`, `scheduler` or `mail`. |
 | `provider` | string | `aws` or `gcp`. |
 | `physicalName` | string or null | The name in the emulator, from state. |
 | `view` | string | `objects`, `object`, `messages`, `items`, `item`, `subscriptions`, `subscription`, `secret`, `key` or `mail`. |

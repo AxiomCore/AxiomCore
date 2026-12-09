@@ -505,6 +505,63 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
     Ok((t, run))
 }
 
+/// IF15 (HS-9, HS-10): the engine target of an environment's **hosted** sandbox. The AWS
+/// driver signs with the gateway key of the current revision (fetched from the control plane
+/// for this command, never stored) and calls the hosted endpoint, which must be in the hosted
+/// endpoint class (`https://<instance>.<SANDBOX_DOMAIN>`, or the test domain in a test build).
+/// The gateway re-signs toward the engine, so the engine key never reaches this process.
+/// Local-engine resources and GCP (whose hosted binding needs the gateway's bearer token in the
+/// GCP driver) are refused: the hosted instance does not serve them yet.
+pub(super) fn hosted_target(p: &Project, env: &str, endpoint: &str, region: &str, key: &AccessKey) -> std::result::Result<Target, Fail> {
+    let penv = p.emulated(env)?;
+    let plan = p.plan();
+    match infra_model::driver::emulated_endpoint_class(Some(endpoint)) {
+        Ok(infra_model::driver::EmulatedEndpoint::Hosted { .. }) => {}
+        Ok(infra_model::driver::EmulatedEndpoint::Loopback(_)) | Err(_) => {
+            return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("`{endpoint}` is not a hosted sandbox endpoint")));
+        }
+    }
+    let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
+    for prov in &plan.providers {
+        if !plan.resources.iter().any(|r| r.provider == prov.id) {
+            continue;
+        }
+        match prov.kind {
+            ProviderKind::Aws if !infra_local::provider_is_local_only(plan, &prov.id) => {
+                let identity = aws_identity(key)?;
+                let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, ..Default::default() };
+                let driver = Arc::new(infra_aws::AwsDriver::new(identity, config));
+                let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(endpoint.to_owned()), region, "000000000000")?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            other => {
+                return Err(Fail::new(
+                    "AXINFRA_SANDBOX_CLASS",
+                    format!("provider `{}` ({other}) is not served by a hosted sandbox yet (sandbox class: unsupported (hosted))", prov.id),
+                ));
+            }
+        }
+    }
+    Ok(t)
+}
+
+/// IF15: the physical name of every resource in `env`'s hosted sandbox. The instance applies
+/// the plan into fresh state with instance ids drawn from `infra_sandbox::hosted::naming_seed`;
+/// planning the same plan with the same seed here gives the same names, so `show --cloud` can
+/// name a bucket or queue without the instance's state.
+pub(super) async fn hosted_physical_names(p: &Project, env: &str, target: &Target) -> std::result::Result<BTreeMap<String, String>, Fail> {
+    let plan_doc = p.plan();
+    let cx = EnvContext::new(plan_doc, env, None)?;
+    let lineage = infra_model::codec::Uuid::new_v4().map_err(|e| Fail::new(e.code, e.message))?;
+    let state = cx.fresh_state(lineage, None)?;
+    let plan_sha = Document::sha256(plan_doc)?.to_hex();
+    let mut ids = InstanceIdGenerator::seeded(&infra_sandbox::hosted::naming_seed(&cx.env_key, &plan_sha));
+    let mut req = PlanRequest::new(plan_doc, env, &state, now()?);
+    req.cli = CLI_VERSION.into();
+    let planned = plan(&req, target, &mut ids).await?;
+    Ok(planned.change_set.actions.into_iter().filter_map(|a| a.physical_name.map(|n| (a.resource, n))).collect())
+}
+
 fn aws_identity(key: &AccessKey) -> std::result::Result<Arc<infra_signers::aws::AwsIdentity>, Fail> {
     let creds = infra_signers::aws::AwsCredentials::from_static(&key.access_key_id, &key.secret_access_key)
         .map_err(|e| Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox deployer key is unusable: {e}")))?;

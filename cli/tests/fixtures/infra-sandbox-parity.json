@@ -101,7 +101,7 @@
   "cli": {
     "down": {
       "cloud": true,
-      "command": "infra sandbox down",
+      "command": "sandbox down",
       "environment": "staging",
       "exitCode": 0,
       "ok": true,
@@ -124,7 +124,7 @@
     },
     "reset": {
       "cloud": true,
-      "command": "infra sandbox reset",
+      "command": "sandbox reset",
       "environment": "staging",
       "exitCode": 0,
       "ok": true,
@@ -146,7 +146,7 @@
     },
     "status": {
       "cloud": true,
-      "command": "infra sandbox status",
+      "command": "sandbox status",
       "environment": "staging",
       "exitCode": 0,
       "ok": true,
@@ -169,7 +169,7 @@
     },
     "statusAfterReset": {
       "cloud": true,
-      "command": "infra sandbox status",
+      "command": "sandbox status",
       "environment": "staging",
       "exitCode": 0,
       "ok": true,

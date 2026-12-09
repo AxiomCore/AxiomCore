@@ -174,11 +174,11 @@ fn project(environment: &str, slug: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("infra");
     std::fs::create_dir_all(&proj).unwrap();
-    std::fs::write(proj.join("AxiomDeps.toml"), "type = \"infrastructure\"\n").unwrap();
+    std::fs::write(proj.join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n").unwrap();
     std::fs::write(
         proj.join("main.acore"),
         format!(
-            "project(id: \"demo.infra\", version: \"1.0.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\nenvironment {environment}(mode: EnvironmentMode.emulated)\nbucket uploads()\n"
+            "project(id: \"demo.infra\", version: \"1.0.0\")\nmodule demo.infra\n\nprovider cloud(kind: ProviderKind.aws, default: true)\nenvironment {environment}(mode: EnvironmentMode.emulated)\nbucket uploads()\n"
         ),
     )
     .unwrap();

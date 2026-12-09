@@ -1,0 +1,381 @@
+//! `axiom infra sandbox … --cloud` (IF15 HSB-CLI): the hosted sandbox from the CLI.
+//!
+//! Always run, against a recording loopback control plane:
+//! - C15-12: `up --cloud` on an Axiom Cloud contract is refused before any request;
+//! - `--instance` is refused with `AIN112` before any request (HS-14, until IF14).
+//!
+//! Run against a real local control plane only when `AXIOM_TEST_LAXIOM_ENV` names its
+//! `laxiom.env` (scratch/HSB-CLI/laxiom-up.sh: the Go API and worker built with `-tags
+//! localprov`, PostgreSQL 17, the `axiom-sandbox-host` gateway and the pinned AWS engine), and
+//! `AXIOM_TEST_LOCALPROV_GATEWAY_BIN` names the gateway binary the provisioner runs:
+//! - C15-4: `up --cloud` with seed data (two objects, three queue messages, one collection
+//!   item); the instance is killed; the next read waits out the cold start (503, Retry-After)
+//!   and finds exactly the declared seed again, while an object written before the kill is
+//!   gone (nothing persisted);
+//! - reset gives a new revision with new keys (the old key is refused); down deletes;
+//! - C15-10: no gateway key or token ever lands in the project, the profile (`$HOME`) or the
+//!   CLI's state folder.
+//!
+//! Needs the `hosted-sandbox-test-domain` feature (the local provisioner's endpoints are
+//! `http://<instance>.sbx.localhost:<port>`).
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn axiom(cloud_url: &str, profile: &Path, proj: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_axiom-cli"))
+        .args(args)
+        .current_dir(proj)
+        .env("AXIOM_CLOUD_URL", cloud_url)
+        .env("AXIOM_LOCAL_PROFILE_DIR", profile)
+        .env("HOME", profile)
+        .env("CI", "true")
+        .env_remove("AXIOM_REFERRAL_CODE")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn json_of(args: &[&str], out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!("{args:?}: stdout is not one JSON object ({e})\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    })
+}
+
+/// A signed-in profile (`auth.json`) and an infrastructure project linked to `slug`.
+fn workspace(source: &str, slug: &str, token: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let proj = dir.path().join("infra");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n").unwrap();
+    std::fs::write(proj.join("main.acore"), source).unwrap();
+    let linked = std::fs::canonicalize(&proj).unwrap();
+    let mut projects = serde_json::Map::new();
+    projects.insert(linked.to_string_lossy().into_owned(), json!(slug));
+    let auth = json!({"access_token": token, "refresh_token": "laxiom-refresh-unused", "projects": projects});
+    std::fs::write(profile.join("auth.json"), auth.to_string()).unwrap();
+    (dir, profile, linked)
+}
+
+/// A loopback control plane that answers 404 to everything and records what it saw.
+struct Recorder {
+    url: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Recorder {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (log, done) = (seen.clone(), stop.clone());
+        let worker = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let (mut s, _) = match listener.accept() {
+                    Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut head = Vec::new();
+                let mut b = [0];
+                while !head.ends_with(b"\r\n\r\n") && s.read_exact(&mut b).is_ok() {
+                    head.push(b[0]);
+                }
+                log.lock().unwrap().push(String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_owned());
+                let body = br#"{"code":"AXINFRA_API_NOT_FOUND","category":"notFound","message":"No such route","retryable":false}"#;
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(body);
+            }
+        });
+        Self { url, seen, stop, worker: Some(worker) }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+const AWS_SOURCE: &str = "project(id: \"demo.infra\", version: \"1.0.0\")\nmodule demo.infra\n\nprovider cloud(kind: ProviderKind.aws, default: true)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nbucket uploads()\nqueue jobs()\n";
+
+/// C15-12: an Axiom Cloud contract (all, or mixed with AWS) never reaches the control plane.
+/// This compiler still refuses the `axiomCloud` kind itself (`AIN112`); once it accepts it, the
+/// CLI's own check answers `AIN290` (HS-15). Either way: no request.
+#[test]
+fn axiom_cloud_contracts_are_refused_before_any_request() {
+    let cloud = Recorder::start();
+    for source in [
+        "project(id: \"demo.infra\", version: \"1.0.0\")\nmodule demo.infra\n\nprovider axiom(kind: ProviderKind.axiomCloud, default: true)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nsecret token(purpose: SecretPurpose.authenticateHttp)\n",
+        "project(id: \"demo.infra\", version: \"1.0.0\")\nmodule demo.infra\n\nprovider cloud(kind: ProviderKind.aws, default: true)\nprovider axiom(kind: ProviderKind.axiomCloud)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nbucket uploads()\n",
+    ] {
+        let (_d, profile, proj) = workspace(source, "demo", "stub-access");
+        let args = ["infra", "sandbox", "up", "--cloud", "--env", "sandbox", "--json"];
+        let out = axiom(&cloud.url, &profile, &proj, &args);
+        assert!(!out.status.success(), "{source}");
+        let v = json_of(&args, &out);
+        let code = v["error"]["code"].as_str().unwrap_or_default().to_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // AIN303 wraps the compiler's own refusal of the kind (`error[AIN112]`).
+        assert!(code == "AIN290" || code == "AIN112" || (code == "AIN303" && stderr.contains("error[AIN112]")), "{source}: {v}\n{stderr}");
+    }
+    assert_eq!(cloud.seen.lock().unwrap().len(), 0, "no request: {:?}", cloud.seen.lock().unwrap());
+}
+
+/// HS-14: `--instance` waits for environment instances (IF14); refused before any request.
+#[test]
+fn instances_are_refused_before_any_request() {
+    let cloud = Recorder::start();
+    let (_d, profile, proj) = workspace(AWS_SOURCE, "demo", "stub-access");
+    for verb in ["up", "status", "env", "down"] {
+        let args = ["infra", "sandbox", verb, "--cloud", "--env", "sandbox", "--instance", "pr-7", "--json"];
+        let out = axiom(&cloud.url, &profile, &proj, &args);
+        assert!(!out.status.success(), "{verb}");
+        assert_eq!(json_of(&args, &out)["error"]["code"], "AIN112", "{verb}");
+    }
+    assert_eq!(cloud.seen.lock().unwrap().len(), 0, "{:?}", cloud.seen.lock().unwrap());
+}
+
+/// `--instance` and `--yes` need `--cloud`; `--watch` and `--cloud` exclude each other.
+#[test]
+fn cloud_flags_are_checked_by_the_parser() {
+    let cloud = Recorder::start();
+    let (_d, profile, proj) = workspace(AWS_SOURCE, "demo", "stub-access");
+    for args in [
+        vec!["infra", "sandbox", "up", "--instance", "pr-7"],
+        vec!["infra", "sandbox", "down", "--yes"],
+        vec!["infra", "sandbox", "up", "--cloud", "--watch"],
+    ] {
+        let out = axiom(&cloud.url, &profile, &proj, &args);
+        assert!(!out.status.success(), "{args:?}");
+    }
+    assert_eq!(cloud.seen.lock().unwrap().len(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Against laxiom with the local provisioner
+
+struct Laxiom {
+    url: String,
+    project: String,
+    token: String,
+    gateway_bin: PathBuf,
+}
+
+fn laxiom() -> Option<Laxiom> {
+    let env_file = std::env::var_os("AXIOM_TEST_LAXIOM_ENV")?;
+    let gateway_bin = PathBuf::from(std::env::var_os("AXIOM_TEST_LOCALPROV_GATEWAY_BIN").expect("AXIOM_TEST_LOCALPROV_GATEWAY_BIN with AXIOM_TEST_LAXIOM_ENV"));
+    let text = std::fs::read_to_string(env_file).unwrap();
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(str::to_owned).unwrap_or_else(|| panic!("{k} missing"));
+    let token = std::fs::read_to_string(get("LAXIOM_TOKEN_FILE")).unwrap().trim().to_owned();
+    Some(Laxiom { url: get("LAXIOM_URL"), project: get("LAXIOM_PROJECT"), token, gateway_bin })
+}
+
+const SEEDED_SOURCE: &str = "project(id: \"demo.hosted\", version: \"1.0.0\")\nmodule demo.hosted\n\nprovider cloud(kind: ProviderKind.aws, default: true)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nbucket uploads()\nqueue jobs()\ncollection items(key: .id)\n";
+
+fn write_seeds(proj: &Path) {
+    let seeds = proj.join("seeds");
+    std::fs::create_dir_all(seeds.join("files")).unwrap();
+    std::fs::write(seeds.join("files/logo.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+    std::fs::write(
+        seeds.join("bucket.uploads.seed.json"),
+        r#"{"format":"axiom-infrastructure-seed/v1","resource":"bucket.uploads","operations":[{"op":"put","key":"hello.txt","text":"hello hosted"},{"op":"put","key":"logo.bin","file":"seeds/files/logo.bin"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        seeds.join("queue.jobs.seed.json"),
+        r#"{"format":"axiom-infrastructure-seed/v1","resource":"queue.jobs","operations":[{"op":"send","body":{"n":1},"dedup":"m1"},{"op":"send","body":{"n":2},"dedup":"m2"},{"op":"send","body":{"n":3},"dedup":"m3"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        seeds.join("collection.items.seed.json"),
+        r#"{"format":"axiom-infrastructure-seed/v1","resource":"collection.items","operations":[{"op":"put","item":{"id":"a","name":"first"}}]}"#,
+    )
+    .unwrap();
+}
+
+/// Every file under `dir` (links not followed) whose bytes contain one of `canaries`.
+fn files_containing(dir: &Path, canaries: &[String], found: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            files_containing(&path, canaries, found);
+        } else if ft.is_file() {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if canaries.iter().any(|c| !c.is_empty() && bytes.windows(c.len()).any(|w| w == c.as_bytes())) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+}
+
+/// The process groups of the gateways the provisioner runs (by their binary path).
+fn gateway_groups(bin: &Path) -> Vec<i32> {
+    let out = Command::new("/bin/ps").args(["-axo", "pid=,pgid=,command="]).output().unwrap();
+    let bin = bin.to_string_lossy();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let (_pid, pgid, cmd) = (it.next()?, it.next()?, it.next()?);
+            (cmd == bin).then(|| pgid.parse().ok()).flatten()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_sandbox_round_trip_against_laxiom() {
+    let Some(lx) = laxiom() else {
+        eprintln!("skipped: set AXIOM_TEST_LAXIOM_ENV and AXIOM_TEST_LOCALPROV_GATEWAY_BIN (scratch/HSB-CLI/laxiom-up.sh)");
+        return;
+    };
+    let (_d, profile, proj) = workspace(SEEDED_SOURCE, &lx.project, &lx.token);
+    write_seeds(&proj);
+    let run = |args: &[&str]| {
+        let out = axiom(&lx.url, &profile, &proj, args);
+        let v = json_of(args, &out);
+        assert!(out.status.success(), "{args:?}: {v}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+        v
+    };
+    // A clean start: no sandbox left by an earlier run.
+    let st = run(&["infra", "sandbox", "status", "--cloud", "--env", "sandbox", "--json"]);
+    if !st["sandbox"].is_null() && st["sandbox"]["status"] != "deleted" {
+        run(&["infra", "sandbox", "down", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+        wait_status(&run, |s| s.is_null() || s["status"] == "deleted").await;
+    }
+
+    // up --cloud: the bundle is uploaded with its digest; the instance becomes ready.
+    let t0 = Instant::now();
+    let up = run(&["infra", "sandbox", "up", "--cloud", "--env", "sandbox", "--json"]);
+    eprintln!("up --cloud ready in {:?}", t0.elapsed());
+    assert_eq!(up["cloud"], true);
+    assert_eq!(up["sandbox"]["status"], "ready", "{up}");
+    assert_eq!(up["bundle"]["seeds"], 3, "{up}");
+    assert_eq!(up["bundle"]["files"], 1, "{up}");
+    assert_eq!(up["sandbox"]["bundleId"], up["bundle"]["id"]);
+    let endpoint = up["sandbox"]["endpoint"].as_str().unwrap().to_owned();
+    assert!(endpoint.starts_with("http://sbx-") && endpoint.contains(".sbx.localhost:"), "{endpoint}");
+    let revision = up["sandbox"]["revision"].as_u64().unwrap();
+
+    // env --cloud: the gateway credentials, in memory for this one command.
+    let env1 = run(&["infra", "sandbox", "env", "--cloud", "--env", "sandbox", "--json"]);
+    let key_id = env1["variables"]["AWS_ACCESS_KEY_ID"].as_str().unwrap().to_owned();
+    let secret = env1["variables"]["AWS_SECRET_ACCESS_KEY"].as_str().unwrap().to_owned();
+    assert_eq!(env1["variables"]["AWS_ENDPOINT_URL"], endpoint.as_str());
+    assert!(!key_id.is_empty() && !secret.is_empty());
+
+    // The declared seed, through the control plane's read-only views.
+    let seed_present = |label: &str| {
+        let b = run(&["infra", "sandbox", "show", "bucket.uploads", "--cloud", "--env", "sandbox", "--json"]);
+        let mut keys: Vec<String> = b["items"].as_array().unwrap().iter().map(|o| o["key"].as_str().unwrap().to_owned()).collect();
+        keys.sort();
+        assert_eq!(keys, ["hello.txt", "logo.bin"], "{label}: {b}");
+        let q = run(&["infra", "sandbox", "show", "queue.jobs", "--cloud", "--env", "sandbox", "--json"]);
+        assert_eq!(q["items"].as_array().unwrap().len(), 3, "{label}: {q}");
+        let c = run(&["infra", "sandbox", "show", "collection.items", "--cloud", "--env", "sandbox", "--json"]);
+        assert_eq!(c["items"].as_array().unwrap().len(), 1, "{label}: {c}");
+        let o = run(&["infra", "sandbox", "show", "bucket.uploads", "hello.txt", "--cloud", "--env", "sandbox", "--json"]);
+        assert_eq!(o["items"][0]["text"], "hello hosted", "{label}: {o}");
+        (b, q, c)
+    };
+    seed_present("after up");
+
+    // A write through the gateway with the gateway key (re-signed toward the engine).
+    let authority = endpoint.trim_start_matches("http://").trim_end_matches('/').to_owned();
+    let bucket = run(&["infra", "sandbox", "show", "bucket.uploads", "--cloud", "--env", "sandbox", "--json"])["physicalName"].as_str().unwrap().to_owned();
+    let client = infra_sandbox::http::loopback_client(Duration::from_secs(30));
+    let key = infra_sandbox::sigv4::AccessKey::new(key_id.clone(), secret.clone());
+    let put = infra_sandbox::http::signed(&client, &authority, "PUT", &format!("/{bucket}/after-start.txt"), &[], &[], &[], b"not persisted".to_vec(), "s3", "us-east-1", &key)
+        .await
+        .unwrap();
+    assert_eq!(put.status, 200, "{}", put.text());
+    let b = run(&["infra", "sandbox", "show", "bucket.uploads", "--cloud", "--env", "sandbox", "--json"]);
+    assert_eq!(b["items"].as_array().unwrap().len(), 3, "{b}");
+
+    // C15-4: kill the instance. The next read cold-starts it: 503 Retry-After while it
+    // reseeds, then exactly the declared seed (the object written above is gone).
+    let groups = gateway_groups(&lx.gateway_bin);
+    assert_eq!(groups.len(), 1, "one running instance: {groups:?}");
+    for g in &groups {
+        let _ = Command::new("/bin/kill").args(["-KILL", &format!("-{g}")]).status();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !gateway_groups(&lx.gateway_bin).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gateway_groups(&lx.gateway_bin).is_empty(), "the instance is gone");
+    let q = run(&["infra", "sandbox", "show", "queue.jobs", "--cloud", "--env", "sandbox", "--json"]);
+    assert!(q["startRetries"].as_u64().unwrap() >= 1, "the first read waited out the cold start (503): {q}");
+    assert_eq!(q["items"].as_array().unwrap().len(), 3, "{q}");
+    seed_present("after the instance was killed");
+    assert_eq!(run(&["infra", "sandbox", "status", "--cloud", "--env", "sandbox", "--json"])["sandbox"]["revision"].as_u64(), Some(revision));
+
+    // reset: a new revision with new keys; the old key is refused by the new instance.
+    let reset = run(&["infra", "sandbox", "reset", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+    assert_eq!(reset["sandbox"]["status"], "resetting", "{reset}");
+    wait_status(&run, |s| s["status"] == "ready" && s["revision"].as_u64() == Some(revision + 1)).await;
+    let env2 = run(&["infra", "sandbox", "env", "--cloud", "--env", "sandbox", "--json"]);
+    let key_id2 = env2["variables"]["AWS_ACCESS_KEY_ID"].as_str().unwrap().to_owned();
+    let secret2 = env2["variables"]["AWS_SECRET_ACCESS_KEY"].as_str().unwrap().to_owned();
+    assert_ne!(key_id2, key_id, "credentials are fetched again after a reset");
+    let old = infra_sandbox::http::signed(&client, &authority, "GET", &format!("/{bucket}"), &[], &[], &[], Vec::new(), "s3", "us-east-1", &key).await.unwrap();
+    assert_eq!(old.status, 401, "the previous revision's key is refused");
+    seed_present("after reset");
+
+    // down: deleted.
+    let down = run(&["infra", "sandbox", "down", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+    assert!(matches!(down["sandbox"]["status"].as_str(), Some("deleting" | "deleted")), "{down}");
+    wait_status(&run, |s| s.is_null() || s["status"] == "deleted").await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !gateway_groups(&lx.gateway_bin).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gateway_groups(&lx.gateway_bin).is_empty(), "no instance left after down");
+
+    // C15-10: no gateway key or token on disk: the project (and its .axiom state folder) and
+    // the profile, which is $HOME here.
+    let canaries = vec![key_id, secret, key_id2, secret2];
+    let mut found = Vec::new();
+    files_containing(&proj, &canaries, &mut found);
+    files_containing(&profile, &canaries, &mut found);
+    assert!(found.is_empty(), "credentials written to {found:?}");
+    eprintln!("C15-10: searched {} and {} for 4 canaries: none found", proj.display(), profile.display());
+}
+
+async fn wait_status(run: &impl Fn(&[&str]) -> Value, done: impl Fn(&Value) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let s = run(&["infra", "sandbox", "status", "--cloud", "--env", "sandbox", "--json"]);
+        if done(&s["sandbox"]) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out: {s}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}

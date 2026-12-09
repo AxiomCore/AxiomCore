@@ -37,6 +37,7 @@ pub mod infra_import_grants;
 pub mod infra_local;
 pub mod infra_engine;
 pub mod infra_sandbox;
+pub mod infra_sandbox_cloud;
 pub mod infra_seed;
 pub mod engine_manifest;
 pub mod infra_show;

@@ -287,7 +287,7 @@ pub async fn run(start: &Path, command: EngineCommand<'_>, as_json: bool) -> Res
     emit(name, as_json, result)
 }
 
-async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
+pub(super) async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
     let project = Project::load(start)?;
     match command {
         EngineCommand::Plan { env, out, refresh } => {
@@ -336,6 +336,11 @@ impl Project {
         &self.infra.plan
     }
 
+    /// The project's `AxiomDeps.toml` (`[state]`, `[approvers]`).
+    pub(super) fn manifest(&self) -> &axiom_lib::deps_manifest::AxiomDepsManifestV2 {
+        &self.infra.manifest
+    }
+
     pub(super) fn root(&self) -> &Path {
         &self.infra.root
     }
@@ -380,7 +385,7 @@ impl Project {
         (kind, row)
     }
 
-    fn state(&self, cx: &EnvContext<'_>, store: &dyn StateStore) -> std::result::Result<State, Fail> {
+    pub(super) fn state(&self, cx: &EnvContext<'_>, store: &dyn StateStore) -> std::result::Result<State, Fail> {
         match store.read(&cx.env_key)? {
             Some(s) => Ok(s),
             None => Ok(cx.fresh_state(infra_model::codec::Uuid::new_v4()?, None)?),
@@ -591,7 +596,7 @@ impl Store {
     /// A change set's base serial was seen: a remote store refuses an older
     /// object from now on as a rollback (STORE-S3 `observe_serial`,
     /// STORE-GCS `note_serial`, S-G3).
-    fn note_serial(&self, env_key: &str, serial: infra_model::codec::Dec) {
+    pub(super) fn note_serial(&self, env_key: &str, serial: infra_model::codec::Dec) {
         match self {
             Self::Local(_) => {}
             Self::S3(s) => s.observe_serial(env_key, serial),
@@ -644,6 +649,9 @@ pub(super) struct Live {
     pub(super) sources: BTreeMap<String, String>,
     /// Some provider's credential came from CI federation (DC8-5).
     pub(super) federated: bool,
+    /// Provider id → the caller principal the account guard saw (AWS), for
+    /// the no-self-approval rule (DC8-13).
+    pub(super) principals: BTreeMap<String, String>,
     #[cfg(feature = "infra-gcp")]
     gcp: BTreeMap<String, Arc<infra_gcp::GcpDriver>>,
 }
@@ -782,9 +790,12 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
         // DC8-2: the guard, off the async runtime (the transport blocks).
         let (r, e, g, tr, envname) = (resolved.clone(), inputs.env.clone(), inputs.guard.clone(), inputs.transport.clone(), env.to_owned());
         let (exp, reg) = (expected.clone(), region.clone());
-        tokio::task::spawn_blocking(move || creds::account_guard(&r, &envname, &exp, &reg, &g, tr.as_ref(), &e))
+        let principal = tokio::task::spawn_blocking(move || creds::account_guard(&r, &envname, &exp, &reg, &g, tr.as_ref(), &e))
             .await
             .map_err(|e| Fail::new("AXINFRA_CLI", format!("the account check stopped: {e}")))??;
+        if let Some(principal) = principal {
+            live.principals.insert(id.clone(), principal);
+        }
         live.federated |= resolved.provenance.is_federated();
         live.sources.insert(name.to_owned(), resolved.source.clone());
         if plan.resources.iter().any(|r| &r.provider == id) {
@@ -809,7 +820,13 @@ fn live_binding(
 ) -> std::result::Result<ProviderBinding, Fail> {
     match &resolved.identity {
         creds::Identity::Aws(identity) => {
-            let config = infra_aws::AwsDriverConfig { endpoint: None, ..Default::default() };
+            // Tests never reach a real endpoint: their live drivers call the
+            // test's fake (or a closed loopback port).
+            #[cfg(test)]
+            let endpoint = Some(TEST_LIVE.with(|t| t.borrow().as_ref().and_then(|x| x.2.clone())).unwrap_or_else(|| "http://127.0.0.1:9".to_owned()));
+            #[cfg(not(test))]
+            let endpoint = None;
+            let config = infra_aws::AwsDriverConfig { endpoint, ..Default::default() };
             let driver = Arc::new(infra_aws::AwsDriver::new(identity.clone(), config));
             Ok(ProviderBinding::from_plan(plan, penv, id, driver, None, region, account)?)
         }
@@ -830,6 +847,12 @@ fn gcp_live_binding(
     use infra_signers::google::{scopes, GoogleSigner};
     let mut config = infra_gcp::GcpConfig::new(GoogleSigner::new(identity.clone(), [scopes::CLOUD_PLATFORM]));
     config.endpoints = None;
+    // Tests never reach a real endpoint (see `live_binding`).
+    #[cfg(test)]
+    {
+        let url = TEST_LIVE.with(|t| t.borrow().as_ref().and_then(|x| x.2.clone())).unwrap_or_else(|| "http://127.0.0.1:9".to_owned());
+        config.endpoints = Some(infra_gcp::Endpoints::single(&url));
+    }
     // §2.3: the live poll budget (15 min, at most 10 s between polls).
     config.poll = infra_gcp::PollPolicy {
         initial: std::time::Duration::from_millis(500),
@@ -963,11 +986,11 @@ async fn check_gcp_role_budget(_p: &Project, _env: &str, _bound: &Bound, _author
 // ---------------------------------------------------------------------------
 // plan, apply, destroy
 
-fn now() -> std::result::Result<Timestamp, Fail> {
+pub(super) fn now() -> std::result::Result<Timestamp, Fail> {
     Timestamp::parse(&infra_sandbox::util::now_rfc3339()).ok_or_else(|| Fail::new("AXINFRA_CLI", "the system clock is unreadable"))
 }
 
-fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
+pub(super) fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
     let actions: Vec<Value> = c
         .actions
         .iter()
@@ -1003,7 +1026,7 @@ fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
     })
 }
 
-fn change_human(c: &ChangeSet, sha: &str) -> String {
+pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
     let mut s = format!("Change set for `{}` ({}):\n", c.environment, &sha[..12]);
     if c.actions.is_empty() {
         s.push_str("  no resources\n");
@@ -1074,7 +1097,7 @@ pub(super) async fn compute_with(
 }
 
 /// What a live command reports about its binding (never a credential).
-fn live_json(bound: &Bound) -> Value {
+pub(super) fn live_json(bound: &Bound) -> Value {
     match &bound.live {
         Some(live) => json!({"credentials": live.sources, "store": bound.store.as_dyn().describe().to_string(), "runKind": if live.federated { "ci" } else { "auto" }}),
         None => Value::Null,
@@ -1155,42 +1178,29 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
         allowed.clear();
     }
     // DC8-5: a federated credential makes the run CI even with a terminal.
+    // Tests never prompt.
     let federated = live.as_ref().is_some_and(|l| l.federated);
-    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none() && !federated;
+    let interactive = !cfg!(test) && std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none() && !federated;
     let run_kind = if interactive { RunKind::Interactive } else { RunKind::Ci };
-    // DC8-13: the hash approval record comes from the store's approvals;
-    // none is readable yet, so a protected change set is refused here.
-    let hash_approval: Option<infra_engine::HashApproval> = None;
-    let input = |confirmed: bool| ApprovalInput {
-        change: &change,
-        class: cx.class,
-        run: run_kind,
-        flags: &allowed,
-        confirmed,
-        hash_approval: hash_approval.as_ref(),
-        runner: "axiom",
-        now_unix: infra_sandbox::util::unix_now(),
+    // DC8-13: the hash approval record comes from the store's signed
+    // approvals (protected environments only). In CI, a run whose own
+    // identity is the approver's registered principal is that approver
+    // (no self-approval).
+    let hash_approval = if class == EnvironmentClass::Protected {
+        super::infra_approve::stored_approval(p, env, store, &change).map_err(|f| f.data(base.clone()))?
+    } else {
+        None
     };
-    let mut decision = decide(&input(false));
-    // DC8-14: staging asks a person at a terminal to type the environment name.
-    if matches!(decision, ApprovalDecision::NeedsConfirmation { .. }) && run_kind == RunKind::Interactive && cx.class == EnvironmentClass::Staging {
-        eprint!("{}", change_human(&change, &sha));
-        if confirm_typed(env)? {
-            decision = decide(&input(true));
-        }
+    let runner = super::infra_approve::runner(live.as_ref(), hash_approval.as_ref());
+    if let Some(a) = &hash_approval {
+        base["hashApproval"] = json!({"approver": a.approver, "expiresAt": a.expires_at_unix, "revoked": a.revoked});
     }
-    let approved = match decision {
-        ApprovalDecision::Approved(a) => a,
-        ApprovalDecision::NeedsConfirmation { risks } => {
-            return Err(Fail::new(
-                "AXINFRA_CHANGE_APPROVAL_REQUIRED",
-                format!("the change set has {} flagged risk(s); pass the --allow-* switches it lists", risks.len()),
-            )
-            .exit(exit::APPROVAL)
-            .data(base));
-        }
-        ApprovalDecision::Refused(e) => return Err(Fail::from(e).exit(exit::APPROVAL).data(base)),
-    };
+    let decision = Decision { change: &change, class: cx.class, run: run_kind, allowed: &allowed, hash_approval: hash_approval.as_ref(), runner: &runner };
+    let approved = decide_apply(&decision, &mut || {
+        eprint!("{}", change_human(&change, &sha));
+        confirm_typed(env)
+    })
+    .map_err(|f| f.data(base.clone()))?;
     if flags.strict_flags {
         let missing: BTreeSet<String> =
             change.risks.iter().filter(|r| r.flag.is_some() && !allowed.contains(&r.class)).filter_map(|r| r.flag.clone()).collect();
@@ -1361,9 +1371,51 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     Ok(Done::ok(base, human))
 }
 
+/// What decides whether a change set may be applied (C8-9).
+pub(super) struct Decision<'a> {
+    pub(super) change: &'a ChangeSet,
+    pub(super) class: EnvironmentClass,
+    pub(super) run: RunKind,
+    /// Risk classes whose switch counts (cleared in protected environments).
+    pub(super) allowed: &'a BTreeSet<RiskClass>,
+    pub(super) hash_approval: Option<&'a infra_engine::HashApproval>,
+    pub(super) runner: &'a str,
+}
+
+/// The D4 table for `apply` (part 50 §4.2): automatic in emulated
+/// environments; in staging the switches, or (a person at a terminal) the
+/// typed environment name that `confirm` asks for; in protected ones the
+/// hash approval only. Refusals exit 4.
+pub(super) fn decide_apply(d: &Decision<'_>, confirm: &mut dyn FnMut() -> std::result::Result<bool, Fail>) -> std::result::Result<infra_engine::Approved, Fail> {
+    let input = |confirmed: bool| ApprovalInput {
+        change: d.change,
+        class: d.class,
+        run: d.run,
+        flags: d.allowed,
+        confirmed,
+        hash_approval: d.hash_approval,
+        runner: d.runner,
+        now_unix: infra_sandbox::util::unix_now(),
+    };
+    let mut decision = decide(&input(false));
+    // DC8-14: staging asks a person at a terminal to type the environment name.
+    if matches!(decision, ApprovalDecision::NeedsConfirmation { .. }) && d.run == RunKind::Interactive && d.class == EnvironmentClass::Staging && confirm()? {
+        decision = decide(&input(true));
+    }
+    match decision {
+        ApprovalDecision::Approved(a) => Ok(a),
+        ApprovalDecision::NeedsConfirmation { risks } => Err(Fail::new(
+            "AXINFRA_CHANGE_APPROVAL_REQUIRED",
+            format!("the change set has {} flagged risk(s) and the environment name was not typed; nothing was applied", risks.len()),
+        )
+        .exit(exit::APPROVAL)),
+        ApprovalDecision::Refused(e) => Err(Fail::from(e).exit(exit::APPROVAL)),
+    }
+}
+
 /// DC8-14: a person at a terminal confirms a staging change set by typing
 /// the environment's name. Anything else leaves it unapproved.
-fn confirm_typed(env: &str) -> std::result::Result<bool, Fail> {
+pub(super) fn confirm_typed(env: &str) -> std::result::Result<bool, Fail> {
     eprint!("Type the environment name `{env}` to apply this change set: ");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).map_err(|e| Fail::new("AXINFRA_CLI", format!("read the confirmation: {e}")))?;
@@ -1500,17 +1552,34 @@ pub(super) fn write_outputs_with(
     let path = p.env_dir(env).join("outputs.json");
     let state = store.read(&cx.env_key)?;
     let empty = state.as_ref().is_none_or(|s| s.resources.is_empty());
+    let approved = p.env_dir(env).join(infra_link::APPROVED_FILE);
     if destroy && empty {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Fail::new("AXINFRA_CLI", format!("remove {}: {e}", path.display()))),
+        for f in [&path, &approved] {
+            match std::fs::remove_file(f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Fail::new("AXINFRA_CLI", format!("remove {}: {e}", f.display()))),
+            }
         }
         return Ok(None);
     }
     let Some(state) = state else { return Ok(None) };
     let outputs: Outputs = infra_engine::outputs::outputs_with_reads(p.plan(), &state, target, imports, reads)?;
     let bytes = Document::to_canonical_bytes(&outputs)?;
+    // A live link reads the approved authority beside the outputs, so it
+    // needs no credential (IF8 DC8-1).
+    if state.mode == PlanMode::Live {
+        let file = infra_link::ApprovedFile {
+            format: infra_link::APPROVED_FORMAT.into(),
+            namespace: state.namespace.clone(),
+            environment: state.environment.clone(),
+            state: infra_model::change::StateSerialRef { lineage: state.lineage.clone(), serial: state.serial },
+            approved_authority: state.approved_authority.clone(),
+        };
+        let mut a = serde_json::to_vec_pretty(&file).map_err(|e| Fail::new("AXINFRA_CLI", format!("encode {}: {e}", approved.display())))?;
+        a.push(b'\n');
+        write_private(&approved, &a)?;
+    }
     write_private(&path, &bytes)?;
     Ok(Some(path))
 }
@@ -1947,7 +2016,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
         let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}", f.message));
-        let fail = p.emulated("production").err().expect("refused");
+        let fail = p.emulated("production").expect_err("refused");
         assert_eq!(fail.code, EMULATED_ONLY, "{}", fail.message);
         assert!(!fail.message.contains("later release") && !fail.message.contains("profile"), "{}", fail.message);
         assert!(p.emulated("dev").is_ok());

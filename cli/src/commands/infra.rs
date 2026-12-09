@@ -4,8 +4,9 @@
 //! with acore's pure infrastructure compiler. No network, no credentials, no
 //! Cloud configuration: every subcommand is local (`is_local_command`).
 //! The engine subcommands (`plan`, `apply`, `drift`, `destroy`, `outputs`,
-//! `status`, IF4) live in `infra_engine`; they drive emulated environments
-//! only (the local sandbox) and refuse live ones before reading credentials.
+//! `status`) live in `infra_engine`, and `approve`, `adopt` and `state` in
+//! their own modules; they drive emulated environments (the local sandbox)
+//! and live ones (credentials, account guard, remote state store).
 //!
 //! Conventions: `--json` prints one JSON object on stdout (status goes to
 //! stderr); exit 0 on success, 1 on a failed check, build, `fmt --check` or
@@ -98,8 +99,9 @@ pub enum InfraAction {
     /// outputs.json under .axiom/infrastructure/<env>/<workload>/ (owner-only;
     /// nothing is written when the link fails). Without --workload, every
     /// declared workload is linked; with none declared, the development
-    /// workload `_dev` of the single backend project. Only emulated
-    /// environments are written; a live one takes --dry-run.
+    /// workload `_dev` of the single backend project. A live environment is
+    /// linked against the outputs and approved authority of its last
+    /// `axiom infra apply`; a backend that asks for more is refused (AIN350).
     Link {
         /// Environment to link (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
@@ -127,8 +129,9 @@ pub enum InfraAction {
     ///
     /// Reads the cloud (the local sandbox for an emulated environment) and
     /// changes nothing there. Prints each resource's action, the risks that
-    /// need an --allow-* switch and the workloads' authority changes. Live
-    /// environments are not available yet.
+    /// need an --allow-* switch and the workloads' authority changes. A live
+    /// environment reads its credentials, checks the account, then reads the
+    /// state store configured in AxiomDeps.toml.
     Plan {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
@@ -189,6 +192,57 @@ pub enum InfraAction {
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
     },
+    /// Approve a saved change set of a protected environment by its hash (Experimental).
+    ///
+    /// Shows the change set written by `plan --out` and asks you to type the
+    /// environment's name, then writes an approval signed with your key
+    /// beside the environment's state. `apply --plan <file>` uses it. Only a
+    /// person at a terminal can approve; CI cannot.
+    Approve {
+        /// Protected environment.
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// The change set file `plan --out` wrote (with --revoke, its SHA-256 also works).
+        #[arg(value_name = "FILE")]
+        change: String,
+        /// Your Ed25519 private key (PKCS#8 PEM), whose public key is in [approvers]. Never stored.
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
+        /// How long the approval stays valid, 1 to 72 hours.
+        #[arg(long, value_name = "HOURS", default_value_t = 24)]
+        expires_in_hours: u64,
+        /// A note shown to whoever applies.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Withdraw an earlier approval of this change set.
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Plan taking over existing cloud resources instead of creating them (Experimental).
+    ///
+    /// Each RESOURCE=IDENTIFIER names a declared resource and the existing
+    /// resource's name, ARN, URL or full GCP name. The resource must match
+    /// the declaration exactly. Nothing is applied: save the change set with
+    /// --out and apply it with `apply --plan`.
+    Adopt {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// `<resource>=<identifier>`, for example bucket.files=acme-files.
+        #[arg(value_name = "RESOURCE=IDENTIFIER", required = true)]
+        resources: Vec<String>,
+        /// Adopt a resource that carries no Axiom ownership tag.
+        #[arg(long)]
+        allow_unowned: bool,
+        /// Write the change set here, for `apply --plan`.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Inspect an environment's state, break a stale lock, or print the document (Experimental).
+    State {
+        #[command(subcommand)]
+        action: super::infra_state::StateAction,
+    },
     /// Run the local sandbox of an emulated environment (Experimental).
     ///
     /// The sandbox is a local emulator, installed on first use and verified
@@ -246,6 +300,27 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         InfraAction::Sandbox { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_sandbox::run(&start, action, args.json).await
+        }
+        InfraAction::Approve { env, change, key, expires_in_hours, note, revoke } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            let a = super::infra_approve::ApproveArgs {
+                env: env.as_deref(),
+                change,
+                key: key.as_deref(),
+                expires_in_hours: *expires_in_hours,
+                note: note.as_deref(),
+                revoke: *revoke,
+            };
+            super::infra_approve::run(&start, &a, args.json).await
+        }
+        InfraAction::Adopt { env, resources, allow_unowned, out } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            let a = super::infra_adopt::AdoptArgs { env: env.as_deref(), resources, allow_unowned: *allow_unowned, out: out.as_deref() };
+            super::infra_adopt::run(&start, &a, args.json).await
+        }
+        InfraAction::State { action } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_state::run(&start, action, args.json).await
         }
         _ => execute(args),
     };
@@ -323,6 +398,9 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
         | InfraAction::Status { .. }
+        | InfraAction::Approve { .. }
+        | InfraAction::Adopt { .. }
+        | InfraAction::State { .. }
         | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
     }
 }
@@ -345,6 +423,9 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Link { .. }
         | InfraAction::Lock
         | InfraAction::Import(_)
+        | InfraAction::Approve { .. }
+        | InfraAction::Adopt { .. }
+        | InfraAction::State { .. }
         | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),
     }
 }

@@ -194,6 +194,10 @@ pub fn refresh(signer: &dyn Signer, transport: &dyn Transport, provider: &str, e
 /// AWS: STS `GetCallerIdentity`, whose account must equal `expected`
 /// (the provider's `account`). GCP: `projects.get` on `expected` (the
 /// provider's `project`); 403, 404 or another `projectId` fail.
+///
+/// Returns the caller's principal when the check reveals it (AWS: the
+/// caller ARN, an assumed role written as its role ARN), so an approval
+/// signed by the same principal is refused in CI (DC8-13).
 pub fn account_guard(
     cred: &Resolved,
     environment: &str,
@@ -202,7 +206,7 @@ pub fn account_guard(
     endpoints: &GuardEndpoints,
     transport: &dyn Transport,
     env: &LiveEnv,
-) -> Result<(), Fail> {
+) -> Result<Option<String>, Fail> {
     let p = &cred.provider;
     match &cred.identity {
         Identity::Aws(identity) => {
@@ -229,7 +233,7 @@ pub fn account_guard(
                     format!("provider {p}: the credential is for AWS account {account}, but `{environment}` declares account {expected}"),
                 ));
             }
-            Ok(())
+            Ok(xml_text(&body, "Arn").map(|arn| principal_of(&arn)))
         }
         Identity::Google(identity) => {
             let signer = GoogleSigner::new(identity.clone(), [scopes::CLOUD_PLATFORM]);
@@ -267,9 +271,35 @@ pub fn account_guard(
                     format!("provider {p}: the credential reached project `{got}`, but `{environment}` declares project {expected}"),
                 ));
             }
-            Ok(())
+            // projects.get does not name the caller.
+            Ok(None)
         }
     }
+}
+
+/// A principal in the form approvals compare: an STS assumed-role session
+/// (`arn:aws:sts::<acct>:assumed-role/<role>/<session>`) and a role ARN with
+/// a path both become `arn:aws:iam::<acct>:role/<role>`; anything else is
+/// kept as it is.
+pub fn principal_of(arn: &str) -> String {
+    let parts: Vec<&str> = arn.splitn(6, ':').collect();
+    if let [arn_, partition, service, _, account, resource] = parts.as_slice() {
+        if *arn_ == "arn" {
+            if *service == "sts" {
+                if let Some(rest) = resource.strip_prefix("assumed-role/") {
+                    let role = rest.split('/').next().unwrap_or(rest);
+                    return format!("arn:{partition}:iam::{account}:role/{role}");
+                }
+            }
+            if *service == "iam" {
+                if let Some(rest) = resource.strip_prefix("role/") {
+                    let role = rest.rsplit('/').next().unwrap_or(rest);
+                    return format!("arn:{partition}:iam::{account}:role/{role}");
+                }
+            }
+        }
+    }
+    arn.to_owned()
 }
 
 /// The text of the first `<tag>…</tag>` in `xml`.
@@ -554,7 +584,8 @@ mod tests {
         let r = resolve("cloud", ProviderKind::Aws, &e).unwrap();
         assert_eq!(r.provenance, CredentialProvenance::Federated(Federation::GithubActions));
         assert!(r.provenance.is_federated());
-        account_guard(&r, "production", "123456789012", "eu-west-1", &GuardEndpoints::fake(&server.url), &transport(), &e).unwrap();
+        let principal = account_guard(&r, "production", "123456789012", "eu-west-1", &GuardEndpoints::fake(&server.url), &transport(), &e).unwrap();
+        assert_eq!(principal.as_deref(), Some("arn:aws:iam::123456789012:user/dev"), "the guard names the caller");
         let seen = server.seen();
         assert!(seen.iter().any(|s| s.target.starts_with("/oidc")), "{seen:?}");
         assert!(seen.iter().any(|s| s.body.contains("AssumeRoleWithWebIdentity")), "{seen:?}");
@@ -663,5 +694,15 @@ mod tests {
         let text = format!("a {KEY_ID} b {SECRET} c ya29.a0AfH6SM-x_y d ASIA1 AKIAIOSFODNN7EXAMPLF");
         let r = redact(&text, &e);
         assert_eq!(r, "a <redacted> b <redacted> c <redacted> d ASIA1 <redacted>");
+    }
+
+    /// Approvals compare principals: an assumed-role session and a role
+    /// ARN with a path are the same role.
+    #[test]
+    fn principals_normalise_assumed_roles() {
+        assert_eq!(principal_of("arn:aws:sts::123456789012:assumed-role/deployer/axc-1"), "arn:aws:iam::123456789012:role/deployer");
+        assert_eq!(principal_of("arn:aws:iam::123456789012:role/ci/deployer"), "arn:aws:iam::123456789012:role/deployer");
+        assert_eq!(principal_of("arn:aws:iam::123456789012:user/dev"), "arn:aws:iam::123456789012:user/dev");
+        assert_eq!(principal_of("user:alice@example.com"), "user:alice@example.com");
     }
 }

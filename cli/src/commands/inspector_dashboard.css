@@ -250,3 +250,10 @@ pre { padding: 12px; overflow-x: auto; border: 1px solid var(--line); border-rad
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .001ms !important; animation-duration: .001ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* Sandbox page */
+.sandbox-resources tr[data-sbx-resource] { cursor: pointer; }
+.sandbox-resources tr[data-sbx-resource]:hover, .sandbox-resources tr[data-sbx-resource]:focus { background: var(--panel-3); outline: none; }
+.sandbox-gaps { margin: 8px 0 0; padding-left: 18px; color: var(--amber); }
+.sandbox-gaps li { margin: 2px 0; }
+.sandbox-item { overflow: auto; max-height: 240px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); font-size: 12px; white-space: pre-wrap; word-break: break-word; }

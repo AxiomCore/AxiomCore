@@ -27,6 +27,7 @@ pub(super) const HTML: &str = r##"<!doctype html>
       <a href="#backend" data-view="backend">Backend</a>
       <a href="#extensions" data-view="extensions">Extensions</a>
       <a href="#dependencies" data-view="dependencies">Dependencies</a>
+      <a href="#sandbox" data-view="sandbox">Sandbox</a>
       <span>Assurance</span>
       <a href="#security" data-view="security">Security</a>
       <a href="#runtime" data-view="runtime">Runtime</a>

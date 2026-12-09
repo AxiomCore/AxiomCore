@@ -47,6 +47,7 @@ mod inspector_dashboard;
 mod inspector_frontend;
 mod inspector_jev;
 mod inspector_runtime;
+mod inspector_sandbox;
 mod inspector_server;
 pub mod install;
 pub mod join;

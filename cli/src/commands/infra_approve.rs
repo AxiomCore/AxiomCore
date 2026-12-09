@@ -9,8 +9,10 @@
 //!   Ed25519 key at `--key` (never stored by Axiom). The key's public half
 //!   must be registered in `[approvers]`; a bucket store with no
 //!   `[approvers]` table cannot approve anything (N46).
-//! * **Axiom Cloud store** (R10): not reachable by this build yet, so it is
-//!   refused like every other Cloud store command.
+//! * **Axiom Cloud store** (R10–R12): the approval is recorded by the
+//!   service under the person's own session (no key file); the service
+//!   also refuses a protected commit whose change set has no live human
+//!   approval (AX0 erratum 2). `--revoke` revokes the live approval (R12).
 //!
 //! `apply --plan` then reads the record ([`stored_approval`]) and hands it
 //! to the engine, which checks the digest, the human approver, expiry,
@@ -93,14 +95,44 @@ fn approval_store(store: &Store) -> Option<&dyn ApprovalStore> {
     match store {
         Store::S3(s) => Some(s),
         Store::Gcs(s) => Some(s),
-        Store::Local(_) => None,
+        Store::Local(_) | Store::Cloud(_) => None,
     }
+}
+
+/// The Cloud record of `change` (R11 filtered by its hash): the live
+/// approval, else the newest decided one (so a revoked or expired approval
+/// is refused by name, not as missing).
+fn cloud_approval(cloud: &eng::CloudStore, change: &ChangeSet) -> Result<Option<HashApproval>, Fail> {
+    use axiom_cloud::infrastructure::ApprovalStatus;
+    let sha = change.change_sha256()?;
+    let env_ref = cloud.env_ref(&env_key(change))?;
+    let list = cloud.client.list_approvals(&env_ref, Some(&sha.to_hex()), None).map_err(eng::cloud_fail)?;
+    let Some(a) = list.iter().find(|a| a.live).or_else(|| list.iter().find(|a| a.status != ApprovalStatus::Pending)) else {
+        return Ok(None);
+    };
+    let digest = Sha256Digest::parse(&a.change_sha256).ok_or_else(|| Fail::new("AXINFRA_CLI", "Axiom Cloud returned an approval with a malformed changeSha256"))?;
+    let expires_at_unix = match chrono::DateTime::parse_from_rfc3339(&a.expires_at) {
+        Ok(t) => u64::try_from(t.timestamp()).unwrap_or(0),
+        Err(_) if a.expired => 0,
+        Err(_) => return Err(Fail::new("AXINFRA_CLI", "Axiom Cloud returned an approval with a malformed expiresAt")),
+    };
+    Ok(Some(HashApproval {
+        change_sha256: digest,
+        // The service records only a person's id as the approver (R10).
+        approver: a.approved_by.clone().unwrap_or_default(),
+        approver_is_human: a.approved_by.is_some(),
+        expires_at_unix: if a.expired { expires_at_unix.min(infra_sandbox::util::unix_now().saturating_sub(1)) } else { expires_at_unix },
+        revoked: a.revoked || a.status == ApprovalStatus::Revoked,
+    }))
 }
 
 /// DC8-13: the hash approval of `change` in the store of `env`, checked
 /// against `[approvers]`; `None` when there is none. A file that is there
 /// but does not check out refuses the apply (exit 4): it is never ignored.
 pub(super) fn stored_approval(p: &Project, env: &str, store: &Store, change: &ChangeSet) -> Result<Option<HashApproval>, Fail> {
+    if let Store::Cloud(cloud) = store {
+        return cloud_approval(cloud, change);
+    }
     let Some(approvals_store) = approval_store(store) else { return Ok(None) };
     let sha = change.change_sha256()?;
     let Some(bytes) = approvals_store.read_approval(&sha)? else { return Ok(None) };
@@ -155,6 +187,7 @@ pub(super) async fn approve(start: &Path, args: &ApproveArgs<'_>, prompt: &Promp
         ));
     }
     let (kind, _) = p.state_config(&env);
+    let cloud = kind == axiom_lib::deps_manifest::StateStoreKind::AxiomCloud;
     if kind == axiom_lib::deps_manifest::StateStoreKind::Bucket && p.manifest().approvers.is_empty() {
         return Err(Fail::new(
             "AXINFRA_CHANGE_APPROVAL_REQUIRED",
@@ -180,6 +213,9 @@ pub(super) async fn approve(start: &Path, args: &ApproveArgs<'_>, prompt: &Promp
         let sha = change.change_sha256()?;
         (Some(change), sha)
     };
+    if cloud {
+        return approve_cloud(&p, &env, args, prompt, change.as_ref(), &sha).await;
+    }
     // The key is read and matched before any credential or network.
     let key_path = args.key.ok_or_else(|| Fail::new("AXINFRA_CLI", "--key <file> is required: the Ed25519 private key registered in [approvers]"))?;
     let key_bytes = std::fs::read(key_path).map_err(|e| Fail::new(approvals::codes::APPROVAL_KEY, format!("read {}: {}", key_path.display(), e.kind())))?;
@@ -237,6 +273,73 @@ pub(super) async fn approve(start: &Path, args: &ApproveArgs<'_>, prompt: &Promp
         "live": eng::live_json(&bound),
     });
     if let Some(c) = &change {
+        j["change"] = eng::change_json(c, &sha.to_hex(), &[]);
+    }
+    let verb = if args.revoke { "Revoked" } else { "Approved" };
+    human.push_str(&format!("{verb} {} for `{env}` ({location})\n", &sha.to_hex()[..12]));
+    if !args.revoke {
+        human.push_str(&format!("Apply it with `axiom infra apply --env {env} --plan {}`\n", args.change));
+    }
+    Ok(Done::ok(j, human))
+}
+
+/// `approve` against the Axiom Cloud store: R10 (or R12 with `--revoke`)
+/// under the person's own session. The service records the person as the
+/// approver and refuses CI principals; this command also refuses without a
+/// terminal, in CI or with a federated credential.
+async fn approve_cloud(p: &Project, env: &str, args: &ApproveArgs<'_>, prompt: &Prompt, change: Option<&ChangeSet>, sha: &Sha256Digest) -> Res {
+    use axiom_cloud::infrastructure::{ApprovalStatus, ApproveRequest, IdempotencyKey};
+    if args.key.is_some() {
+        return Err(Fail::new("AXINFRA_CLI", format!("`{env}` keeps its state in Axiom Cloud, which records the approval under your session; --key is for bucket stores")));
+    }
+    if !(1..=72).contains(&args.expires_in_hours) {
+        return Err(Fail::new("AXINFRA_CLI", "--expires-in-hours is 1 to 72"));
+    }
+    let bound: Bound = eng::engine_target(p, env).await?;
+    prompt.check_human(bound.live.as_ref())?;
+    let Store::Cloud(cloud) = &bound.store else {
+        return Err(Fail::new(eng::STATE_STORE_UNAVAILABLE, format!("`{env}` has no Axiom Cloud store")));
+    };
+    let mut human = String::new();
+    if let Some(c) = change {
+        human = eng::change_human(c, &sha.to_hex());
+        eprint!("{human}");
+    }
+    eprintln!(
+        "{} change set {} of `{env}` in Axiom Cloud project {}, for {} hour(s).",
+        if args.revoke { "Revoking the approval of" } else { "Approving" },
+        sha.to_hex(),
+        cloud.project,
+        args.expires_in_hours
+    );
+    if !prompt.confirm(env)? {
+        return Err(Fail::new("AXINFRA_CHANGE_APPROVAL_REQUIRED", "the environment name was not typed; nothing was approved").exit(eng::exit::APPROVAL));
+    }
+    let environment = change.map(env_key).unwrap_or_else(|| env.to_owned());
+    let env_ref = cloud.env_ref(&environment)?;
+    let approval = if args.revoke {
+        let list = cloud.client.list_approvals(&env_ref, Some(&sha.to_hex()), None).map_err(eng::cloud_fail)?;
+        let a = list
+            .iter()
+            .find(|a| a.live || a.status == ApprovalStatus::Pending)
+            .ok_or_else(|| Fail::new("AXINFRA_CHANGE_UNSUPPORTED", format!("change set {} of `{env}` has no live approval to revoke", sha.to_hex())))?;
+        cloud.client.revoke_approval(&env_ref, &a.id, &IdempotencyKey::generate()).map_err(eng::cloud_fail)?
+    } else {
+        let request = ApproveRequest { change_sha256: sha.to_hex(), note: args.note.map(str::to_owned), expires_in_hours: u32::try_from(args.expires_in_hours).ok() };
+        cloud.client.approve(&env_ref, &request, &IdempotencyKey::generate()).map_err(eng::cloud_fail)?
+    };
+    let location = format!("axiom-cloud://{}/{environment}/approvals/{}", cloud.project, approval.id);
+    let mut j = json!({
+        "environment": env,
+        "changeSha256": sha.to_hex(),
+        "approver": approval.approved_by,
+        "approvalId": approval.id,
+        "expiresAt": approval.expires_at,
+        "revoked": approval.revoked,
+        "location": location,
+        "live": eng::live_json(&bound),
+    });
+    if let Some(c) = change {
         j["change"] = eng::change_json(c, &sha.to_hex(), &[]);
     }
     let verb = if args.revoke { "Revoked" } else { "Approved" };
@@ -491,6 +594,112 @@ mod tests {
         let f = approve(w.dir.path(), &approve_args("production", &file_s, &key), &Prompt::Typed("prod".into())).await.err().expect("name not typed");
         assert_eq!(f.exit, eng::exit::APPROVAL);
         assert!(!w.fake.keys(BUCKET).iter().any(|k| k.contains("/approvals/")), "{:?}", w.fake.keys(BUCKET));
+    }
+
+    /// The local Axiom backend the Cloud-store tests use (the same variables
+    /// as infra-state's `cloud_store` suite): origin, project slug, an
+    /// owner's and a second member's session. Unset: the test skips.
+    struct CloudCfg {
+        url: String,
+        project: String,
+        owner: String,
+        member: String,
+    }
+
+    fn cloud_cfg(test: &str) -> Option<CloudCfg> {
+        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        match (get("INFRA_STATE_CLOUD_URL"), get("INFRA_STATE_CLOUD_PROJECT"), get("INFRA_STATE_CLOUD_TOKEN"), get("INFRA_STATE_CLOUD_TOKEN_2")) {
+            (Some(url), Some(project), Some(owner), Some(member)) => Some(CloudCfg { url, project, owner, member }),
+            _ => {
+                eprintln!("SKIP {test}: INFRA_STATE_CLOUD_URL/_PROJECT/_TOKEN/_TOKEN_2 not set (no local Axiom backend)");
+                None
+            }
+        }
+    }
+
+    /// Live commands on this thread: the fake AWS for the guard and drivers,
+    /// the local Axiom backend for state and approvals, as `session`.
+    fn use_cloud(fake: &Fake, home: &Path, c: &CloudCfg, session: &str) {
+        let h = home.display().to_string();
+        let env = super::super::infra_credentials::LiveEnv::from_pairs([
+            ("HOME".to_owned(), h.clone()),
+            ("AWS_CONFIG_FILE".to_owned(), format!("{h}/none")),
+            ("AWS_SHARED_CREDENTIALS_FILE".to_owned(), format!("{h}/none")),
+            ("AWS_EC2_METADATA_DISABLED".to_owned(), "true".to_owned()),
+            ("AWS_ACCESS_KEY_ID".to_owned(), "AKIAIOSFODNN7EXAMPLE".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned()),
+            ("AXIOM_CLOUD_URL".to_owned(), c.url.clone()),
+            (eng::CLOUD_PROJECT_VAR.to_owned(), c.project.clone()),
+            ("AXIOM_TEST_CLOUD_SESSION".to_owned(), session.to_owned()),
+        ]);
+        eng::test_live(env, super::super::infra_credentials::GuardEndpoints::fake(&fake.url), Some(fake.url.clone()));
+    }
+
+    /// INT8 wiring of the Axiom Cloud store (DC8-6 default, DC8-11, DC8-13
+    /// Cloud half of C8-5, C8-2 lock refusal) against a local backend: a
+    /// live environment with no `[state]` row keeps its state in Cloud; a
+    /// lock held by another member refuses the apply with
+    /// `AXINFRA_STATE_LOCKED`; a protected change set is refused without an
+    /// approval, approved by a person over R10 (no key file), applied by a
+    /// different member in CI, and refused again once revoked (R12).
+    #[tokio::test]
+    async fn cloud_store_state_lock_and_approvals() {
+        use axiom_cloud::infrastructure::{BlockingInfraClient, Credential, EnvironmentRef, IdempotencyKey, LockRequest, SessionToken};
+        let Some(c) = cloud_cfg("cloud_store_state_lock_and_approvals") else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n").unwrap();
+        std::fs::write(dir.path().join("main.acore"), fake::SOURCE).unwrap();
+        let fake = Fake::start(ACCOUNT, CALLER, BUCKET);
+        use_cloud(&fake, home.path(), &c, &c.owner);
+        let w = World { dir, _home: home, fake };
+
+        // Staging: the store is Cloud; a lock another member holds refuses the apply.
+        let out = w.dir.path().join("staging.json");
+        dispatch(w.dir.path(), EngineCommand::Plan { env: Some("staging"), out: Some(&out), refresh: false }).await.unwrap_or_else(fail_done);
+        let member = BlockingInfraClient::new(&c.url, Credential::Session(SessionToken::new(c.member.as_str()).unwrap())).unwrap();
+        let staging = EnvironmentRef::new(&c.project, "staging").unwrap();
+        let grant = member.lock(&staging, &LockRequest::new("int8-holder", "apply"), &IdempotencyKey::generate()).unwrap();
+        let r = apply(&w, "staging", &out, AllowFlags::default()).await;
+        let f = r.err().expect("locked");
+        assert_eq!(f.code, "AXINFRA_STATE_LOCKED", "{}", f.message);
+        assert!(f.message.contains("int8-holder"), "names the holder: {}", f.message);
+        member.release(&staging, &grant.lock_id, &grant.token).unwrap();
+        // Released: the apply takes the lock and commits to Cloud (the fake
+        // has no bucket API, so the create itself fails after the commit).
+        let r = apply(&w, "staging", &out, AllowFlags::default()).await;
+        assert!(past_approval(&r), "{:?}", r.as_ref().err().map(|f| (&f.code, &f.message)));
+        let st = member.get_state(&staging).unwrap().expect("state committed to Cloud");
+        assert!(st.serial >= 1, "serial {}", st.serial);
+        assert!(member.inspect_lock(&staging).unwrap().is_none(), "the lock is released");
+
+        // Production (protected): refused without an approval, nothing locked.
+        let (file, sha) = risky_change(&w, "production", RiskClass::Destroy).await;
+        let r = apply(&w, "production", &file, AllowFlags::default()).await;
+        assert_eq!(refused(&r).code, "AXINFRA_CHANGE_APPROVAL_REQUIRED", "{}", refused(&r).message);
+        // The owner approves over R10 (no key file).
+        let file_s = file.display().to_string();
+        let args = ApproveArgs { env: Some("production"), change: &file_s, key: None, expires_in_hours: 2, note: Some("int8"), revoke: false };
+        let done = approve(w.dir.path(), &args, &Prompt::Typed("production".into())).await.unwrap_or_else(fail_done);
+        assert!(done.json["location"].as_str().unwrap_or_default().starts_with(&format!("axiom-cloud://{}/production/approvals/", c.project)), "{}", done.json);
+        assert_eq!(done.json["changeSha256"], sha.to_hex());
+        // A key file is a bucket-store thing.
+        let key = key_file(&w, &fake::alice_seed());
+        let f = approve(w.dir.path(), &ApproveArgs { key: Some(&key), ..args }, &Prompt::Typed("production".into())).await.err().expect("no --key for Cloud");
+        assert_eq!(f.code, "AXINFRA_CLI", "{}", f.message);
+        // Another member applies it in CI (the server refuses a commit by the approver).
+        use_cloud(&w.fake, w._home.path(), &c, &c.member);
+        let r = apply(&w, "production", &file, AllowFlags::default()).await;
+        assert!(past_approval(&r), "{:?}", r.as_ref().err().map(|f| (&f.code, &f.message)));
+        if let Err(f) = &r {
+            assert!(f.data["hashApproval"]["approver"].as_str().is_some_and(|a| !a.is_empty()), "{}", f.data);
+        }
+        // Revoked (R12, by the owner): refused again.
+        use_cloud(&w.fake, w._home.path(), &c, &c.owner);
+        let revoke = ApproveArgs { revoke: true, key: None, ..args };
+        approve(w.dir.path(), &revoke, &Prompt::Typed("production".into())).await.unwrap_or_else(fail_done);
+        let r = apply(&w, "production", &file, AllowFlags::default()).await;
+        assert!(refused(&r).message.contains("revoked"), "{}", refused(&r).message);
     }
 
     /// The runner is the approver when the run holds the approver's own

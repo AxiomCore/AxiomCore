@@ -577,11 +577,35 @@ fn gcp_binding(_plan: &Plan, _penv: &infra_model::plan::PlanEnvironment, provide
 // Live environments (IF8 §2.3)
 
 /// The state store an engine command uses: the local file store for an
-/// emulated environment, a bucket store for a live one (DC8-6, DC8-7).
+/// emulated environment, a bucket store or the Axiom Cloud store for a live
+/// one (DC8-6, DC8-7).
 pub(super) enum Store {
     Local(LocalStateStore),
     S3(infra_state::S3StateStore),
     Gcs(infra_state::GcsStateStore),
+    Cloud(Box<CloudStore>),
+}
+
+/// The Axiom Cloud store of a live environment (S1–S7) and a client for
+/// the same project's approvals (R10–R12), with one credential.
+pub(super) struct CloudStore {
+    pub(super) store: infra_state::CloudStateStore,
+    pub(super) client: axiom_cloud::infrastructure::BlockingInfraClient,
+    pub(super) project: String,
+}
+
+impl CloudStore {
+    /// The routes' environment reference of `env` (no instances until IF14).
+    pub(super) fn env_ref(&self, env: &str) -> std::result::Result<axiom_cloud::infrastructure::EnvironmentRef, Fail> {
+        axiom_cloud::infrastructure::EnvironmentRef::new(&self.project, env).map_err(cloud_fail)
+    }
+}
+
+/// A Cloud client error as a CLI failure. The client's errors never carry a
+/// token (CLOUDCLI); the server's code is kept when it sent one.
+pub(super) fn cloud_fail(e: axiom_cloud::infrastructure::InfraError) -> Fail {
+    let code = e.code().map(|c| c.as_str().to_owned()).filter(|c| c.starts_with("AXINFRA_")).unwrap_or_else(|| STATE_STORE_UNAVAILABLE.to_owned());
+    Fail::new(code, format!("Axiom Cloud: {e}"))
 }
 
 impl Store {
@@ -590,6 +614,7 @@ impl Store {
             Self::Local(s) => s,
             Self::S3(s) => s,
             Self::Gcs(s) => s,
+            Self::Cloud(c) => &c.store,
         }
     }
 
@@ -601,6 +626,7 @@ impl Store {
             Self::Local(_) => {}
             Self::S3(s) => s.observe_serial(env_key, serial),
             Self::Gcs(s) => s.note_serial(env_key, serial),
+            Self::Cloud(c) => c.store.observe_serial(env_key, serial),
         }
     }
 }
@@ -744,27 +770,25 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
     let inputs = live_inputs()?;
     creds::refuse_endpoint_overrides(&inputs.env, env)?;
     let (store_kind, store_row) = p.state_config(env);
-    let store = match store_kind {
-        axiom_lib::deps_manifest::StateStoreKind::Bucket => store_row,
+    // A bucket store's row and provider; `None` for the Axiom Cloud store.
+    let bucket = match store_kind {
+        axiom_lib::deps_manifest::StateStoreKind::Bucket => {
+            let row = store_row.ok_or_else(|| Fail::new("AIN135", format!("[state] has no row for `{env}` with store = \"bucket\"")))?;
+            let store_provider = row.provider.clone().ok_or_else(|| Fail::new("AIN135", format!("[state.{env}] needs a provider")))?;
+            // `[state]` names a root `provider` by name; plan ids are `provider.<name>`.
+            let store_provider = if store_provider.starts_with("provider.") { store_provider } else { format!("provider.{store_provider}") };
+            Some((row, store_provider))
+        }
         axiom_lib::deps_manifest::StateStoreKind::Local => {
             return Err(Fail::new("AIN232", format!("`{env}` is a live environment; its state cannot use the local store (set [state.{env}] store = \"bucket\")")));
         }
-        axiom_lib::deps_manifest::StateStoreKind::AxiomCloud => {
-            return Err(Fail::new(
-                STATE_STORE_UNAVAILABLE,
-                format!(
-                    "`{env}` keeps its state in Axiom Cloud, which this version of the CLI cannot reach yet; configure a bucket store with [state.{env}] store = \"bucket\" in AxiomDeps.toml"
-                ),
-            ));
-        }
+        axiom_lib::deps_manifest::StateStoreKind::AxiomCloud => None,
     };
-    let row = store.ok_or_else(|| Fail::new("AIN135", format!("[state] has no row for `{env}` with store = \"bucket\"")))?;
-    let store_provider = row.provider.clone().ok_or_else(|| Fail::new("AIN135", format!("[state.{env}] needs a provider")))?;
-    // `[state]` names a root `provider` by name; plan ids are `provider.<name>`.
-    let store_provider = if store_provider.starts_with("provider.") { store_provider } else { format!("provider.{store_provider}") };
-    // The providers the plan uses, plus the store's.
+    // The providers the plan uses, plus a bucket store's.
     let mut used: BTreeSet<String> = plan.resources.iter().map(|r| r.provider.clone()).collect();
-    used.insert(store_provider.clone());
+    if let Some((_, store_provider)) = &bucket {
+        used.insert(store_provider.clone());
+    }
     let mut t = Target { deadline_ms: LIVE_DEADLINE_MS, ..Default::default() };
     let mut live = Live::default();
     let mut identities: BTreeMap<String, creds::Resolved> = BTreeMap::new();
@@ -804,7 +828,11 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
         }
         identities.insert(id.clone(), resolved);
     }
-    let store = bucket_store(p, env, row, &store_provider, &identities[&store_provider], &inputs)?;
+    // The store opens only after every account guard passed (DC8-2).
+    let store = match &bucket {
+        Some((row, store_provider)) => bucket_store(p, env, row, store_provider, &identities[store_provider], &inputs)?,
+        None => cloud_store(p, env, &inputs, &mut live).await?,
+    };
     Ok(Bound { target: t, run: None, store, live: Some(live) })
 }
 
@@ -943,6 +971,95 @@ fn bucket_store(
             Ok(Store::Gcs(store))
         }
     }
+}
+
+/// The audience a GitHub Actions job requests its OIDC token for, to
+/// exchange it with Axiom Cloud (R14). It must equal the audience of the
+/// project's CI trust policy (default `https://api.axiomcore.dev/ci/<project id>`).
+pub(super) const CLOUD_AUDIENCE_VAR: &str = "AXIOM_CLOUD_OIDC_AUDIENCE";
+/// The Axiom Cloud project slug of the state routes; otherwise the project
+/// linked to this directory (`axiom project link`).
+pub(super) const CLOUD_PROJECT_VAR: &str = "AXIOM_CLOUD_PROJECT";
+
+/// The Axiom Cloud state store of a live environment (DC8-6 default,
+/// DC8-11): a person's `axiom login` session, or in GitHub Actions the
+/// job's OIDC token exchanged for a short-lived CI token (R14, DC8-5; the
+/// run is then CI). The project is `AXIOM_CLOUD_PROJECT`, else the linked
+/// project. No credential text is ever printed.
+async fn cloud_store(p: &Project, env: &str, inputs: &LiveInputs, live: &mut Live) -> std::result::Result<Store, Fail> {
+    use axiom_cloud::infrastructure::{BlockingInfraClient, Credential, InfraClient, OidcToken, SessionToken};
+    let unavailable = |m: String| Fail::new(STATE_STORE_UNAVAILABLE, m);
+    // `AXIOM_CLOUD_URL` (production, or a loopback development server; the
+    // client refuses any other origin), else production.
+    let base = match inputs.env.get("AXIOM_CLOUD_URL").filter(|v| !v.trim().is_empty()) {
+        Some(url) => url,
+        None => axiom_cloud::cloud_base_url().map_err(|e| unavailable(format!("the Axiom Cloud state store of `{env}`: {e}")))?,
+    };
+    let lookup = |k: &str| inputs.env.get(k);
+    let (credential, project) = if infra_signers::github_actions::GithubOidcRequest::available(lookup) {
+        let project = inputs.env.get(CLOUD_PROJECT_VAR).filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+            unavailable(format!("`{env}` keeps its state in Axiom Cloud: in GitHub Actions set {CLOUD_PROJECT_VAR} to the project slug"))
+        })?;
+        let audience = inputs.env.get(CLOUD_AUDIENCE_VAR).filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+            unavailable(format!("`{env}` keeps its state in Axiom Cloud: in GitHub Actions set {CLOUD_AUDIENCE_VAR} to the audience of the project's CI trust policy"))
+        })?;
+        let request = infra_signers::github_actions::GithubOidcRequest::from_env_lookup(lookup, audience)
+            .map_err(|e| Fail::new(creds::CREDENTIALS, format!("GitHub Actions OIDC: {e}")))?
+            .ok_or_else(|| Fail::new(creds::CREDENTIALS, "GitHub Actions OIDC variables are incomplete"))?;
+        let http = request.request().map_err(|e| Fail::new(creds::CREDENTIALS, format!("GitHub Actions OIDC: {e}")))?;
+        let transport = inputs.transport.clone();
+        let answer = tokio::task::spawn_blocking(move || transport.send(http))
+            .await
+            .map_err(|e| Fail::new("AXINFRA_CLI", format!("the OIDC request stopped: {e}")))?
+            .map_err(|e| Fail::new(creds::CREDENTIALS, format!("GitHub Actions OIDC: {}", e.message)))?;
+        let status = answer.status().as_u16();
+        let body: Value = serde_json::from_slice(answer.body()).unwrap_or(Value::Null);
+        let token = zeroize::Zeroizing::new(body["value"].as_str().filter(|_| (200..300).contains(&status)).unwrap_or_default().to_owned());
+        if token.is_empty() {
+            return Err(Fail::new(creds::CREDENTIALS, format!("GitHub Actions OIDC: no token (HTTP {status})")));
+        }
+        let oidc = OidcToken::new(token.as_str()).map_err(cloud_fail)?;
+        let grant = InfraClient::exchange_ci_token(&base, &oidc, &project, env).await.map_err(cloud_fail)?;
+        live.federated = true;
+        live.sources.insert("axiomCloud".into(), "github-actions-oidc".into());
+        (grant.credential(), project)
+    } else {
+        let (token, project) = cloud_session(p, inputs).await?;
+        live.sources.insert("axiomCloud".into(), "session".into());
+        (Credential::Session(SessionToken::new(token.as_str()).map_err(cloud_fail)?), project)
+    };
+    let client = InfraClient::new(&base, credential).map_err(cloud_fail)?;
+    let state_err = |e: infra_engine::EngineError| Fail::new(e.code, e.message);
+    let store = infra_state::CloudStateStore::with_client(BlockingInfraClient::wrap(client.clone()).map_err(cloud_fail)?, &project, &p.plan().namespace).map_err(state_err)?;
+    let client = BlockingInfraClient::wrap(client).map_err(cloud_fail)?;
+    Ok(Store::Cloud(Box::new(CloudStore { store, client, project })))
+}
+
+/// A person's session and the project slug. Tests: `AXIOM_TEST_CLOUD_SESSION`
+/// and `AXIOM_CLOUD_PROJECT` from the test environment only.
+#[cfg(test)]
+async fn cloud_session(_p: &Project, inputs: &LiveInputs) -> std::result::Result<(zeroize::Zeroizing<String>, String), Fail> {
+    let token = inputs.env.get("AXIOM_TEST_CLOUD_SESSION").ok_or_else(|| Fail::new(STATE_STORE_UNAVAILABLE, "Not logged in. Run 'axiom login' first."))?;
+    let project = inputs.env.get(CLOUD_PROJECT_VAR).ok_or_else(|| Fail::new(STATE_STORE_UNAVAILABLE, "no project"))?;
+    Ok((zeroize::Zeroizing::new(token), project))
+}
+
+/// A person's session (`axiom login`) and the project slug. The project
+/// lookup (`GET /api/v1/projects`) refreshes an expired session first, so
+/// the store gets a current token (the store itself never refreshes).
+#[cfg(not(test))]
+async fn cloud_session(p: &Project, inputs: &LiveInputs) -> std::result::Result<(zeroize::Zeroizing<String>, String), Fail> {
+    let unavailable = |m: String| Fail::new(STATE_STORE_UNAVAILABLE, m);
+    let api = super::resources_recovery::Api::from_profile().map_err(|e| unavailable(format!("the Axiom Cloud state store needs a session: {e}")))?;
+    let wanted = match inputs.env.get(CLOUD_PROJECT_VAR).filter(|v| !v.trim().is_empty()) {
+        Some(v) => v,
+        None => crate::auth_store::get_project_id(p.root()).ok().flatten().ok_or_else(|| {
+            unavailable(format!("no Axiom Cloud project: set {CLOUD_PROJECT_VAR}, or link this directory with `axiom project link`"))
+        })?,
+    };
+    let project = super::cloud_cli::project_slug(&api, Some(&wanted)).await.map_err(|e| unavailable(format!("Axiom Cloud project: {e}")))?;
+    let data = crate::auth_store::load_auth_data().map_err(|_| unavailable("Not logged in. Run 'axiom login' first.".into()))?;
+    Ok((zeroize::Zeroizing::new(data.access_token), project))
 }
 
 /// IDENT-GCP: `AIN205` at plan time. The derived identities of a live GCP
@@ -2024,9 +2141,11 @@ mod tests {
     }
 
     /// DC8-6: a live environment with no `[state]` row uses the Axiom Cloud
-    /// store, which this build cannot open: refused before any credential.
+    /// store (wired at INT8). The store opens only after the providers'
+    /// credentials and account guard (DC8-2), so with no credential the
+    /// command stops at the credential chain, and nothing is written.
     #[tokio::test]
-    async fn live_without_a_bucket_store_is_refused_before_credentials() {
+    async fn live_cloud_store_opens_only_after_the_credential_chain() {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
         for command in [
@@ -2035,7 +2154,7 @@ mod tests {
         ] {
             let name = command.name();
             let fail = dispatch(dir.path(), command).await.err().unwrap_or_else(|| panic!("{name} must fail"));
-            assert_eq!(fail.code, STATE_STORE_UNAVAILABLE, "{name}: {}", fail.message);
+            assert_eq!(fail.code, creds::CREDENTIALS, "{name}: {}", fail.message);
         }
         assert!(!dir.path().join(".axiom/infrastructure").exists(), "a refusal writes nothing");
     }

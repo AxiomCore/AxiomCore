@@ -114,6 +114,7 @@ fn versions(store: &Store, env_key: &str) -> Result<Option<usize>, Fail> {
     Ok(match store {
         Store::S3(s) => Some(s.history(env_key)?.len()),
         Store::Gcs(s) => Some(s.history(env_key)?.len()),
+        Store::Cloud(c) => Some(c.store.history(env_key)?.len()),
         Store::Local(_) => None,
     })
 }
@@ -145,7 +146,7 @@ async fn status(start: &Path, env: Option<&str>) -> Res {
         None => human.push_str("  not locked\n"),
     }
     if let Some(n) = history {
-        human.push_str(&format!("  {n} version(s) kept by the bucket\n"));
+        human.push_str(&format!("  {n} version(s) kept by the store\n"));
     }
     let mut j = json!({
         "environment": env,

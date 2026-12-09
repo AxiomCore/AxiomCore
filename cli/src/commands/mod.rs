@@ -35,6 +35,7 @@ pub mod infra_link;
 pub mod infra_local;
 pub mod infra_engine;
 pub mod infra_sandbox;
+pub mod infra_seed;
 pub mod engine_manifest;
 pub mod infra_show;
 pub mod infra_watch;

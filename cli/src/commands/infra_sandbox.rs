@@ -577,6 +577,7 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         engines.push(g.clone());
     }
     let mut minted = false;
+    let mut seed_target = None;
     if uses(ProviderKind::Aws) {
         let engine = aws_engine()?;
         let installer = installer()?;
@@ -588,6 +589,9 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         let outcome = sup.up_locked(&engine, &installed, config, &Stderr).await?;
         let creds = sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, BTreeMap::new()).await?;
         minted = !creds.deployer.access_key_id.is_empty();
+        if minted {
+            seed_target = Some((outcome.endpoint.clone(), outcome.record.region.clone(), creds.deployer.clone()));
+        }
         drop(lock);
         let r = &outcome.record;
         human.push(format!(
@@ -634,6 +638,25 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         .map(|e| format!("{} {} on port {}", e["engine"].as_str().unwrap_or(""), if e["reused"] == true { "reused" } else { "started" }, e["port"]))
         .collect();
     record(p.root(), env, EventKind::Up, format!("sandbox up: {}", summary.join(", ")), None);
+    // Seeds of resources that exist but were never seeded (IF5 DC5-16).
+    if let Some((endpoint, region, deployer)) = seed_target {
+        match super::infra_seed::load(p, env, endpoint, &region, &deployer, &super::infra_seed::Scope::New).await {
+            Ok(Some((seeds, text))) => {
+                j["seeds"] = seeds;
+                if !text.is_empty() {
+                    human.push(text);
+                }
+            }
+            Ok(None) => {}
+            Err(f) => {
+                let seeds = f.data.get("seeds").cloned().unwrap_or(Value::Null);
+                j["seeds"] = seeds;
+                let message = format!("the sandbox is up, but loading seeds failed: {}", f.message);
+                let exit = f.exit;
+                return Err(Fail::new(f.code, message).exit(exit).data(j));
+            }
+        }
+    }
     Ok(Done::ok(j, format!("Sandbox `{env}` is ready.\n{}", human.join("\n"))))
 }
 
@@ -839,6 +862,8 @@ async fn reset(p: &Project, env: &str, apply: bool) -> Res {
         infra_sandbox::util::write_json(&sup.paths.credentials(), &c, 0o600)?;
         sup.bootstrap(&engine, &record.endpoint(), &record.region, BTreeMap::new()).await?;
         let retired = retire_state(p, env)?;
+        // The data is gone: everything is seeded again by the apply below.
+        super::infra_seed::forget(p.root(), env);
         sup.set_status(SandboxStatus::Ready, None)?;
         retired
     };

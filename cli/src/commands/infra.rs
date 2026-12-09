@@ -989,6 +989,10 @@ fn origin_label(origin: &Origin) -> Option<String> {
         Origin::Composite { instance } => Some(format!("from {instance}")),
         Origin::Terraform { address } => Some(format!("from terraform {address}")),
         Origin::Import { alias } => Some(format!("from import {alias}")),
+        Origin::External { id } => Some(match id {
+            axiom_lib::infrastructure::value::TypedValue::String(s) => format!("external {s}"),
+            other => format!("external {other:?}"),
+        }),
     }
 }
 

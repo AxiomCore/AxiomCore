@@ -4,15 +4,15 @@ version = "0.160.0"
 edition = "2021"
 
 [features]
-default = []
+default = ["infra-gcp"]
 # w3-d2 (X10b): compile the development ownership publisher into a developer
 # build of the CLI (`axiom serve|mock --inspect-ownership`). Never a default:
 # a release bundle packages this executable as `bin/axiom` and runs it with
 # `server run-bundle`, so production builds must not contain the publisher.
 dev-inspect-ownership = ["axiom-server/dev-inspect-ownership"]
-# IF4 (DC4-3): the GCP driver of the infrastructure engine. Off by default
-# until the GCP sandbox engine exists (probe P8); emulated GCP providers then
-# bind to the emulator named by AXIOM_INFRA_GCP_ENDPOINT.
+# IF4 (DC4-3): the GCP driver of the infrastructure engine. Default since IF8
+# (DC8-24): live GCP environments need it in the released binary. Emulated
+# GCP providers bind to the emulator named by AXIOM_INFRA_GCP_ENDPOINT.
 infra-gcp = ["dep:infra-gcp"]
 
 [dependencies]
@@ -43,6 +43,10 @@ infra-sandbox = { path = "../../axiom-infra/crates/infra-sandbox" }
 infra-aws = { path = "../../axiom-infra/crates/infra-aws" }
 infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
 infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
+# IF8 (DC8-7): remote state stores (S3, GCS) with envelope encryption.
+infra-state = { path = "../../axiom-infra/crates/infra-state" }
+# The account guard builds its two requests with the signers' `http` types.
+http1 = { package = "http", version = "1.4" }
 
 # UI Core
 ratatui = "0.26"

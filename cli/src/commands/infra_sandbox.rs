@@ -1093,7 +1093,7 @@ mod tests {
             "provider cloud(kind: ProviderKind.aws, default: true)\nparameter account(type: String)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nenvironment prod(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-2\", account: Parameters.account)\n}\n",
         );
         let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()), watch: false }).await.err().expect("refused");
-        assert_eq!(fail.code, "AIN112", "{}", fail.message);
+        assert_eq!(fail.code, "AIN231", "{}", fail.message);
     }
 
     #[tokio::test]

@@ -87,6 +87,8 @@ pub struct InfraProject {
     /// Terraform entries of the sandbox fidelity report (reference mode;
     /// empty without a Terraform root).
     pub terraform_fidelity: Vec<infra_model::fidelity::TerraformFidelity>,
+    /// Driven Terraform roots' inputs (IF16): workspace, var files, TD-14 overrides.
+    pub driven: super::infra_driven::DrivenInputs,
 }
 
 fn read_manifest(dir: &Path) -> Result<AxiomDepsManifestV2> {
@@ -128,6 +130,7 @@ fn compile_infra(root: &Path) -> Result<(InfraProject, Compiled)> {
         contract,
         artifact_sha256: Sha256Digest::of(&package),
         terraform_fidelity,
+        driven: super::infra_driven::DrivenInputs::from_compiled(&compiled),
     };
     Ok((project, compiled))
 }

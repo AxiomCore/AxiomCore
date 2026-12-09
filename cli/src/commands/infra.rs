@@ -139,6 +139,8 @@ pub enum InfraAction {
         /// Re-read every resource from the cloud before comparing.
         #[arg(long)]
         refresh: bool,
+        #[command(flatten)]
+        driven: super::infra_driven::DrivenFlags,
     },
     /// Create, update and delete resources so the environment matches the project (Experimental).
     ///
@@ -154,6 +156,8 @@ pub enum InfraAction {
         plan: Option<PathBuf>,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
+        #[command(flatten)]
+        driven: super::infra_driven::DrivenFlags,
     },
     /// Compare the cloud with state (Experimental).
     ///
@@ -174,6 +178,8 @@ pub enum InfraAction {
         env: Option<String>,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
+        #[command(flatten)]
+        driven: super::infra_driven::DrivenFlags,
     },
     /// Print an environment's outputs, as the last complete apply wrote them (Experimental).
     Outputs {
@@ -198,6 +204,22 @@ pub enum InfraAction {
         #[command(subcommand)]
         action: super::infra_sandbox::SandboxAction,
     },
+    /// Write the project's resources as Terraform files (Experimental).
+    ///
+    /// `--format tf-json` writes declarative `.tf.json` files for one
+    /// environment under `--out` and records their digests in
+    /// `.axiom/terraform/emit.lock.json`; an edited file then fails
+    /// `axiom infra check` (AIN489). Kinds with no Terraform form (AIN490)
+    /// stop the export. Axiom never applies the files.
+    Export(super::infra_export::ExportArgs),
+    /// Move Terraform-owned resources under Axiom, one step per run (Experimental).
+    ///
+    /// `--from-terraform <alias>` reads the root's fresh evidence, compares,
+    /// writes the `removed`/`import` review file and checks that Terraform
+    /// forgot the resource, then makes the row Axiom's with removal
+    /// protection. Every step only reads the cloud. `--rollback` backs out;
+    /// `--release` hands an adopted resource back to Terraform.
+    Adopt(super::infra_adopt::AdoptArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -242,6 +264,10 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         | InfraAction::Status { .. } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_engine::run(&start, engine_command(&args.action), args.json).await
+        }
+        InfraAction::Adopt(adopt) => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_adopt::run(&start, adopt, args.json).await
         }
         InfraAction::Sandbox { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -317,12 +343,14 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         InfraAction::Import(import) => {
             super::infra_import::execute(import, args.project.as_deref(), args.entry.as_deref(), args.json)
         }
+        InfraAction::Export(export) => super::infra_export::execute(export, args.project.as_deref(), args.entry.as_deref(), args.json),
         InfraAction::Plan { .. }
         | InfraAction::Apply { .. }
         | InfraAction::Drift { .. }
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
         | InfraAction::Status { .. }
+        | InfraAction::Adopt(_)
         | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
     }
 }
@@ -331,10 +359,10 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
 fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_> {
     use super::infra_engine::EngineCommand;
     match action {
-        InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
-        InfraAction::Apply { env, plan, allow } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow },
+        InfraAction::Plan { env, out, refresh, driven } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh, driven },
+        InfraAction::Apply { env, plan, allow, driven } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, driven },
         InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
-        InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
+        InfraAction::Destroy { env, allow, driven } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow, driven },
         InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },
         InfraAction::Status { env } => EngineCommand::Status { env: env.as_deref() },
         InfraAction::Check
@@ -345,6 +373,8 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Link { .. }
         | InfraAction::Lock
         | InfraAction::Import(_)
+        | InfraAction::Export(_)
+        | InfraAction::Adopt(_)
         | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),
     }
 }

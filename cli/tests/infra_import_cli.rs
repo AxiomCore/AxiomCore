@@ -111,7 +111,7 @@ impl Proj {
     }
     /// The runner's scratch directory (under the CLI's TMPDIR).
     fn scratch(&self) -> PathBuf {
-        self.base.join("tmp/axiom-terraform-capture")
+        self.base.join("tmp/axiom-tfc")
     }
     fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let p = self.base.join(name);

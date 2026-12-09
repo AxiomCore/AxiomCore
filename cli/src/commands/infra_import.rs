@@ -69,6 +69,30 @@ pub enum ImportAction {
         #[arg(long, value_name = "DIR")]
         root: Option<String>,
     },
+    /// Write a native Acore draft of one Terraform root into a new folder (Experimental).
+    ///
+    /// The draft is `main.acore` (with a review header), `AxiomDeps.toml`
+    /// and the coverage report `import report` prints for the root. Every
+    /// resource whose curated mapping decides it is declared with `from:`;
+    /// secrets get a `purpose` placeholder that `axiom infra check` refuses
+    /// (`AIN476`) until you set it; the rest stay in Terraform as
+    /// `// external` lines. The Terraform root is only read. `--out` must be
+    /// new or empty.
+    Convert(ConvertArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConvertArgs {
+    /// The Terraform root (its directory as written, its path, or its alias).
+    /// Needed when the project reads more than one.
+    #[arg(long = "from", value_name = "ALIAS")]
+    pub from: Option<String>,
+    /// The new project folder for the draft (created; must be new or empty).
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// `project(id:)` of the draft (default: this project's id plus `.draft`).
+    #[arg(long, value_name = "ID")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -212,6 +236,7 @@ pub fn execute(args: &ImportArgs, project: Option<&Path>, entry: Option<&str>, a
         ImportAction::Capture(c) => capture(c, &start, entry, as_json),
         ImportAction::Status { root } => status(&start, entry, root.as_deref(), as_json),
         ImportAction::Report { root } => report(&start, entry, root.as_deref(), as_json),
+        ImportAction::Convert(c) => convert(c, &start, entry, as_json),
     }
 }
 
@@ -417,7 +442,7 @@ fn file_sha256(path: &Path) -> Option<String> {
 /// part 70 §2.1 (`$AXIOM_INFRA_ENGINE_DIR`, the executable's `engines/`,
 /// `../share/axiom/engines/`, `~/.axiom/engines/`), each holding
 /// `opentofu/1.13.11/bin/tofu` with the pinned digest. Never downloaded.
-fn managed_tofu() -> Result<PathBuf> {
+pub(crate) fn managed_tofu() -> Result<PathBuf> {
     let mut roots: Vec<PathBuf> = vec![];
     if let Some(dir) = std::env::var_os("AXIOM_INFRA_ENGINE_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
         roots.push(dir);
@@ -451,7 +476,8 @@ fn managed_tofu() -> Result<PathBuf> {
 /// A private (0700) scratch directory for the runner, under the CLI's
 /// temporary directory.
 fn scratch_dir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("axiom-terraform-capture");
+    // Short: OpenTofu providers put their Unix sockets below it (104-byte limit on macOS).
+    let dir = std::env::temp_dir().join("axiom-tfc");
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -574,7 +600,11 @@ fn capture(c: &CaptureArgs, start: &Path, entry: Option<&str>, as_json: bool) ->
             let tool = declared_tool(c.tool.as_deref(), c.tool_version.as_deref())?;
             let bytes = read_json_input(path)?;
             let opts = CaptureOptions { tool, captured_at: now.clone(), workspace: None, mutations: Mutations::default() };
-            let s = evidence::sanitize(&bytes, kind, &opts).map_err(|f| finding_error(&f))?;
+            // S4 (IF16 TD-13): the bundled catalogs for the provider versions
+            // the root's lock file pins; schema-sensitive values are withheld.
+            let lock = std::fs::read_to_string(loaded.workspace.join(&read.root).join(".terraform.lock.hcl")).unwrap_or_default();
+            let schemas = axiom_terraform::catalog::Schemas::bundled_for_lock(&lock);
+            let s = evidence::sanitize_with(&bytes, kind, &opts, &schemas).map_err(|f| finding_error(&f))?;
             drop(bytes);
             let mut config_check = None;
             if kind == CaptureKind::Plan {
@@ -876,9 +906,186 @@ fn report(start: &Path, entry: Option<&str>, selector: Option<&str>, as_json: bo
     out(text)
 }
 
+// ---------------------------------------------------------------------------
+// Convert
+
+/// `to` relative to the directory `from` (both absolute, `/`-separated in
+/// the result): `../../infra/core`.
+pub fn relative_to(from: &Path, to: &Path) -> String {
+    use std::path::Component;
+    let a: Vec<Component> = from.components().collect();
+    let b: Vec<Component> = to.components().collect();
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = vec!["..".to_string(); a.len() - common];
+    parts.extend(b[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// An absolute, lexically normalised path (no `.`/`..`), following
+/// symlinks of the part that exists.
+fn normalised(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?;
+    // Canonicalise the longest existing ancestor, then append the rest.
+    let mut existing = abs.clone();
+    let mut rest = vec![];
+    while !existing.exists() {
+        match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    let mut out = existing.canonicalize().unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        out.push(name);
+    }
+    Ok(out)
+}
+
+/// Whether a workspace-relative var file is one OpenTofu loads by itself
+/// from the root (`terraform.tfvars`, `*.auto.tfvars[.json]`).
+fn automatic_var_file(root: &str, path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(dir, name)| {
+        dir == root
+            && (name == "terraform.tfvars" || name == "terraform.tfvars.json" || name.ends_with(".auto.tfvars") || name.ends_with(".auto.tfvars.json"))
+    })
+}
+
+/// `axiom infra import convert`: one Terraform root → a new draft project
+/// (IF16 TD-11). Writes only into a new or empty `--out`.
+fn convert(c: &ConvertArgs, start: &Path, entry: Option<&str>, as_json: bool) -> Result<()> {
+    use axiom_terraform::convert::{self as cv, Evidence as DraftTier, Options, Outcome};
+    let loaded = load(start, entry)?;
+    let read = one_root(&loaded, c.from.as_deref())?.clone();
+    // The report `axiom infra import report --root <it>` prints, byte for byte.
+    let report = tf::report(std::slice::from_ref(&read));
+    let report = super::infra_import_grants::with_grants(&loaded.compiled.root, loaded.compiled.output.plan.as_ref(), std::slice::from_ref(&read), report)?;
+    let out_dir = normalised(&c.out)?;
+    let shown = c.out.display().to_string();
+    if out_dir.exists() && !out_dir.is_dir() {
+        return Err(failed(format!("`--out {shown}` is a file; convert writes a new draft only into a new or empty directory")));
+    }
+    let entries: Vec<String> = match std::fs::read_dir(&out_dir) {
+        Ok(d) => d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        Err(_) => vec![],
+    };
+    if let Some(why) = cv::out_dir_refusal(&shown, &entries) {
+        return Err(failed(why));
+    }
+    let workspace = normalised(&loaded.workspace)?;
+    let project_root = normalised(&loaded.compiled.root)?;
+    if !out_dir.starts_with(&workspace) {
+        return Err(failed(format!(
+            "AIN401: `--out {shown}` is outside the workspace {}; the draft must read the Terraform root from inside it",
+            workspace.display()
+        )));
+    }
+    let evidence = match read.requested {
+        Requested::Source => DraftTier::Source,
+        Requested::Plan => DraftTier::Plan,
+        Requested::State => DraftTier::State,
+    };
+    let vars: Vec<String> = read
+        .ir
+        .inputs
+        .var_files
+        .iter()
+        .filter(|d| !automatic_var_file(&read.root, &d.path))
+        .map(|d| relative_to(&out_dir, &workspace.join(&d.path)))
+        .collect();
+    let project_id = match &c.project_id {
+        Some(id) => id.clone(),
+        None => match loaded.compiled.output.plan.as_ref() {
+            Some(p) => format!("{}.draft", p.namespace),
+            None => "converted.draft".to_string(),
+        },
+    };
+    let options = Options {
+        project_id,
+        amends: relative_to(&out_dir, &workspace.join(&read.root)),
+        evidence,
+        vars,
+        provider_released: acore::infrastructure::catalog::provider_kind_released,
+    };
+    let draft = cv::convert(&read.ir, &report, &options, None);
+    std::fs::create_dir_all(&out_dir).with_context(|| format!("create {}", out_dir.display()))?;
+    let mut written = vec![];
+    for (name, bytes) in &draft.files {
+        let path = out_dir.join(name);
+        write_atomic(&path, bytes)?;
+        written.push(path);
+    }
+    // A tier above `source` reads evidence through the lock beside the
+    // manifest; the evidence itself is workspace-keyed and shared.
+    let mut lock_copied = None;
+    if evidence != DraftTier::Source {
+        let from = lock_path(&project_root);
+        match std::fs::read(&from) {
+            Ok(bytes) => {
+                let to = lock_path(&out_dir);
+                write_atomic(&to, &bytes)?;
+                written.push(to.clone());
+                lock_copied = Some(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("note: {} has no evidence lock; the draft reads `{}` evidence only after `axiom infra import capture` in it", project_root.display(), evidence.member());
+            }
+            Err(e) => return Err(e).with_context(|| format!("read {}", from.display())),
+        }
+    }
+    let (promoted, secrets, external) = (draft.count(Outcome::Promoted), draft.count(Outcome::NeedsPurpose), draft.count(Outcome::External));
+    if as_json {
+        let decisions: Vec<Value> = draft
+            .entries
+            .iter()
+            .map(|e| {
+                json!({"address": e.address, "type": e.ty, "kind": e.kind, "name": e.name,
+                       "outcome": match e.outcome { Outcome::Promoted => "promoted", Outcome::NeedsPurpose => "needsPurpose", Outcome::External => "external" },
+                       "result": e.result, "code": e.code, "reason": e.reason})
+            })
+            .collect();
+        let doc = json!({
+            "root": read.root, "out": out_dir, "projectId": options.project_id, "amends": options.amends,
+            "evidence": evidence.member(), "vars": options.vars, "reportSha256": draft.report_sha256,
+            "files": written, "evidenceLock": lock_copied,
+            "counts": {"promoted": promoted, "needsPurpose": secrets, "external": external},
+            "decisions": decisions,
+        });
+        return out(format_args!("{}\n", serde_json::to_string_pretty(&doc)?));
+    }
+    let mut text = format!("Draft of {} written to {}\n", read.root, out_dir.display());
+    text.push_str(&format!("  promoted {promoted}  secrets needing a purpose {secrets}  external (stay in Terraform) {external}\n"));
+    text.push_str(&format!("  coverage report {} (sha256 {})\n", cv::REPORT_FILE, &draft.report_sha256[..12]));
+    if let Some(l) = &lock_copied {
+        text.push_str(&format!("  evidence lock copied to {}\n", l.display()));
+    }
+    if secrets > 0 {
+        text.push_str(&format!("Next: set `purpose:` on the {secrets} secret(s) marked TODO, then `axiom infra check --project {}`\n", out_dir.display()));
+    } else {
+        text.push_str(&format!("Next: review the draft, then `axiom infra check --project {}`\n", out_dir.display()));
+    }
+    out(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_paths_climb_and_descend() {
+        assert_eq!(relative_to(Path::new("/w/apps/draft"), Path::new("/w/infra/core")), "../../infra/core");
+        assert_eq!(relative_to(Path::new("/w/apps"), Path::new("/w/apps/x.tfvars")), "x.tfvars");
+        assert_eq!(relative_to(Path::new("/w"), Path::new("/w")), ".");
+        assert!(automatic_var_file("infra/a", "infra/a/terraform.tfvars"));
+        assert!(automatic_var_file("infra/a", "infra/a/x.auto.tfvars.json"));
+        assert!(!automatic_var_file("infra/a", "apps/s/prod.tfvars"));
+    }
 
     fn caller(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()

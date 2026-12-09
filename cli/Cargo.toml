@@ -42,6 +42,8 @@ infra-engine = { path = "../../axiom-infra/crates/infra-engine" }
 infra-sandbox = { path = "../../axiom-infra/crates/infra-sandbox" }
 infra-aws = { path = "../../axiom-infra/crates/infra-aws" }
 infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
+# IF16 TFCLI: driven Terraform roots and adoption (the OpenTofu runner).
+infra-terraform = { path = "../../axiom-infra/crates/infra-terraform" }
 infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
 
 # UI Core
@@ -102,8 +104,19 @@ url = "2.5"
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.
 libc = "0.2"
+# IF16 TFCLI: `tests/infra_adopt_terraform_cli.rs` reads Floci through infra-aws (http 1).
+http = "1.4"
 
 # The large derived command tree otherwise retains oversized temporary builder
 # frames in unoptimized test code. Exercise the parser with release-like frames.
 [profile.test.package.axiom-cli]
 opt-level = 1
+
+# IF16 TFCLI: infra-terraform depends on the engine's byte copy of
+# axiom-terraform (TD-1); acore depends on its own. Two path packages with one
+# name and version collide in the lockfile, so the engine copy is patched to
+# acore's (identical while tf-sync-check.sh is clean). The key must be an
+# absolute file URL: this line is specific to the int16 side directory and is
+# an open INT16 item (a portable form is needed before M16c).
+[patch."file:///Volumes/ExternalSSD/axiom-infra-dev/ws/int16/axiom-infra/crates/axiom-terraform"]
+axiom-terraform = { path = "../../acore/crates/axiom-terraform" }

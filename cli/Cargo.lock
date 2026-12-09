@@ -307,6 +307,7 @@ dependencies = [
  "fuzzy-matcher",
  "hex",
  "hmac 0.12.1",
+ "http 1.4.0",
  "indicatif",
  "infra-aws",
  "infra-engine",
@@ -314,6 +315,7 @@ dependencies = [
  "infra-model",
  "infra-sandbox",
  "infra-signers",
+ "infra-terraform",
  "lazy_static",
  "libc",
  "logos",
@@ -2813,6 +2815,20 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "infra-terraform"
+version = "0.0.1"
+dependencies = [
+ "axiom-terraform",
+ "hcl-edit",
+ "infra-engine",
+ "infra-model",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

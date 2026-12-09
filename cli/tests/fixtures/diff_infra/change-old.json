@@ -1,0 +1,52 @@
+{
+  "actions": [
+    {
+      "action": "noop",
+      "changed": [],
+      "dependsOn": [],
+      "replaceBecause": [],
+      "resource": "bucket.uploads",
+      "risks": []
+    },
+    {
+      "action": "update",
+      "changed": [
+        "visibility"
+      ],
+      "dependsOn": [],
+      "replaceBecause": [],
+      "resource": "queue.orders",
+      "risks": []
+    }
+  ],
+  "approval": {
+    "required": "none"
+  },
+  "authority": [
+    {
+      "change": "add",
+      "grant": "files.read",
+      "workload": "workload.api"
+    }
+  ],
+  "backends": [],
+  "computedAt": "2026-12-09T12:00:00Z",
+  "environment": "staging",
+  "format": "axiom-infrastructure-change/v1",
+  "imports": [],
+  "mode": "live",
+  "namespace": "diffcheck.infra",
+  "providerGrants": [],
+  "refreshed": true,
+  "risks": [],
+  "state": {
+    "lineage": "cf353a54-a76c-48aa-ad8d-28f93490cbe1",
+    "serial": "6",
+    "store": {
+      "kind": "local"
+    }
+  },
+  "tool": {
+    "cli": "0.160.0"
+  }
+}

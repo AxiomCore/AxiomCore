@@ -31,6 +31,7 @@ pub mod extensions;
 pub mod extensions_inspect;
 pub mod ownership_session;
 pub mod infra;
+pub mod diff_infra;
 pub mod infra_link;
 pub mod infra_import;
 pub mod infra_import_grants;

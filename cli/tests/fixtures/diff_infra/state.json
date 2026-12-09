@@ -1,0 +1,7 @@
+{
+  "environment": "sandbox",
+  "format": "axiom-infrastructure-state/v1",
+  "namespace": "diffcheck.infra",
+  "resources": [],
+  "serial": "7"
+}

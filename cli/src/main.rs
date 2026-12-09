@@ -393,6 +393,10 @@ enum Commands {
         file2: Option<PathBuf>,
 
         /// Output format: text, semantic, atom, or changelog (default)
+        ///
+        /// Two infrastructure documents of one format (contract, plan, change set,
+        /// outputs, link record or fidelity report) are compared by logical id;
+        /// `infra` groups them by resources, authority, risks and outputs.
         #[arg(long, default_value = "changelog")]
         format: String,
 

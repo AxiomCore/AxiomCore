@@ -1,0 +1,95 @@
+{
+  "catalogSha256": "94ed03e03f3495725310830931bec171914c2b31c6ce43aa6a4eac7c677ef61b",
+  "compilerIdentity": "4c22a38c1d4a9c9a8cf04a90a480cc6ce472c64eefaed8b0dfc5da983af2e455",
+  "contractSha256": "6be228f3cb8b6477ce49ac4a8645a9f87845dcab1a5abd361916dbad69a72c96",
+  "environments": [
+    {
+      "id": "environment.sandbox",
+      "mode": "emulated",
+      "name": "sandbox",
+      "overrides": [],
+      "parameters": [],
+      "protected": false,
+      "providers": []
+    }
+  ],
+  "format": "axiom-infrastructure-plan/v1",
+  "namespace": "diffcheck.infra",
+  "notifications": [],
+  "outputs": [
+    {
+      "id": "output.uploadsBucket",
+      "value": {
+        "ref": {
+          "attribute": "name",
+          "resource": "bucket.uploads"
+        }
+      }
+    }
+  ],
+  "parameters": [],
+  "profile": "acore-infrastructure/v1",
+  "providers": [
+    {
+      "default": true,
+      "id": "provider.cloud",
+      "kind": "aws"
+    }
+  ],
+  "resources": [
+    {
+      "dependsOn": [],
+      "id": "bucket.uploads",
+      "kind": "bucket",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "access",
+          "value": {
+            "enum": "BucketAccess.private"
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "retain",
+      "renamedFrom": []
+    },
+    {
+      "dependsOn": [],
+      "id": "queue.orders",
+      "kind": "queue",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "visibility",
+          "value": {
+            "duration": "30s"
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "destroy",
+      "renamedFrom": []
+    }
+  ],
+  "sourceSha256": "a255e15adcf30fba723dd00d6344050dffb77f1e651bb0fd789458f3c779869b",
+  "terraform": [],
+  "workloads": [
+    {
+      "backend": "backend",
+      "binds": [
+        {
+          "resource": "files",
+          "to": "bucket.uploads"
+        }
+      ],
+      "deliveries": [],
+      "id": "workload.api",
+      "runtime": "container"
+    }
+  ]
+}

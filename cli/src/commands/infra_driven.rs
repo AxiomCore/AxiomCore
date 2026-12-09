@@ -116,7 +116,7 @@ pub fn is_loopback_url(url: &str) -> bool {
 }
 
 /// The sandbox's emulators for an emulated environment's driven roots.
-pub fn emulators(p: &Project, env: &str) -> Result<Emulators, Fail> {
+pub(super) fn emulators(p: &Project, env: &str) -> Result<Emulators, Fail> {
     let t = p.supervisor(env).driven_targets()?;
     let aws = t.aws.map(|a| AwsEmulator::floci(&a.endpoint, &a.region, &a.deployer.access_key_id, &a.deployer.secret_access_key));
     let google = match std::env::var(GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()) {
@@ -132,7 +132,7 @@ pub fn emulators(p: &Project, env: &str) -> Result<Emulators, Fail> {
 
 /// The OpenTofu runner for `env`'s driven roots, or `None` when the plan
 /// has none. `emulators` is required in an emulated environment.
-pub fn runner(p: &Project, env: &str, mode: Mode, flags: &DrivenFlags, emulators: Option<Emulators>) -> Result<Option<TofuRunner>, Fail> {
+pub(super) fn runner(p: &Project, env: &str, mode: Mode, flags: &DrivenFlags, emulators: Option<Emulators>) -> Result<Option<TofuRunner>, Fail> {
     if !has_driven(p.plan()) {
         return Ok(None);
     }
@@ -142,7 +142,7 @@ pub fn runner(p: &Project, env: &str, mode: Mode, flags: &DrivenFlags, emulators
 
 /// A runner for adoption captures of `root` (a `reference` root): no
 /// override entries; never applies (`TofuRunner::capture` only).
-pub fn capture_runner(p: &Project, env: &str, mode: Mode, tool: Option<&Path>, root: &str) -> Result<TofuRunner, Fail> {
+pub(super) fn capture_runner(p: &Project, env: &str, mode: Mode, tool: Option<&Path>, root: &str) -> Result<TofuRunner, Fail> {
     let flags = DrivenFlags { tool: tool.map(Path::to_path_buf), ..Default::default() };
     let emulators = if mode == Mode::Emulated { Some(emulators(p, env)?) } else { None };
     build(p, env, mode, &flags, emulators, &[root.to_owned()], false)
@@ -226,7 +226,7 @@ pub fn inside(dir: &Path, path: &Path) -> bool {
 
 /// `OpenTofu` or `Terraform`.
 fn tool_name(t: &infra_model::change::TerraformTool) -> &'static str {
-    match serde_json::to_value(&t.name).ok().as_ref().and_then(|v| v.as_str()) {
+    match serde_json::to_value(t.name).ok().as_ref().and_then(|v| v.as_str()) {
         Some("terraform") => "Terraform",
         _ => "OpenTofu",
     }
@@ -241,7 +241,7 @@ pub fn roots_json(roots: &[infra_model::change::TerraformRootAction]) -> serde_j
                 serde_json::json!({
                     "root": t.root,
                     "ownership": "driven",
-                    "tool": {"name": serde_json::to_value(&t.tool.name).unwrap_or_default(), "version": t.tool.version, "binarySha256": t.tool.binary_sha256.to_hex()},
+                    "tool": {"name": serde_json::to_value(t.tool.name).unwrap_or_default(), "version": t.tool.version, "binarySha256": t.tool.binary_sha256.to_hex()},
                     "planSha256": t.plan_sha256.to_hex(),
                     "backendFingerprint": t.backend_fingerprint.to_hex(),
                     "counts": {"add": t.counts.add, "change": t.counts.change, "destroy": t.counts.destroy, "replace": t.counts.replace, "forget": t.counts.forget},

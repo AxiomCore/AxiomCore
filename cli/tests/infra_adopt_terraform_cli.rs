@@ -143,7 +143,7 @@ impl World {
         }
         let o = axiom(&self.project, &a, &env);
         let v = json(&o);
-        eprintln!("adopt {args:?} → exit {:?}\n{}", o.status.code(), serde_json::to_string_pretty(&v["instances"]).unwrap_or_default());
+        eprintln!("adopt {args:?} → exit {:?}\n{}\n{}", o.status.code(), serde_json::to_string_pretty(&v["instances"]).unwrap_or_default(), v["error"]);
         (o, v)
     }
 
@@ -185,7 +185,7 @@ impl World {
 }
 
 fn outcome<'a>(v: &'a Value, resource: &str) -> &'a Value {
-    v["instances"].as_array().unwrap().iter().find(|i| i["resource"] == resource).unwrap_or_else(|| panic!("{resource}: {v}"))
+    v["instances"].as_array().unwrap_or_else(|| panic!("no per-instance report: {v}")).iter().find(|i| i["resource"] == resource).unwrap_or_else(|| panic!("{resource}: {v}"))
 }
 
 fn to(v: &Value, resource: &str) -> String {

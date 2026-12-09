@@ -460,6 +460,8 @@ pub(super) fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedR
             Some(ProviderKind::Gcp) => SbProvider::Gcp,
             // `local` resources run beside the sandbox, not in it.
             Some(ProviderKind::Local) => continue,
+            // SaaS rows call the vendor (or its fake), not the sandbox (IF17 SP-8).
+            Some(k) if super::infra_saas::vendor(k).is_some() => continue,
             other => {
                 return Err(Fail::new(
                     "AXINFRA_PROVIDER_UNBOUND",
@@ -551,6 +553,7 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
     // engine is installed or started.
     let resources = planned_resources(plan)?;
     let classes = check_classes(&resources)?;
+    super::infra_saas::check_classes(plan)?;
     let uses = |k: ProviderKind| plan.providers.iter().any(|x| x.kind == k);
     let gcp = if uses(ProviderKind::Gcp) { Some(gcp_engine(env).await?) } else { None };
     warn_unignored(p.root());

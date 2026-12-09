@@ -37,6 +37,8 @@ pub mod infra_import_grants;
 pub mod infra_local;
 pub mod infra_engine;
 pub mod infra_sandbox;
+// IF17 (SP-3, SP-8): SaaS provider credentials, bindings and liveOnly rows.
+pub mod infra_saas;
 pub mod infra_seed;
 pub mod engine_manifest;
 pub mod infra_show;

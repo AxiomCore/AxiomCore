@@ -14,6 +14,10 @@ dev-inspect-ownership = ["axiom-server/dev-inspect-ownership"]
 # until the GCP sandbox engine exists (probe P8); emulated GCP providers then
 # bind to the emulator named by AXIOM_INFRA_GCP_ENDPOINT.
 infra-gcp = ["dep:infra-gcp"]
+# IF17 (SP-4): TEST BUILDS ONLY. Lets SaaS bindings call loopback fakes named
+# by AXIOM_INFRA_SAAS_FAKE_<VENDOR> (and never a real vendor). A release build
+# with it fails (infra-saas build script); the shipped CLI never enables it.
+infra-saas-fake = ["infra-saas/fake-endpoints"]
 
 [dependencies]
 axiom-lib = { path = "../../axiom-lib" }
@@ -43,6 +47,10 @@ infra-sandbox = { path = "../../axiom-infra/crates/infra-sandbox" }
 infra-aws = { path = "../../axiom-infra/crates/infra-aws" }
 infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
 infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
+# IF17 (SP-3, SP-4): SaaS provider drivers (Stripe, GitHub, Neon, Vercel).
+infra-saas = { path = "../../axiom-infra/crates/infra-saas" }
+# Driver impls (the native-type wrapper) use the engine's async trait.
+async-trait = "0.1"
 
 # UI Core
 ratatui = "0.26"
@@ -99,6 +107,10 @@ pbkdf2 = { version = "0.11", default-features = false }
 hmac = "0.12"
 url = "2.5"
 
+[dev-dependencies]
+# IF17: the loopback vendor fakes for tests/infra_saas_cli.rs.
+infra-saas = { path = "../../axiom-infra/crates/infra-saas", features = ["fake"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.
 libc = "0.2"
@@ -107,3 +119,8 @@ libc = "0.2"
 # frames in unoptimized test code. Exercise the parser with release-like frames.
 [profile.test.package.axiom-cli]
 opt-level = 1
+
+# IF17 (SAAS-CRED): runs only in a build whose SaaS bindings call loopback fakes.
+[[test]]
+name = "infra_saas_cli"
+required-features = ["infra-saas-fake"]

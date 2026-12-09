@@ -278,27 +278,30 @@ struct Section {
     authority: bool,
 }
 
+fn s(title: &'static str, paths: &'static [&'static [&'static str]], authority: bool) -> Section {
+    Section { title, paths, authority }
+}
+
 fn sections(doc_format: &str) -> Vec<Section> {
-    let s = |title, paths, authority| Section { title, paths, authority };
     match doc_format {
         "axiom-infrastructure-plan/v1" => vec![
-            s("Resources", &[&["resources"]][..], false),
+            s("Resources", &[&["resources"]], false),
             s("Authority", &[&["workloads", "*", "binds"]], true),
             s("Outputs", &[&["outputs"]], false),
         ],
-        "axiom-infrastructure-contract/v1" => vec![s("Resources", &[&["resources"]][..], false), s("Outputs", &[&["outputs"]], false)],
+        "axiom-infrastructure-contract/v1" => vec![s("Resources", &[&["resources"]], false), s("Outputs", &[&["outputs"]], false)],
         "axiom-infrastructure-change/v1" => vec![
-            s("Resources", &[&["actions"]][..], false),
+            s("Resources", &[&["actions"]], false),
             s("Authority", &[&["authority"], &["providerGrants"], &["reachability"]], true),
             s("Risks", &[&["risks"]], false),
         ],
-        "axiom-infrastructure-outputs/v1" => vec![s("Outputs", &[&["outputs"], &["attributes"]][..], false)],
+        "axiom-infrastructure-outputs/v1" => vec![s("Outputs", &[&["outputs"], &["attributes"]], false)],
         "axiom-infrastructure-link/v1" => vec![
-            s("Resources", &[&["bindings"]][..], false),
+            s("Resources", &[&["bindings"]], false),
             s("Authority", &[&["authorityRequest", "grants"], &["cloudGrants"], &["secrets"]], true),
             s("Outputs", &[&["configuration"]], false),
         ],
-        "axiom-sandbox-fidelity/v1" => vec![s("Resources", &[&["resources"]][..], false)],
+        "axiom-sandbox-fidelity/v1" => vec![s("Resources", &[&["resources"]], false)],
         _ => Vec::new(),
     }
 }
@@ -398,7 +401,7 @@ fn field_lines(old: &Value, new: &Value) -> Vec<String> {
 /// A short description of an entry, for added and removed lines.
 fn describe(v: &Value) -> String {
     let mut bits = Vec::new();
-    for k in ["kind", "action", "change", "class", "to", "provider", "role", "grant"] {
+    for k in ["kind", "action", "change", "class", "to", "role", "grant"] {
         if let Some(x) = v.get(k).and_then(Value::as_str) {
             bits.push(format!("{k} {x}"));
         }
@@ -423,7 +426,7 @@ struct Tally {
 fn render_section(out: &mut String, sec: &Section, old: &Value, new: &Value, risks: &mut Vec<String>, tally: &mut Tally) {
     let (mut a, mut b) = (BTreeMap::new(), BTreeMap::new());
     for p in sec.paths {
-        let label = if sec.paths.len() > 1 { format!("{}: ", p.iter().filter(|s| **s != "*").last().copied().unwrap_or("")) } else { String::new() };
+        let label = if sec.paths.len() > 1 { format!("{}: ", p.iter().rev().find(|s| **s != "*").copied().unwrap_or("")) } else { String::new() };
         collect(old, p, &label, &mut a);
         collect(new, p, &label, &mut b);
     }

@@ -1,0 +1,105 @@
+project(id: "shop.backend", version: "1.0.0")
+use infrastructure Infra from "infra"
+
+model Empty {}
+model Access { apiKey: String }
+model NewTask { title: String(minLength: 1, maxLength: 120) }
+model Submission { apiKey: String task: Models.NewTask }
+model Task { id: String title: String(maxLength: 120) }
+model Problem { message: String }
+model ChargeRequest { amount: Int32 }
+model ChargeReply { status: String }
+model Checkout { apiKey: String amount: Int32 }
+failure duplicate(payload: Models.Problem, status: 409)
+
+guard signedIn(kind: GuardKind.authenticated)
+
+resource tasks(lifetime: ProviderLifetime.application) {
+  operation list(input: Models.Empty, output: List<Models.Task>, effect: EffectKind.read)
+  operation create(input: Models.NewTask, output: Models.Task, effect: EffectKind.write, errors: [Failures.duplicate])
+}
+
+storage tasks(schema: "../database/schema.acore", resource: Resources.tasks) {
+  select list(table: "app.tasks", fields: {id: "id", title: "title"}, limit: 100)
+  insert create(table: "app.tasks", values: {id: Input.title, title: Input.title},
+    fields: {id: "id", title: "title"}, constraint: "tasks_pkey",
+    failure: Failures.duplicate, message: "That task already exists")
+}
+
+secret payment(from: Infra.Secrets.paymentKey)
+resource payments(lifetime: ProviderLifetime.application, secrets: [Secrets.payment]) {
+  operation charge(input: Models.ChargeRequest, output: Models.ChargeReply, effect: EffectKind.networkCall)
+}
+outbound charge(resource: Resources.payments, operation: .charge,
+  method: OutboundMethod.post, path: "/charge", safety: OutboundSafety.unsafe,
+  attempts: 1, backoff: 50ms, timeout: 2s, maxResponseBytes: 65536,
+  circuitThreshold: 5, resetAfter: 1s)
+
+action listTasks(kind: ActionKind.query, input: Models.Access, output: List<Models.Task>) {
+  require(guard: Guards.signedIn)
+  managed {
+    let rows = await Resources.tasks.list(input: {})
+    return rows
+  }
+}
+
+action createTask(kind: ActionKind.command, input: Models.Submission, output: Models.Task) {
+  require(guard: Guards.signedIn)
+  errors(Failures.duplicate)
+  managed {
+    let task = await Resources.tasks.create(input: {title: Input.task.title})
+    return task
+  }
+}
+
+action checkout(kind: ActionKind.command, input: Models.Checkout, output: Models.ChargeReply) {
+  require(guard: Guards.signedIn)
+  managed {
+    let reply = await Resources.payments.charge(input: {amount: Input.amount})
+    return reply
+  }
+}
+
+endpoint list_tasks(method: GET, path: "/tasks") {
+  request { header("apiKey", type: String) }
+  handle(action: Actions.listTasks, input: {apiKey: Input.header.apiKey})
+  response(type: List<Models.Task>)
+}
+
+endpoint create_task(method: POST, path: "/tasks") {
+  request {
+    header("apiKey", type: String)
+    body("task", type: Models.NewTask)
+  }
+  handle(action: Actions.createTask, input: {apiKey: Input.header.apiKey, task: Input.body.task})
+  response(type: Models.Task)
+  errors(Failures.duplicate)
+}
+
+endpoint checkout(method: POST, path: "/checkout") {
+  request {
+    header("apiKey", type: String)
+    body("amount", type: Int32)
+  }
+  handle(action: Actions.checkout, input: {apiKey: Input.header.apiKey, amount: Input.body.amount})
+  response(type: Models.ChargeReply)
+}
+
+// `axiom test --sandbox` suites (IF5). The development key of the run is
+// sent as the `apikey` header. `fresh` passes only with `--isolate suite`:
+// without a reset its task already exists (409).
+testConfig(suites: [
+  TestSuite(name: "write", tags: ["smoke", "isolation"], checks: [
+    CheckDef(label: "create the fixed task", route: "create_task", body: {title: "fixed"}, expect: [StatusExpectation(value: 200)]),
+    CheckDef(label: "only the fixed task is listed", route: "list_tasks", expect: [
+      StatusExpectation(value: 200),
+      BodyQuantifierExpectation(path: "$", quantifier: "every", itemPath: "title", op: "eq", value: "fixed")
+    ])
+  ]),
+  TestSuite(name: "fresh", tags: ["isolation"], checks: [
+    CheckDef(label: "the fixed task can be created again", route: "create_task", body: {title: "fixed"}, expect: [StatusExpectation(value: 200)])
+  ]),
+  TestSuite(name: "failing", tags: ["failing"], checks: [
+    CheckDef(label: "a check that fails", route: "list_tasks", expect: [StatusExpectation(value: 418)])
+  ])
+])

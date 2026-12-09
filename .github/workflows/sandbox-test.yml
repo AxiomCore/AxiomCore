@@ -1,0 +1,81 @@
+# `axiom test --sandbox` in CI with no Docker (IF5 DC5-15).
+#
+# Builds the CLI, then runs the shop test fixture's suites against an
+# isolated sandbox: the Linux amd64 AWS emulator pinned in
+# cli/engine-manifest.json, installed under AXIOM_INFRA_ENGINE_DIR and run as
+# a local process, plus the fixture's local PostgreSQL 17 database. The run
+# resets the sandbox between suites (`--isolate suite`) and must leave no
+# process and no run folder behind.
+#
+# Runs after the owner pushes (with the engine pin workflow); written and
+# linted beforehand.
+name: Sandbox tests
+on:
+  pull_request:
+    paths: ['cli/**', '.github/workflows/sandbox-test.yml']
+  push:
+    branches: [main]
+    paths: ['cli/**', '.github/workflows/sandbox-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sandbox-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sandbox-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      NO_COLOR: '1'
+      AXIOM_TELEMETRY: '0'
+      AXIOM_NO_UPDATE_CHECK: '1'
+      # The fixture backend's outbound payment call and its secret (dummy values).
+      APP_PAYMENTS_ORIGIN: http://127.0.0.1:9
+      APP_PAYMENTS_ALLOW_LOOPBACK: 'true'
+      APP_PAYMENTS_IDEMPOTENCY_SUPPORTED: 'false'
+      APP_PAYMENT_VALUE: dummy-not-secret
+    steps:
+      - run: echo "AXIOM_INFRA_ENGINE_DIR=$RUNNER_TEMP/engines" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          path: AxiomCore
+      # The CLI builds against its sibling repositories by path (cli/Cargo.toml).
+      - name: Sibling repositories
+        env:
+          TOKEN: ${{ secrets.ENGINE_PINS_READ_TOKEN }}
+        run: |
+          for repo in acore acore-diff axiom-build axiom-cloud axiom-database axiom-extractor \
+                      axiom-infra axiom-lib axiom-mock axiom-runtime axiom-test-runner axiom-ui axiom-ui-host rod; do
+            git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/AxiomCore/${repo}.git" "$repo"
+          done
+      - name: PostgreSQL 17 server tools (the fixture's local database)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          # The local driver finds the server tools in /usr/lib/postgresql/17/bin.
+          sudo apt-get install -y --no-install-recommends postgresql-17
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the CLI
+        working-directory: AxiomCore/cli
+        run: cargo build --bin axiom-cli
+      - name: Run the fixture's suites on a sandbox
+        working-directory: AxiomCore/cli/tests/fixtures/infrastructure/shop-test/backend
+        run: |
+          axiom="$GITHUB_WORKSPACE/AxiomCore/target/debug/axiom-cli"
+          [ -x "$axiom" ] || axiom="$GITHUB_WORKSPACE/AxiomCore/cli/target/debug/axiom-cli"
+          "$axiom" test main.acore --sandbox --tag isolation --isolate suite
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          left=0
+          if pgrep -af "aws-emulator|floci"; then left=1; fi
+          if pgrep -af "postgres -D .*\.axiom/infrastructure"; then left=1; fi
+          runs="AxiomCore/cli/tests/fixtures/infrastructure/shop-test/infra/.axiom/infrastructure/sandbox/.test"
+          if [ -d "$runs" ] && [ -n "$(ls -A "$runs")" ]; then ls -la "$runs"; left=1; fi
+          exit "$left"

@@ -201,6 +201,16 @@ enum Commands {
         /// Contract variant used to resolve endpoint references
         #[arg(long)]
         variant: Option<String>,
+        /// Run against an isolated sandbox started for this run and removed after it
+        /// (a backend that imports infrastructure); exit 2 if it cannot be prepared
+        #[arg(long)]
+        sandbox: bool,
+        /// Emulated environment for --sandbox (default: the single emulated one)
+        #[arg(long = "env", requires = "sandbox")]
+        environment: Option<String>,
+        /// With --sandbox: one sandbox for the run (default), or a reset before each suite
+        #[arg(long, value_enum, requires = "sandbox")]
+        isolate: Option<commands::test_sandbox::Isolate>,
     },
     /// Validate and replay development scenarios against exact compiled artifacts
     Scenario {
@@ -3462,8 +3472,16 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
                 fail_on_warning,
             } => commands::security::handle_check(file.clone(), *json, *fail_on_warning).await,
         },
-        Commands::Test { file, tag, variant } => {
-            commands::test::handle_test(file.clone(), tag.clone(), variant.clone()).await
+        Commands::Test { file, tag, variant, sandbox, environment, isolate } => {
+            let sandbox = sandbox.then(|| commands::test_sandbox::SandboxTestArgs {
+                environment: environment.clone(),
+                isolate: isolate.unwrap_or_default(),
+            });
+            let code = commands::test::handle_test(file.clone(), tag.clone(), variant.clone(), sandbox).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Commands::Scenario { action } => commands::scenario::handle(action).await,
         Commands::Serve(input) => commands::serve::handle(input.clone()).await,

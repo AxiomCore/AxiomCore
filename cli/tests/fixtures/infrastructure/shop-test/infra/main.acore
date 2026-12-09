@@ -1,0 +1,12 @@
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+provider cloud(kind: ProviderKind.aws, default: true)
+
+bucket uploads(access: BucketAccess.private)
+
+secret paymentKey(purpose: SecretPurpose.authenticateHttp)
+
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+environment sandbox(mode: EnvironmentMode.emulated)

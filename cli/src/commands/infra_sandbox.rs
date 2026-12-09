@@ -467,7 +467,7 @@ impl Place {
 // up
 
 /// Each resource with the sandbox engine of its provider.
-fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedResource>, Fail> {
+pub(super) fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedResource>, Fail> {
     let mut out = Vec::new();
     for r in &plan.resources {
         let provider = match plan.provider(&r.provider).map(|x| x.kind) {
@@ -499,7 +499,7 @@ pub(super) fn check_classes(resources: &[PlannedResource]) -> std::result::Resul
 
 /// The region of the environment's first AWS provider that sets one, else
 /// the emulator's default.
-fn aws_region(plan: &Plan, penv: &PlanEnvironment) -> String {
+pub(super) fn aws_region(plan: &Plan, penv: &PlanEnvironment) -> String {
     let params = infra_engine::resolve::parameter_values(plan, penv);
     for prov in plan.providers.iter().filter(|p| p.kind == ProviderKind::Aws) {
         let setting = penv.providers.iter().find(|x| x.provider == prov.id).and_then(|x| x.settings.iter().find(|s| s.name == "region"));

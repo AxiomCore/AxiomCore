@@ -76,6 +76,7 @@ mod server_development;
 mod server_builder;
 mod server_workflow;
 pub mod test;
+pub mod test_sandbox;
 pub mod ui;
 pub mod watch;
 

@@ -9,17 +9,17 @@
 //! `AXIOM_INFRA_TEST_LIVE_AWS_ENDPOINT` (fixed throwaway keys; no
 //! credential is read). Each `adopt` run moves each instance one step.
 //!
-//! The curated mapping leaves `aws_sqs_queue` unpromoted (`Role::Unpromoted`,
-//! `AIN464` on `queue x(from: Terraform.aws_sqs_queue.y)`), so the project
-//! promotes the bucket only; the queue stays Terraform's and is the `AIN486`
-//! case here.
+//! The project promotes both (`aws_sqs_queue` → `queue` since INT16).
+//! Steps 4 and 5 run after the team deletes the `resource` blocks: the
+//! promoted `from:` keeps resolving from the adoption record
+//! (`.axiom/terraform/<root>/adoption.json`, written by every forward run).
 //!
 //! Not through the CLI here (engine level, ADOPT-ENG `adopt_floci`): the
-//! driver call log (no create, update or delete), `AIN485` (a promoted row's
-//! declaration follows the Terraform source, so the CLI cannot make it differ
-//! from the cloud without an out-of-band write) and the writer conflict of a
-//! native change set during A1–A4 (a native row makes a live environment
-//! `AIN112` in this build).
+//! driver call log (no create, update or delete) and the writer conflict of
+//! a native change set during A1–A4 (a native row makes a live environment
+//! `AIN112` in this build). The release runs on the bucket (OpenTofu's
+//! `aws` provider refuses Floci's `http://127.0.0.1` queue URL as an import
+//! id, ADOPT-ENG).
 //!
 //! Run under the emulator lock:
 //! `elock.py cargo.sh test --test infra_adopt_terraform_cli -- --ignored --test-threads=1`
@@ -75,7 +75,7 @@ impl World {
         let main = format!(
             "amends \"axiom-terraform:infra/aws\"\nproject(id: \"shop.infra\", version: \"0.1.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\n\
              parameter account(type: String)\nterraform(evidence: TerraformEvidence.source)\n\
-             bucket assets(from: Terraform.{BUCKET_ADDR})\n\
+             bucket assets(from: Terraform.{BUCKET_ADDR})\nqueue jobs(from: Terraform.{QUEUE_ADDR})\n\
              environment staging(mode: EnvironmentMode.live) {{\n  parameter account(value: \"000000000000\")\n  provider cloud(region: \"{REGION}\", account: Parameters.account)\n}}\n"
         );
         write(&w.project, &[("AxiomDeps.toml", MANIFEST), ("main.acore", &main)]);
@@ -161,6 +161,22 @@ impl World {
         None
     }
 
+    /// An out-of-band write (not through Terraform or Axiom): the queue's
+    /// visibility timeout.
+    async fn set_visibility(&self, seconds: u64) {
+        use infra_aws::errors::{OpKind, Service};
+        use infra_engine::target::{ownership, ProviderBinding, Target};
+        use infra_model::{Mode, ProviderKind};
+        let identity = infra_signers::aws::AwsIdentity::from_credentials(infra_signers::aws::AwsCredentials::from_static("test", "test").unwrap());
+        let driver = Arc::new(infra_aws::AwsDriver::new(identity, infra_aws::AwsDriverConfig { endpoint: Some(self.url.clone()), ..Default::default() }));
+        let binding = ProviderBinding { kind: ProviderKind::Aws, account: "000000000000".into(), region: REGION.into(), endpoint: None, driver: driver.clone() };
+        let target = Target { deadline_ms: 60_000, ..Default::default() };
+        let ctx = target.ctx(&binding, Mode::Live, ownership("shop.infra", "staging", "probe", "00000000"));
+        let api = driver.api(&ctx).unwrap();
+        let q = api.json(Service::Sqs, "GetQueueUrl", json!({"QueueName": self.queue}), OpKind::Read).await.unwrap();
+        api.json(Service::Sqs, "SetQueueAttributes", json!({"QueueUrl": q["QueueUrl"], "Attributes": {"VisibilityTimeout": seconds.to_string()}}), OpKind::Mutate).await.unwrap();
+    }
+
     /// Queue URL, ARN and creation time; bucket creation time (read through
     /// the engine's AWS client against Floci).
     async fn identities(&self) -> Value {
@@ -196,8 +212,8 @@ fn refusal(v: &Value, resource: &str) -> Option<String> {
     outcome(v, resource)["refusal"]["code"].as_str().map(str::to_owned)
 }
 
-/// C16-4 through A3 with zero changes, C16-5 (AIN486, AIN487), and the
-/// step-4 compile gap (AIN463; see the comment at the end).
+/// C16-4 (T → A1 → … → O with zero changes), C16-5 (AIN485, AIN486,
+/// AIN487, AIN495) and C16-6 from `O` (`--release`), all through the CLI.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs OpenTofu and Floci AWS"]
 async fn c16_4_to_6_adopt_through_the_cli() {
@@ -205,21 +221,35 @@ async fn c16_4_to_6_adopt_through_the_cli() {
     w.team_apply(&[]);
     let before = w.identities().await;
 
-    // C16-5: an address no promoted resource maps (the queue): AIN486.
-    let (o, v) = w.adopt(&["--address", QUEUE_ADDR]);
+    // C16-5: an address no promoted resource maps: AIN486.
+    let (o, v) = w.adopt(&["--address", "aws_s3_bucket.nothing"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert_eq!(v["error"]["code"], "AIN486", "{v}");
 
-    // Step 1: a read-only row from fresh state evidence.
+    // Step 1: read-only rows from fresh state evidence.
     let (o, v) = w.adopt(&[]);
     assert!(o.status.success(), "{}", text(&o));
-    assert_eq!(to(&v, "bucket.assets"), "A1");
+    for id in ["bucket.assets", "queue.jobs"] {
+        assert_eq!(to(&v, id), "A1", "{v}");
+        assert_eq!(w.row(id).unwrap()["writer"], "terraform");
+    }
     assert!(outcome(&v, "bucket.assets")["next"].as_str().unwrap().contains("adopt"), "{v}");
-    assert_eq!(w.row("bucket.assets").unwrap()["writer"], "terraform");
+    let record = w.project.join(".axiom/terraform/infra/aws/adoption.json");
+    assert!(record.is_file(), "the adoption record holds the blocks: {v}");
+
+    // C16-5: a non-zero diff (an out-of-band write) is AIN485, nothing moves.
+    w.set_visibility(45).await;
+    let (o, v) = w.adopt(&["--address", QUEUE_ADDR]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(refusal(&v, "queue.jobs").as_deref(), Some("AIN485"), "{v}");
+    assert!(outcome(&v, "queue.jobs")["refusal"]["message"].as_str().unwrap().contains("visibility"), "{v}");
+    assert_eq!(w.row("queue.jobs").unwrap()["adoption"]["step"], "A1");
+    w.set_visibility(30).await;
+
     // Step 2: zero change.
     let (o, v) = w.adopt(&[]);
     assert!(o.status.success(), "{}", text(&o));
-    assert_eq!(to(&v, "bucket.assets"), "A2");
+    assert_eq!((to(&v, "bucket.assets"), to(&v, "queue.jobs")), ("A2".into(), "A2".into()), "{v}");
 
     // Step 3: the review file, under .axiom/terraform/adopt/<alias>/.
     let (o, v) = w.adopt(&[]);
@@ -227,8 +257,9 @@ async fn c16_4_to_6_adopt_through_the_cli() {
     let file = PathBuf::from(v["reviewFile"].as_str().expect("review file"));
     assert!(file.starts_with(w.project.join(".axiom/terraform/adopt")), "{}", file.display());
     let review = std::fs::read_to_string(&file).unwrap();
-    assert!(review.contains("removed {\n  from = aws_s3_bucket.assets\n\n  lifecycle {\n    destroy = false\n  }\n}"), "{review}");
-    assert!(!review.contains(QUEUE_ADDR), "only the adopted address: {review}");
+    for addr in [BUCKET_ADDR, QUEUE_ADDR] {
+        assert!(review.contains(&format!("removed {{\n  from = {addr}\n\n  lifecycle {{\n    destroy = false\n  }}\n}}")), "{review}");
+    }
     assert_eq!(snapshot(&w.root).iter().filter(|(p, _)| p.extension().is_some_and(|x| x == "tf")).count(), 1, "the root itself is never written");
 
     // Step 4 before the team acts: AIN487.
@@ -236,21 +267,61 @@ async fn c16_4_to_6_adopt_through_the_cli() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(refusal(&v, "bucket.assets").as_deref(), Some("AIN487"), "{v}");
 
-    // Known gap (INT16): once the team removes the `resource` block (part 60
-    // §6.4 step 4, the review file's `removed` block in its place), the
-    // project's `from: Terraform.aws_s3_bucket.assets` names nothing and the
-    // project no longer compiles (AIN463), so `adopt` cannot run steps 4 and
-    // 5, the AIN495 refusal or `--release` through the CLI. They pass at
-    // engine level (ADOPT-ENG `adopt_floci`, windows-lane). When the compiler
-    // accepts `from:` on an address held by `removed { destroy = false }`,
-    // replace this block with the remaining steps.
-    w.write_main(false, true);
-    std::fs::write(w.root.join("adopt.tf"), &review).unwrap();
+    // C16-5: a `removed` block with `destroy = true` is AIN495 (the team
+    // has not applied it; nothing is destroyed).
+    w.write_main(false, false);
+    std::fs::write(w.root.join("adopt.tf"), review.replace("destroy = false", "destroy = true")).unwrap();
     let (o, v) = w.adopt(&[]);
-    assert_eq!(v["error"]["code"], "AIN303", "{v}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains("AIN463"), "{}", text(&o));
-    assert_eq!(w.row("bucket.assets").unwrap()["adoption"]["step"], "A3", "the row stays at A3");
-    assert_eq!(w.identities().await, before, "identity unchanged");
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(v["error"]["code"], "AIN495", "{v}");
+    assert!(v["planActions"][BUCKET_ADDR].as_array().unwrap().iter().any(|a| a == "delete"), "{v}");
+    assert_eq!(w.row("bucket.assets").unwrap()["adoption"]["step"], "A3");
+
+    // The team applies the review file with the `resource` blocks deleted;
+    // the project still compiles (the adoption record holds the blocks).
+    std::fs::write(w.root.join("adopt.tf"), &review).unwrap();
+    w.team_apply(&[]);
+    let (o, v) = w.adopt(&[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!((to(&v, "bucket.assets"), to(&v, "queue.jobs")), ("A4".into(), "A4".into()), "{v}");
+    assert!(v["planActions"].as_object().unwrap().values().all(|a| a.as_array().unwrap().iter().all(|x| x != "delete")), "{v}");
+
+    // Step 5: zero change again; Axiom writes, removal protect.
+    let (o, v) = w.adopt(&[]);
+    assert!(o.status.success(), "{}", text(&o));
+    for id in ["bucket.assets", "queue.jobs"] {
+        assert_eq!(to(&v, id), "O", "{v}");
+        let row = w.row(id).unwrap();
+        assert_eq!((row["writer"].as_str(), row["removal"].as_str()), (Some("axiom"), Some("protect")), "{row}");
+        assert!(row["adoption"].is_null(), "{row}");
+    }
+    assert!(outcome(&v, "queue.jobs")["next"].as_str().unwrap().contains("never writes"), "{v}");
+    assert_eq!(w.identities().await, before, "identity unchanged (ARN/URL, creation time)");
+    assert_eq!(w.team_plan_exit(), 0, "Terraform holds neither and plans nothing");
+
+    // C16-6 from O: release the bucket back to Terraform.
+    let (o, v) = w.adopt(&["--release", BUCKET_ADDR]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(to(&v, "bucket.assets"), "A4", "{v}");
+    let release = std::fs::read_to_string(v["reviewFile"].as_str().expect("release file")).unwrap();
+    assert!(release.contains(&format!("import {{\n  to = {BUCKET_ADDR}\n  id = \"{}\"\n}}", w.bucket)), "{release}");
+    // Before the team applies it: pending.
+    let (o, v) = w.adopt(&["--release", BUCKET_ADDR]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(v["error"]["code"], "AXINFRA_ADOPT_RELEASE_PENDING", "{v}");
+    // The team restores the block and applies the import.
+    w.write_main(true, false);
+    std::fs::write(w.root.join("adopt.tf"), review.replace(&format!("removed {{\n  from = {BUCKET_ADDR}\n\n  lifecycle {{\n    destroy = false\n  }}\n}}\n"), "")).unwrap();
+    std::fs::write(w.root.join("release.tf"), &release).unwrap();
+    w.team_apply(&[]);
+    let (o, v) = w.adopt(&["--release", BUCKET_ADDR]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(to(&v, "bucket.assets"), "T", "{v}");
+    assert!(w.row("bucket.assets").is_none(), "Axiom forgot the bucket");
+    let held = std::fs::read_to_string(&record).unwrap();
+    assert!(!held.contains(BUCKET_ADDR) && held.contains(QUEUE_ADDR), "{held}");
+    assert_eq!(w.team_plan_exit(), 0, "Terraform holds the bucket again with zero change");
+    assert_eq!(w.identities().await, before, "nothing was recreated");
     let _ = std::fs::remove_dir_all(&w.project);
 }
 

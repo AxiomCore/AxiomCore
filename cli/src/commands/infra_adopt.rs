@@ -62,6 +62,39 @@ pub async fn run(start: &Path, args: &AdoptArgs, as_json: bool) -> anyhow::Resul
     eng::emit("adopt", as_json, result)
 }
 
+/// The adoption record (`.axiom/terraform/<root>/adoption.json`): holds the
+/// `resource` block of every instance still in the window (`A1`–`A3`, while
+/// the root declares it), so the promoted `from:` keeps resolving after the
+/// team deletes the block (steps 4 and 5); drops the instances that went back
+/// to Terraform. Returns the record's path when it was written.
+fn update_record(p: &Project, root: &str, outcomes: &[infra_engine::adopt::terraform::TfInstanceOutcome]) -> Result<Option<PathBuf>, Fail> {
+    use infra_model::state::AdoptionStep as S;
+    let mut hold = Vec::new();
+    let mut release = Vec::new();
+    for o in outcomes.iter().filter(|o| !o.instance.resource.is_empty()) {
+        match o.to {
+            TfPosition::Step(S::A1 | S::A2 | S::A3) => hold.push(o.instance.address.clone()),
+            TfPosition::Terraform if o.from != TfPosition::Terraform => release.push(o.instance.address.clone()),
+            _ => {}
+        }
+    }
+    if hold.is_empty() && release.is_empty() {
+        return Ok(None);
+    }
+    let compiled = super::infra::compile_at(p.root(), None).map_err(Fail::cli)?;
+    let project = acore::infrastructure::project::parse_project(&compiled.input);
+    let updated = acore::infrastructure::terraform::update_adoption_record(&compiled.input, &project, root, &hold, &release)
+        .map_err(|m| Fail::new("AXINFRA_CHANGE_UNSUPPORTED", format!("adoption record: {m}")))?;
+    let Some((key, text)) = updated else { return Ok(None) };
+    let path = p.root().join(&key);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| Fail::cli(anyhow::anyhow!("create {}: {e}", dir.display())))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| Fail::cli(anyhow::anyhow!("write {}: {e}", path.display())))?;
+    Ok(Some(path))
+}
+
 fn position_word(p: TfPosition) -> String {
     p.to_string()
 }
@@ -123,6 +156,7 @@ async fn adopt(start: &Path, args: &AdoptArgs) -> Res {
     };
     let store = p.store()?;
     let ran = adopter.run(req, &store, &target).await?;
+    let record = update_record(&p, &root, &ran.report.outcomes)?;
     let outcomes: Vec<Value> = ran
         .report
         .outcomes
@@ -147,6 +181,7 @@ async fn adopt(start: &Path, args: &AdoptArgs) -> Res {
         "serial": ran.report.serial.0.to_string(),
         "reviewFile": ran.review_file,
         "planActions": ran.plan_actions,
+        "adoptionRecord": record.as_ref().map(|r| r.display().to_string()),
     });
     let mut human = format!("Adoption from Terraform root `{root}` in `{env}` ({op_word}):\n");
     for o in &ran.report.outcomes {

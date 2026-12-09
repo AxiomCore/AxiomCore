@@ -171,13 +171,12 @@ fn c16_7_emitted_files_apply_on_floci() {
     for ty in ["aws_s3_bucket", "aws_kms_key", "aws_secretsmanager_secret", "aws_sqs_queue", "aws_sns_topic", "aws_sns_topic_subscription"] {
         assert!(by_type.contains_key(ty), "{ty} read back: {r}");
     }
-    // The kinds with a curated AWS mapping map back to the same kinds …
-    for (ty, kind) in [("aws_s3_bucket", "bucket"), ("aws_kms_key", "encryptionKey"), ("aws_secretsmanager_secret", "secret")] {
+    // Every kind with a curated AWS mapping maps back to the same kind (the
+    // queue and topic since INT16; a queue with a dead-letter redrive is
+    // `blocked` on `redrive_policy`, still typed `queue`).
+    for (ty, kind) in [("aws_s3_bucket", "bucket"), ("aws_kms_key", "encryptionKey"), ("aws_secretsmanager_secret", "secret"), ("aws_sqs_queue", "queue"), ("aws_sns_topic", "topic")] {
         assert_eq!(by_type[ty].1.as_deref(), Some(kind), "{ty}: {r}");
+        assert_ne!(by_type[ty].0, "unpromoted", "{ty}: {r}");
     }
-    // … while the curated mapping leaves the AWS queue and topic unpromoted
-    // (mapping.rs `Role::Unpromoted`; recorded as a gap in the report).
-    assert_eq!(by_type["aws_sqs_queue"].0, "unpromoted");
-    assert_eq!(by_type["aws_sns_topic"].0, "unpromoted");
     let _ = std::fs::remove_dir_all(&dir);
 }

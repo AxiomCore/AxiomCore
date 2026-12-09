@@ -53,8 +53,6 @@ The compiler accepts `external` for the nine managed kinds: `bucket`,
 `subscription`, `collection`, `secret` and `encryptionKey` today; an external
 `cache` or `sqlDatabase` is refused when the environment is planned.
 
-{/* TODO-CLILIVE: verify */}
-
 The identifier can be:
 
 | Provider | Accepted identifiers |
@@ -78,8 +76,6 @@ When an external resource does not exist, every declared resource that
 depends on it is refused with `AXINFRA_EXTERNAL_MISSING`, and nothing is
 planned or applied for them. Axiom never creates an external resource: create
 it, or fix the identifier, first.
-
-{/* TODO-CLILIVE: verify */}
 
 ```text title="Output: axiom infra plan --env staging"
 axiom infra: AXINFRA_EXTERNAL_MISSING: workload.api depends on external bucket.legacy, and `arn:aws:s3:::acme-legacy-staging` was not found; Axiom never creates an external resource. Create it (or fix the id) first. Nothing was planned or applied
@@ -136,8 +132,6 @@ deletion protection in the console.
 | `axiom infra plan` | Compares the project with **state**, not with the cloud. It does not see the manual change, and the resource stays `noop`. |
 | `axiom infra plan --refresh` | Reads every resource from the cloud first, so the change set includes an `update` that **converges** the resource back to the declaration, such as turning deletion protection back on. |
 
-{/* TODO-CLILIVE: verify */}
-
 ```bash title="Terminal: infra/"
 axiom infra drift --env production
 axiom infra plan --env production --refresh --out change.json
@@ -151,25 +145,26 @@ like any other; see [Approvals](/infrastructure/approvals).
 `axiom infra adopt` brings a resource that already exists in the cloud under
 the project's management, instead of creating a new one.
 
-{/* TODO-CLILIVE: verify */}
-
 ```text title="Usage"
-axiom infra adopt --env <NAME> <RESOURCE>=<IDENTIFIER> [--allow-unowned]
+axiom infra adopt [--env <NAME>] <RESOURCE>=<IDENTIFIER>... [--allow-unowned] [--out <FILE>]
 ```
 
 ```bash title="Terminal: infra/"
-axiom infra adopt --env production bucket.uploads=acme-shop-uploads
+axiom infra adopt --env production bucket.uploads=acme-shop-uploads --out adopt.json
+axiom infra apply --env production --plan adopt.json
 ```
 
 | Rule | Result |
 | --- | --- |
-| The existing resource must match the declaration exactly: every declared property already has the declared value. | Otherwise the adoption is refused; change the declaration or the resource first. |
-| A resource that carries no Axiom ownership tags (made by hand or another tool) | Refused with `AXINFRA_ADOPT_UNOWNED` unless you pass `--allow-unowned`. |
-| A resource another project or tool owns | Refused with `AXINFRA_ADOPT_WRITER_CONFLICT`. |
+| Nothing exists at the identifier. | Refused with `AXINFRA_ADOPT_ABSENT`. |
+| The existing resource must match the declaration exactly: every declared property already has the declared value. | Otherwise refused with `AXINFRA_ADOPT_MISMATCH`, which names the properties that differ; change the declaration or the resource first. |
+| A resource that carries no Axiom ownership tags (made by hand or another tool), or the tags of another Axiom project or environment | Refused with `AXINFRA_ADOPT_UNOWNED`, naming the owner, unless you pass `--allow-unowned`. |
+| A resource this project only reads: `external`, from an imported project, or a Terraform resource in reference mode | Refused with `AXINFRA_ADOPT_WRITER_CONFLICT`. |
 
-The adoption appears in the change set as an `adopt` action. It is reviewed,
-approved in a protected environment, and applied like any other change.
-`apply` never adopts a resource on its own.
+`adopt` applies nothing. The adoption appears in the change set as an `adopt`
+action; save it with `--out`, and it is reviewed, approved in a protected
+environment, and applied with `apply --plan` like any other change. `apply`
+never adopts a resource on its own.
 
 ## Related
 

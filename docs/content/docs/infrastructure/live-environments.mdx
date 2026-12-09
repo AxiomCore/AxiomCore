@@ -38,10 +38,8 @@ flowchart LR
 | `axiom infra link`, `axiom server deployment` | Yes. A live link reads the outputs of the last live apply. |
 | `axiom infra sandbox`, `axiom infra watch`, `axiom test --sandbox`, `axiom run` | No. These run only against an emulated environment and refuse a live one with `AIN231`. Running a backend on your machine against a live account is not supported. |
 
-{/* TODO-CLILIVE: verify */}
-
 ```text title="Output: axiom infra sandbox up --env production"
-axiom infra: AIN231: `sandbox up` runs only against an emulated environment; `production` is live
+axiom infra: AIN231: `production` is a live environment; this command runs only against an emulated environment (running a backend locally against a live account is not supported)
 ```
 
 ## Declare a live environment
@@ -100,8 +98,6 @@ A per-provider profile lets two AWS providers in one project use two accounts.
 
 To use IAM Identity Center, sign in first and select the profile:
 
-{/* TODO-CLILIVE: verify */}
-
 ```bash title="Terminal: infra/"
 aws sso login --profile shop-staging
 AXIOM_INFRA_CLOUD_PROFILE=shop-staging axiom infra plan --env staging
@@ -131,8 +127,6 @@ A credential file can be any of these types:
 When your login has expired, the command fails with `AXINFRA_CREDENTIALS` and
 says to run `gcloud auth application-default login` again.
 
-{/* TODO-CLILIVE: verify */}
-
 ```bash title="Terminal: infra/"
 gcloud auth application-default login \
   --impersonate-service-account=deployer@shop-staging-41.iam.gserviceaccount.com
@@ -159,15 +153,18 @@ A failed check stops the command with `AXINFRA_ACCOUNT_MISMATCH` (exit status
 1). Nothing has been read from state or changed. This catches the most common
 live accident: running a command with the wrong profile selected.
 
-{/* TODO-CLILIVE: verify */}
-
 ```text title="Output: axiom infra plan --env production, with the staging profile selected"
 axiom infra: AXINFRA_ACCOUNT_MISMATCH: provider cloud: the credential is for AWS account 210987654321, but `production` declares account 123456789012
 ```
 
-A live environment always uses the provider's public endpoints. Endpoint
-overrides, such as `AWS_ENDPOINT_URL`, are not applied in a live environment,
-so a stray variable cannot send live writes somewhere else.
+A live environment always uses the provider's public endpoints. When an
+endpoint override is set, such as `AWS_ENDPOINT_URL` (or any
+`AWS_ENDPOINT_URL_<SERVICE>`), `CLOUDSDK_API_ENDPOINT_OVERRIDES_<API>`, `AXIOM_INFRA_GCP_ENDPOINT`, or an
+emulator host variable like `STORAGE_EMULATOR_HOST`, a live command refuses to
+run with `AXINFRA_ENDPOINT_OVERRIDE` before it reads any credential, so a
+stray variable cannot send live writes somewhere else. Unset the variable and
+run the command again. Endpoint overrides work only for emulated environments,
+and only on loopback.
 
 ## CI with GitHub OIDC
 
@@ -181,8 +178,6 @@ kept in memory only, so the job needs `permissions: id-token: write`.
 | `aws` | Create an IAM role that trusts `token.actions.githubusercontent.com` for your repository, and set `AXIOM_INFRA_<PROVIDER>_ROLE_ARN` to its ARN. Axiom calls `AssumeRoleWithWebIdentity`. Setting the variable outside such a job is an error, never a fallback to another source. |
 | `gcp` | Configure workload identity federation for GitHub and commit its `external_account` configuration file (it holds no secret). Point `GOOGLE_APPLICATION_CREDENTIALS` at it. |
 | Axiom Cloud state store | The job exchanges its OIDC token with Axiom Cloud for a short-lived token. See [State stores](/infrastructure/state-stores#axiom-cloud). |
-
-{/* TODO-CLILIVE: verify */}
 
 ```yaml title=".github/workflows/infra.yml (excerpt)"
 jobs:

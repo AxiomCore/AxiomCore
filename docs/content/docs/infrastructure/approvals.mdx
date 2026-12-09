@@ -46,8 +46,6 @@ replaced, in any environment, whatever is approved. See
 
 ### 1. Save the change set
 
-{/* TODO-CLILIVE: verify */}
-
 ```bash title="Terminal: infra/"
 axiom infra plan --env production --out change.json
 ```
@@ -63,10 +61,9 @@ commands.
 
 ### 2. Approve it
 
-{/* TODO-CLILIVE: verify */}
-
 ```text title="Usage"
-axiom infra approve --env <NAME> <FILE | SHA256> [--key <PATH>]
+axiom infra approve --env <NAME> <FILE> [--key <PATH>] [--expires-in-hours <1-72>] [--note <TEXT>]
+axiom infra approve --env <NAME> <FILE | SHA256> --revoke [--key <PATH>]
 ```
 
 `approve` prints the change set and its authority section, then asks the
@@ -75,14 +72,14 @@ change set's digest to the environment's state store:
 
 | State store | Approval record |
 | --- | --- |
-| Axiom Cloud | Stored by Axiom Cloud for the approver's account. The Axiom Cloud state service is not deployed yet; see [State stores](/infrastructure/state-stores#axiom-cloud). |
+| Axiom Cloud | Recorded by Axiom Cloud for the approver's signed-in account, at `axiom-cloud://<project>/<env>/approvals/<id>`. No key is used, and `--key` is refused. The Axiom Cloud state service is not deployed yet; see [State stores](/infrastructure/state-stores#axiom-cloud). |
 | Bucket | A file `approvals/<changeSha256>.json` beside the state, signed with the approver's Ed25519 private key, given with `--key`. Axiom never stores the private key. |
 
-Only a person can approve: `approve` refuses a CI run.
+Only a person can approve: `approve` refuses a CI run. An approval is valid for
+`--expires-in-hours` (1 to 72, default 24). `--revoke` withdraws an earlier
+approval of the same change set.
 
 ### 3. Apply exactly that file
-
-{/* TODO-CLILIVE: verify */}
 
 ```bash title="Terminal: infra/"
 axiom infra apply --env production --plan change.json

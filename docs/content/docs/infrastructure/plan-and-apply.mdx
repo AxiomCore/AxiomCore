@@ -395,11 +395,17 @@ shop.infra (plan 42220f3993fc):
   sandbox      emulated  serial 13, 6 row(s) (6 ready); up to date with the plan; sandbox running
 ```
 
-For a live environment, `status` reads the environment's state store, which
-needs your credentials. `axiom infra state status` also shows the store and
-its lock holder; see [State stores](/infrastructure/state-stores#axiom-infra-state).
+For a live environment, `status` reads no credential and does not contact the
+cloud. It shows whether the environment is protected, its configured state
+store and whether outputs were written, and suggests `axiom infra plan --env
+<name>` to read the state. With `--json`, a live entry has `protected`,
+`store` (`kind`, `location`) and `outputs`, and `state` is `null`.
+`axiom infra state status` reads the store itself, with your credentials, and
+also shows its lock holder; see [State stores](/infrastructure/state-stores#axiom-infra-state).
 
-{/* TODO-CLILIVE: verify */}
+```text title="Output: axiom infra status --env production"
+  production   live, protected  bucket store acme-shop-state/shop/; outputs written; run `axiom infra plan --env production` to read its state
+```
 
 For an emulated environment, the line says whether the project changed since
 the last apply (`the plan changed since the last apply`) or an apply was

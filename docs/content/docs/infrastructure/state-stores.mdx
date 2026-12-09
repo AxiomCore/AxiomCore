@@ -107,8 +107,6 @@ settings or set its lifecycle rules.
 On S3, a lifecycle rule cannot match an object suffix. Keep the newest old
 versions of every object, so the state keeps its history, and expire the rest:
 
-{/* TODO-CLILIVE: verify */}
-
 ```json title="s3-lifecycle.json (for aws s3api put-bucket-lifecycle-configuration)"
 {
   "Rules": [
@@ -129,8 +127,6 @@ versions of every object, so the state keeps its history, and expire the rest:
 On Cloud Storage, a rule can match the `.lock` suffix, so lock versions can
 go sooner without touching state history:
 
-{/* TODO-CLILIVE: verify */}
-
 ```json title="gcs-lifecycle.json (for gcloud storage buckets update --lifecycle-file)"
 {
   "rule": [
@@ -143,8 +139,6 @@ go sooner without touching state history:
 ```
 
 The deployer identity that runs `plan` and `apply` needs these permissions:
-
-{/* TODO-CLILIVE: verify */}
 
 | Cloud | On the bucket and prefix | On the key |
 | --- | --- | --- |
@@ -187,16 +181,24 @@ a commit to a protected environment without a live approval for its change
 set is refused by the service, not only by the CLI.
 
 <StatusNote status="coming-soon" title="Axiom Cloud state service: coming soon">
-The Axiom Cloud state service is not deployed yet. Until it is, a live
-environment that uses `axiomCloud` cannot be planned or applied. Give each
-live environment a bucket store.
+The CLI supports the Axiom Cloud store, but the Axiom Cloud state service is
+not deployed yet. Until it is, a live environment that uses `axiomCloud`
+cannot be planned or applied. Give each live environment a bucket store.
 </StatusNote>
 
-A developer reaches the Axiom Cloud store with their `axiom login` session. A
-GitHub Actions job exchanges its OIDC token for a short-lived Axiom Cloud
-token; no long-lived deploy token is stored. A CI identity can read state,
-take and release the lock and commit, but cannot break a lock or approve a
-change set.
+A developer reaches the Axiom Cloud store with their `axiom login` session,
+for the project linked to the directory (`axiom project link`) or the project
+slug in `AXIOM_CLOUD_PROJECT`. A GitHub Actions job exchanges its OIDC token
+for a short-lived Axiom Cloud token; no long-lived deploy token is stored.
+The job sets `AXIOM_CLOUD_PROJECT` to the project slug and
+`AXIOM_CLOUD_OIDC_AUDIENCE` to the audience of the project's CI trust policy,
+and needs `permissions: id-token: write`. A run that uses this token is a CI
+run. A CI identity can read state, take and release the lock and commit, but
+cannot break a lock or approve a change set.
+
+With the Axiom Cloud store, `axiom infra approve` records the approval in the
+service under your own session, so it takes no `--key`. See
+[Approvals](/infrastructure/approvals).
 
 ## Locking
 
@@ -214,18 +216,14 @@ A lock held by another host is never broken automatically, however old it
 is. The command fails with `AXINFRA_STATE_LOCKED`, names the holder, and
 prints the unlock command:
 
-{/* TODO-CLILIVE: verify */}
-
 ```text title="Output: axiom infra apply --env production"
-axiom infra: AXINFRA_STATE_LOCKED: state writer lock for production is held by ci@runner-7 (apply, pid 2211, last heartbeat 14 min ago); if that run is gone, break the lock with `axiom infra state unlock --env production --lock 6f0c2a1e`
+axiom infra: AXINFRA_STATE_LOCKED: state writer lock for production is held by ci (apply, host runner-7, pid 2211); last heartbeat 840 s ago (stale). If that run is gone, a person can break the lock with `axiom infra state unlock --env production --lock 6f0c2a1e`
 ```
 
 If a running apply loses its lock, because someone broke it, the apply stops
 before its next commit and writes nothing more.
 
 ## axiom infra state
-
-{/* TODO-CLILIVE: verify */}
 
 ```text title="Usage"
 axiom infra state status --env <NAME>
@@ -235,7 +233,7 @@ axiom infra state pull --env <NAME>
 
 | Command | Does |
 | --- | --- |
-| `state status` | Shows the store (kind and location, never a key), the current serial, whether versioning is on for a bucket store, and the lock holder, if any. |
+| `state status` | Shows the store (kind and location, never a key), the current serial, lineage and row count, the lock holder (and the `unlock` command), if any, and for a bucket or Axiom Cloud store the number of state versions it keeps. |
 | `state unlock` | Breaks the lock with the given id. It prints the holder and asks you to confirm. It runs only in an interactive run, never in CI. On Axiom Cloud, only a project owner or admin can break a lock, and the break is audited. If the lock changed since you looked (another heartbeat or a new holder), nothing is broken. |
 | `state pull` | Prints the decrypted state document on stdout, for support and inspection. It never prints a sealed value. |
 

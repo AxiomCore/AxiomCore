@@ -1,0 +1,23 @@
+amends "axiom-terraform:tf"
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+provider cloud(kind: ProviderKind.aws, default: true)
+parameter account(type: String)
+
+terraform(evidence: TerraformEvidence.source)
+
+// Promoted from the team's Terraform root (reference mode).
+bucket uploads(from: Terraform.aws_s3_bucket.uploads)
+
+secret paymentKey(purpose: SecretPurpose.authenticateHttp)
+
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+// Live: the promoted bucket is read, never written (Terraform owns it).
+environment production(mode: EnvironmentMode.live) {
+  parameter account(value: "123456789012")
+  provider cloud(region: "eu-west-1", account: Parameters.account)
+}

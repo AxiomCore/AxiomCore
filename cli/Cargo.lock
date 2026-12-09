@@ -2821,6 +2821,7 @@ dependencies = [
 name = "infra-state"
 version = "0.0.1"
 dependencies = [
+ "axiom-cloud",
  "base64 0.22.1",
  "http 1.4.0",
  "infra-engine",

@@ -143,6 +143,18 @@ impl Shop {
         Shop::new(&infra, &backend)
     }
 
+    /// The bucket variant plus a cache bound to the backend: the cloud
+    /// cache families have no core in this server yet.
+    fn cache_variant() -> Shop {
+        let bucket = Shop::bucket_variant();
+        let infra = std::fs::read_to_string(bucket.infra().join("main.acore")).unwrap();
+        let backend = std::fs::read_to_string(bucket.backend().join("main.acore")).unwrap();
+        let infra = format!("{infra}\ncache hot(memory: 1Gi)\n");
+        let at = backend.find("resource orders(").unwrap();
+        let backend = format!("{}resource hot(from: Infra.Caches.hot)\n{}", &backend[..at], &backend[at..]);
+        Shop::new(&infra, &backend)
+    }
+
     fn link(&self, args: &[&str]) -> Output {
         let mut all = vec!["infra", "link"];
         all.extend_from_slice(args);
@@ -588,8 +600,12 @@ fn b9_server_deployment_without_infrastructure_keeps_the_hand_written_path() {
 // ------------------------------------------------------------ axiom run
 
 #[test]
-fn b10_run_refuses_a_bucket_the_development_host_cannot_serve_before_start() {
-    let shop = Shop::bucket_variant();
+fn b10_run_refuses_a_cache_the_development_host_cannot_serve_before_start() {
+    // The bucket and the queue have cores in the development host now
+    // (no AIN362 for them). A bound cache has none, and the sandbox cannot
+    // realise one either: `axiom run` refuses it before start, naming only
+    // the cache. (AIN362 itself: `development_host_tests` in infra_link.rs.)
+    let shop = Shop::cache_variant();
     // DATABASE_URL points nowhere: the refusal must come before any database work.
     let out = axiom(
         &shop.backend(),
@@ -598,8 +614,9 @@ fn b10_run_refuses_a_bucket_the_development_host_cannot_serve_before_start() {
     );
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("AIN362"), "{}", text(&out));
-    assert!(err.contains("files") && err.contains("awsS3"), "{}", text(&out));
+    assert!(err.contains("cache.hot"), "{}", text(&out));
+    assert!(err.contains("AXINFRA_SANDBOX_CLASS") || err.contains("AIN362"), "{}", text(&out));
+    assert!(!err.contains("awsS3") && !err.contains("awsSqs"), "{}", text(&out));
     assert!(!err.contains("invalid.invalid"), "{}", text(&out));
     assert!(tree(&shop.generated()).is_empty());
 }
@@ -727,10 +744,10 @@ fn b12_frontend_build_env_reaches_the_wiring() {
 
 // --------------------------------- axiom run --env keeps database flags
 
-fn shop_db() -> Shop {
+fn shop_db(fixture: &str) -> Shop {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/infrastructure/shop-db");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/infrastructure").join(fixture);
     for project in ["infra", "backend", "database"] {
         std::fs::create_dir_all(root.join(project)).unwrap();
         for entry in std::fs::read_dir(source.join(project)).unwrap() {
@@ -743,36 +760,42 @@ fn shop_db() -> Shop {
 
 #[test]
 fn run_env_passes_database_flags_to_the_development_database() {
-    let shop = shop_db();
+    // Only a sqlDatabase (on aws, realised by the local driver): `axiom run`
+    // needs no emulator. Since IF4 it applies the environment first, so
+    // without flags the storage would use the environment's local server;
+    // explicit database flags still win.
+    let shop = shop_db("shop-db-local");
     assert!(axiom(&shop.infra(), &["build", "main.acore"], &[]).status.success());
-    let app = [
-        ("APP_PAYMENTS_ORIGIN", "http://127.0.0.1:9"),
-        ("APP_PAYMENTS_ALLOW_LOOPBACK", "true"),
-        ("APP_PAYMENTS_IDEMPOTENCY_SUPPORTED", "false"),
-        ("APP_PAYMENT_VALUE", "not-a-secret"),
-        ("PGPASSWORD", "not-a-secret"),
-    ];
-    let run = |extra: &[&str]| {
-        let mut args = vec!["run", "main.acore", "--env", "sandbox", "--port", "1"];
-        args.extend_from_slice(extra);
-        axiom(&shop.backend(), &args, &app)
-    };
-    // Without --database-url (and no DATABASE_URL) there is no database.
-    let without = run(&["--non-interactive"]);
-    assert!(!without.status.success(), "{}", text(&without));
-    assert!(String::from_utf8_lossy(&without.stderr).contains("supply --database-url"), "{}", text(&without));
-    // --database-url and the policy flags reach the development database:
-    // the run now fails connecting to the named (closed) port.
-    let with = run(&[
-        "--database-url",
-        "postgres://nobody@127.0.0.1:9/none",
-        "--non-interactive",
-        "--allow-security-changes",
-        "--allow-data-dependent",
-    ]);
+    let with = axiom(
+        &shop.backend(),
+        &[
+            "run",
+            "main.acore",
+            "--env",
+            "sandbox",
+            "--port",
+            "1",
+            "--database-url",
+            "postgres://nobody@127.0.0.1:9/none",
+            "--non-interactive",
+            "--allow-security-changes",
+            "--allow-data-dependent",
+        ],
+        &[("PGPASSWORD", "not-a-secret")],
+    );
+    // Whatever happens, no local server is left behind.
+    let down = axiom(&shop.infra(), &["infra", "sandbox", "down", "--env", "sandbox"], &[]);
+    assert!(down.status.success(), "{}", text(&down));
     assert!(!with.status.success(), "{}", text(&with));
     let err = String::from_utf8_lossy(&with.stderr);
-    assert!(err.contains("PostgreSQL connection failed") && !err.contains("supply --database-url"), "{}", text(&with));
+    // --database-url and the policy flags reach the development database:
+    // the run fails connecting to the named (closed) port. On a machine
+    // without PostgreSQL 17 the local driver refuses first.
+    assert!(
+        (err.contains("PostgreSQL connection failed") && !err.contains("supply --database-url")) || err.contains("LocalPostgresUnavailable"),
+        "{}",
+        text(&with)
+    );
     // The connection URL (which may hold a password) is never printed.
     assert!(!err.contains("nobody@"), "{}", text(&with));
 }

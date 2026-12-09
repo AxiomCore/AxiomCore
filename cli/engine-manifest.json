@@ -1,0 +1,318 @@
+{
+  "engines": [
+    {
+      "configProfile": "aws-emulator-config/v1",
+      "id": "aws-emulator",
+      "license": {
+        "noticeFile": "LICENSE",
+        "spdx": "MIT"
+      },
+      "minCli": "0.160.0",
+      "platforms": [
+        {
+          "executable": {
+            "name": "aws-emulator",
+            "sha256": "9abba32b4a64c89866303e15667e1608bf2d99c0ddecb9c7fa43cb68b10df278",
+            "size": "345269184"
+          },
+          "platform": "darwin-amd64",
+          "provenance": "upstream",
+          "runtime": "native",
+          "signature": {
+            "bundleSha256": "23043b6a0a7c839475824261ab90c392b1db29aa6367fc08e5921620ce0f1988",
+            "bundleUrl": "https://github.com/floci-io/floci/releases/download/2.6.0/floci-aws-darwin-amd64.sigstore.json",
+            "ciVerified": null,
+            "identity": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "subjectRegexp": "^https://github\\.com/floci-io/floci/\\.github/workflows/release\\.yml@"
+            },
+            "kind": "sigstoreBundle",
+            "signs": "executable"
+          },
+          "sources": [
+            {
+              "encoding": "identity",
+              "kind": "upstream",
+              "sha256": "9abba32b4a64c89866303e15667e1608bf2d99c0ddecb9c7fa43cb68b10df278",
+              "size": "345269184",
+              "url": "https://github.com/floci-io/floci/releases/download/2.6.0/floci-aws-darwin-amd64"
+            }
+          ]
+        },
+        {
+          "platform": "darwin-arm64",
+          "translate": {
+            "from": "darwin-amd64",
+            "via": "rosetta2"
+          }
+        },
+        {
+          "executable": {
+            "name": "aws-emulator",
+            "sha256": "73f3dbc59ce5e9f20adf1661cf54efb0ae5cb942b6012343ba9178b4b8baf0e4",
+            "size": "346163536"
+          },
+          "platform": "linux-amd64",
+          "provenance": "upstream",
+          "runtime": "native",
+          "signature": {
+            "bundleSha256": "3872974d0e484e52a795fd18547f240110c4b3670384a5032644b014e3b02de5",
+            "bundleUrl": "https://github.com/floci-io/floci/releases/download/2.6.0/floci-aws-linux-amd64.sigstore.json",
+            "ciVerified": null,
+            "identity": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "subjectRegexp": "^https://github\\.com/floci-io/floci/\\.github/workflows/release\\.yml@"
+            },
+            "kind": "sigstoreBundle",
+            "signs": "executable"
+          },
+          "sources": [
+            {
+              "encoding": "identity",
+              "kind": "upstream",
+              "sha256": "73f3dbc59ce5e9f20adf1661cf54efb0ae5cb942b6012343ba9178b4b8baf0e4",
+              "size": "346163536",
+              "url": "https://github.com/floci-io/floci/releases/download/2.6.0/floci-aws-linux-amd64"
+            }
+          ]
+        },
+        {
+          "executable": {
+            "name": "aws-emulator",
+            "sha256": "82ffb2efa402c0fa3fd2e3c8bc9c34f62ad1fd70a5735cfa100ecb49dc289ec4",
+            "size": "336660664"
+          },
+          "platform": "linux-arm64",
+          "provenance": "upstream",
+          "runtime": "native",
+          "signature": {
+            "bundleSha256": "6475f56d729a2cf6327d61a3b923766d2314de17a43aa3aafce01495a0b46a7a",
+            "bundleUrl": "https://github.com/floci-io/floci/releases/download/2.6.0/floci-aws-linux-arm64.sigstore.json",
+            "ciVerified": null,
+            "identity": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "subjectRegexp": "^https://github\\.com/floci-io/floci/\\.github/workflows/release\\.yml@"
+            },
+            "kind": "sigstoreBundle",
+            "signs": "executable"
+          },
+          "sources": [
+            {
+              "encoding": "identity",
+              "kind": "upstream",
+              "sha256": "82ffb2efa402c0fa3fd2e3c8bc9c34f62ad1fd70a5735cfa100ecb49dc289ec4",
+              "size": "336660664",
+              "url": "https://github.com/floci-io/floci/releases/download/2.6.0/floci-aws-linux-arm64"
+            }
+          ]
+        }
+      ],
+      "provider": "aws",
+      "upstream": {
+        "project": "floci-io/floci",
+        "releaseUrl": "https://github.com/floci-io/floci/releases/tag/2.6.0",
+        "tag": "2.6.0"
+      },
+      "version": "2.6.0"
+    },
+    {
+      "configProfile": "gcp-emulator-config/v1",
+      "id": "gcp-emulator",
+      "license": {
+        "noticeFile": "LICENSE",
+        "spdx": "MIT"
+      },
+      "minCli": "0.160.0",
+      "platforms": [
+        {
+          "platform": "darwin-amd64",
+          "unavailable": {
+            "reason": "No macOS build of the GCP emulator exists yet; a JVM bundle for x86_64 is planned (part 70 \u00a71.3)."
+          }
+        },
+        {
+          "platform": "darwin-arm64",
+          "unavailable": {
+            "reason": "No macOS build of the GCP emulator exists yet; the CI native or JVM build waits on probe P8 (part 70 \u00a71.3)."
+          }
+        },
+        {
+          "platform": "linux-amd64",
+          "unavailable": {
+            "reason": "The CI extraction of the native binary from the pinned floci/floci-gcp image waits on probe P8 (part 70 \u00a71.3)."
+          }
+        },
+        {
+          "platform": "linux-arm64",
+          "unavailable": {
+            "reason": "The CI extraction of the native binary from the pinned floci/floci-gcp image waits on probe P8 (part 70 \u00a71.3)."
+          }
+        }
+      ],
+      "provider": "gcp",
+      "upstream": {
+        "project": "floci-io/floci-gcp",
+        "releaseUrl": "https://github.com/floci-io/floci-gcp/releases/tag/0.14.0",
+        "tag": "0.14.0"
+      },
+      "version": "0.14.0"
+    },
+    {
+      "id": "opentofu",
+      "license": {
+        "noticeFile": "LICENSE",
+        "spdx": "MPL-2.0"
+      },
+      "minCli": "0.160.0",
+      "platforms": [
+        {
+          "executable": {
+            "name": "tofu",
+            "sha256": "d8525228c6efac04c30053258b02ec94857a3f9a009ac120f33bf4c53486d0c6",
+            "size": "117015936"
+          },
+          "platform": "darwin-amd64",
+          "provenance": "upstream",
+          "runtime": "native",
+          "signature": {
+            "certificateSha256": "6c27dca1a5ac03853f4ca285bc9930360bd002f0b3d03a5e5b67486d6a582da2",
+            "certificateUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.pem",
+            "ciVerified": null,
+            "identity": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "subjectRegexp": "^https://github\\.com/opentofu/opentofu/\\.github/workflows/release\\.yml@"
+            },
+            "kind": "sigstoreBundleOnSums",
+            "signatureSha256": "67a9d014eeb4004dc94bf1c395857ee984fc956554708f213e94fc25f182243d",
+            "signatureUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.sig",
+            "signs": "sums",
+            "sumsSha256": "c111f1402c4a0184b8a79976822026f2674a56bc55d6f6dc4242beddc414e024",
+            "sumsUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS"
+          },
+          "sources": [
+            {
+              "encoding": "tar.gz",
+              "entry": "tofu",
+              "kind": "upstream",
+              "sha256": "d0710fc9792e7a5ff5b4d5e04a60c509c0bcb36cb85dbcb7c762e63a8c64597b",
+              "size": "35954488",
+              "url": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_darwin_amd64.tar.gz"
+            }
+          ]
+        },
+        {
+          "executable": {
+            "name": "tofu",
+            "sha256": "aaea92876533f7bcf5055047fe179de4bcd58e4ec75e5dbb4a79da514a9b596f",
+            "size": "108006082"
+          },
+          "platform": "darwin-arm64",
+          "provenance": "upstream",
+          "runtime": "native",
+          "signature": {
+            "certificateSha256": "6c27dca1a5ac03853f4ca285bc9930360bd002f0b3d03a5e5b67486d6a582da2",
+            "certificateUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.pem",
+            "ciVerified": null,
+            "identity": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "subjectRegexp": "^https://github\\.com/opentofu/opentofu/\\.github/workflows/release\\.yml@"
+            },
+            "kind": "sigstoreBundleOnSums",
+            "signatureSha256": "67a9d014eeb4004dc94bf1c395857ee984fc956554708f213e94fc25f182243d",
+            "signatureUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.sig",
+            "signs": "sums",
+            "sumsSha256": "c111f1402c4a0184b8a79976822026f2674a56bc55d6f6dc4242beddc414e024",
+            "sumsUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS"
+          },
+          "sources": [
+            {
+              "encoding": "tar.gz",
+              "entry": "tofu",
+              "kind": "upstream",
+              "sha256": "c8ee182ccaef2385133724d5267143aa209908f959abfa90be327348f21d9c4e",
+              "size": "32955654",
+              "url": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_darwin_arm64.tar.gz"
+            }
+          ]
+        },
+        {
+          "executable": {
+            "name": "tofu",
+            "sha256": "932936976b1de05f122dd3ead932364280a1078d0cc960345646d3656c9251a6",
+            "size": "114192544"
+          },
+          "platform": "linux-amd64",
+          "provenance": "upstream",
+          "runtime": "native",
+          "signature": {
+            "certificateSha256": "6c27dca1a5ac03853f4ca285bc9930360bd002f0b3d03a5e5b67486d6a582da2",
+            "certificateUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.pem",
+            "ciVerified": null,
+            "identity": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "subjectRegexp": "^https://github\\.com/opentofu/opentofu/\\.github/workflows/release\\.yml@"
+            },
+            "kind": "sigstoreBundleOnSums",
+            "signatureSha256": "67a9d014eeb4004dc94bf1c395857ee984fc956554708f213e94fc25f182243d",
+            "signatureUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.sig",
+            "signs": "sums",
+            "sumsSha256": "c111f1402c4a0184b8a79976822026f2674a56bc55d6f6dc4242beddc414e024",
+            "sumsUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS"
+          },
+          "sources": [
+            {
+              "encoding": "tar.gz",
+              "entry": "tofu",
+              "kind": "upstream",
+              "sha256": "a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44",
+              "size": "35124664",
+              "url": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_linux_amd64.tar.gz"
+            }
+          ]
+        },
+        {
+          "executable": {
+            "name": "tofu",
+            "sha256": "d058097341d9b576aa04bba03d19a06266e1cbfb63522281ba2364aaed563f2a",
+            "size": "104464544"
+          },
+          "platform": "linux-arm64",
+          "provenance": "upstream",
+          "runtime": "native",
+          "signature": {
+            "certificateSha256": "6c27dca1a5ac03853f4ca285bc9930360bd002f0b3d03a5e5b67486d6a582da2",
+            "certificateUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.pem",
+            "ciVerified": null,
+            "identity": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "subjectRegexp": "^https://github\\.com/opentofu/opentofu/\\.github/workflows/release\\.yml@"
+            },
+            "kind": "sigstoreBundleOnSums",
+            "signatureSha256": "67a9d014eeb4004dc94bf1c395857ee984fc956554708f213e94fc25f182243d",
+            "signatureUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS.sig",
+            "signs": "sums",
+            "sumsSha256": "c111f1402c4a0184b8a79976822026f2674a56bc55d6f6dc4242beddc414e024",
+            "sumsUrl": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_SHA256SUMS"
+          },
+          "sources": [
+            {
+              "encoding": "tar.gz",
+              "entry": "tofu",
+              "kind": "upstream",
+              "sha256": "f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa",
+              "size": "31325495",
+              "url": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_linux_arm64.tar.gz"
+            }
+          ]
+        }
+      ],
+      "upstream": {
+        "project": "opentofu/opentofu",
+        "releaseUrl": "https://github.com/opentofu/opentofu/releases/tag/v1.13.11",
+        "tag": "v1.13.11"
+      },
+      "version": "1.13.11"
+    }
+  ],
+  "format": "axiom-engine-manifest/v1"
+}

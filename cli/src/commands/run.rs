@@ -197,6 +197,90 @@ pub async fn handle_backend(
     }
 }
 
+/// `axiom run` on a backend that imports infrastructure (IF4 design
+/// contract §1.1 item 5, DC4-10): start or reuse the sandbox of the emulated
+/// `environment` when a resource needs an emulator, plan, apply creates and
+/// in-place updates only, and make sure every local database server of the
+/// environment runs. A replace or delete stops here with the `axiom infra
+/// apply` command printed. The sandbox and the servers are left running
+/// (`axiom infra sandbox down` is explicit), as the development database
+/// is. Progress goes to stderr.
+pub(super) async fn provision_environment(infra_root: &Path, environment: &str) -> Result<()> {
+    use super::infra_engine as eng;
+    use infra_model::change::ActionKind;
+    use infra_engine::StateStore;
+    use infra_model::enums::ProviderKind;
+    let fail = |f: eng::Fail| anyhow::anyhow!("{}: {}", f.code, f.message);
+    let project = eng::Project::load(infra_root).map_err(fail)?;
+    project.emulated(environment).map_err(fail)?;
+    let plan = project.plan();
+    if plan.resources.is_empty() {
+        return Ok(());
+    }
+    let root = project.root().to_path_buf();
+    let needs_engine = plan.providers.iter().any(|p| {
+        matches!(p.kind, ProviderKind::Aws | ProviderKind::Gcp)
+            && plan.resources.iter().any(|r| r.provider == p.id)
+            && !super::infra_local::provider_is_local_only(plan, &p.id)
+    });
+    // Servers stopped by `sandbox down`, a reboot or a crash start again
+    // first, so the plan and the fidelity report see them running.
+    let env_key = infra_model::identity::environment_key(environment, None);
+    let state = project.store().map_err(fail)?.read(&env_key).map_err(|e| fail(e.into()))?;
+    if let Some(state) = &state {
+        let started = super::infra_local::start_listed(&root, state).await.map_err(|e| anyhow::anyhow!("{}: {}", e.provider_code, e.message))?;
+        for (name, port, _) in &started {
+            eprintln!("Local database server {name} started on 127.0.0.1:{port}");
+        }
+    }
+    if needs_engine {
+        let up = super::infra_sandbox::up(&project, environment).await.map_err(fail)?;
+        eprintln!("{}", up.human.trim_end());
+        eprintln!("The sandbox keeps running after this command; stop it with `axiom infra sandbox down --env {environment}` in {}.", root.display());
+    }
+    let (target, _running) = eng::target(&project, environment).await.map_err(fail)?;
+    let imports = project.imports(environment).map_err(fail)?;
+    let planned = eng::compute(&project, environment, &target, &imports, false, false).await.map_err(fail)?;
+    let change = &planned.change_set;
+    let destructive: Vec<String> = change
+        .actions
+        .iter()
+        .filter(|a| matches!(a.action, ActionKind::Replace | ActionKind::Delete))
+        .map(|a| format!("{} {}", a.action.as_str(), a.resource))
+        .collect();
+    if !destructive.is_empty() {
+        let flags: std::collections::BTreeSet<&str> = change.risks.iter().filter_map(|r| r.flag.as_deref()).collect();
+        let mut command = format!("axiom infra apply --env {environment}");
+        for f in flags {
+            command.push(' ');
+            command.push_str(f);
+        }
+        bail!(
+            "AXINFRA_RUN_DESTRUCTIVE: the infrastructure of `{environment}` has changes `axiom run` does not apply ({}); it applies creates and in-place updates only. Review the plan with `axiom infra plan --env {environment}`, then apply it in {}:\n  {command}",
+            destructive.join(", "),
+            root.display()
+        );
+    }
+    let pending = change.actions.iter().filter(|a| !matches!(a.action, ActionKind::Noop | ActionKind::Read)).count();
+    if pending > 0 {
+        // Apply exactly the change set checked above.
+        let file = super::infra_link::environment_dir(&root, environment, None).join("run-change.json");
+        let bytes = infra_model::codec::Document::to_canonical_bytes(change).map_err(|e| fail(e.into()))?;
+        eng::write_private(&file, &bytes).map_err(fail)?;
+        let applied = eng::cmd_apply(&project, environment, Some(file.as_path()), &eng::AllowFlags::default(), false).await;
+        let _ = std::fs::remove_file(&file);
+        let applied = applied.map_err(fail)?;
+        eprintln!("{}", applied.human.trim_end());
+    }
+    // Nothing applied: outputs are written again from the state anyway (a
+    // moved server port, a changed plan, a missing file). Same bytes when
+    // nothing changed.
+    if pending == 0 && state.is_some() {
+        eng::write_outputs(&project, environment, &target, &imports, false).map_err(fail)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn run_external_service(
     source: &Path,
     backend: axiom_lib::config::BackendConfig,
@@ -790,5 +874,67 @@ mod tests {
             normalized_destination(&frontend.join("../backend/axiom.axiom")).unwrap(),
             fs::canonicalize(backend).unwrap().join("axiom.axiom")
         );
+    }
+
+    /// A local-provider sqlDatabase project (`engine` = `postgres17` or another).
+    fn local_db_project(dir: &Path, engine: &str) {
+        std::fs::write(
+            dir.join("AxiomDeps.toml"),
+            "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[projects.database]\npath = \"database\"\nkind = \"database\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("database")).unwrap();
+        std::fs::write(
+            dir.join("main.acore"),
+            format!(
+                "project(id: \"fixture.rundb\", version: \"0.1.0\")\nprovider dev(kind: ProviderKind.local, default: true)\n\
+                 sqlDatabase main(project: \"database\", engine: SqlEngine.{engine})\nenvironment sandbox(mode: EnvironmentMode.emulated)\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn postmasters_under(root: &Path) -> usize {
+        let out = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains("postgres") && l.contains(root.to_str().unwrap())).count()
+    }
+
+    /// `axiom run`'s environment step on the local provider: the first run
+    /// applies and starts the server, a second changes nothing, a stopped
+    /// server starts again, and a replace stops the run with the apply
+    /// command. Skipped where PostgreSQL 17 is not installed.
+    #[tokio::test]
+    async fn provision_applies_reuses_restarts_and_refuses_a_replace() {
+        if super::super::infra_local::LocalDriver::tools_available(17).is_none() {
+            eprintln!("skipped: PostgreSQL 17 is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        local_db_project(&root, "postgres17");
+        let outputs = root.join(".axiom/infrastructure/sandbox/outputs.json");
+        let result = async {
+            provision_environment(&root, "sandbox").await?;
+            assert!(outputs.is_file());
+            assert_eq!(postmasters_under(&root), 1);
+            let first = std::fs::read(&outputs)?;
+            provision_environment(&root, "sandbox").await?;
+            assert_eq!(std::fs::read(&outputs)?, first, "a second run changes nothing");
+            assert_eq!(postmasters_under(&root), 1);
+            let stopped = super::super::infra_local::stop_environment(&root, "sandbox").await.map_err(|e| anyhow::anyhow!(e.message))?;
+            assert_eq!(stopped.len(), 1);
+            assert_eq!(postmasters_under(&root), 0);
+            provision_environment(&root, "sandbox").await?;
+            assert_eq!(postmasters_under(&root), 1, "the stopped server starts again");
+            local_db_project(&root, "postgres16");
+            let refused = provision_environment(&root, "sandbox").await.unwrap_err().to_string();
+            assert!(refused.starts_with("AXINFRA_RUN_DESTRUCTIVE") && refused.contains("replace sqlDatabase.main"), "{refused}");
+            assert!(refused.contains("axiom infra apply --env sandbox ") && refused.contains("--allow-replace"), "{refused}");
+            anyhow::Ok(())
+        }
+        .await;
+        let _ = super::super::infra_local::stop_environment(&root, "sandbox").await;
+        result.unwrap();
+        assert_eq!(postmasters_under(&root), 0);
     }
 }

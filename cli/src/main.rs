@@ -4423,6 +4423,6 @@ mod development_scenario_commands {
             assert!(is_local_command(&cli.command), "{args:?}");
         }
         assert!(Cli::try_parse_from(["axiom", "infra", "fmt", "--write", "--check"]).is_err());
-        assert!(Cli::try_parse_from(["axiom", "infra", "apply"]).is_err());
+        assert!(Cli::try_parse_from(["axiom", "infra", "no-such-subcommand"]).is_err());
     }
 }

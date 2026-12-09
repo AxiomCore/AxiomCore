@@ -1,0 +1,10 @@
+// shop-db with only the database: `axiom run` needs no emulator (the
+// sqlDatabase on aws is realised by the local driver).
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+provider cloud(kind: ProviderKind.aws, default: true)
+
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+environment sandbox(mode: EnvironmentMode.emulated)

@@ -19,7 +19,7 @@ use axiom_lib::backend::{Deployment, ServerPlan};
 use axiom_lib::contract::AxiomFile;
 use axiom_lib::database::DatabaseContractIR;
 use axiom_lib::deps_manifest::{parse_axiom_deps_v2, AxiomDepsManifestV2, INFRASTRUCTURE_CONTRACT_TYPE};
-use axiom_lib::infrastructure::link::record::{ConfigurationSource, Generated, TargetClass};
+use axiom_lib::infrastructure::link::record::{BindingVia, ConfigurationSource, Generated, TargetClass};
 use axiom_lib::infrastructure::link::{
     self, Approval, BackendInput, LinkDiagnostic, LinkOutput, LinkRecord, LinkSeverity, SiblingInput, WorkloadSelector,
     IMPLICIT_DEV_WORKLOAD,
@@ -41,12 +41,13 @@ const BACKEND_ARTIFACT: &str = ".axiom/contracts/backend.axiom";
 const DATABASE_ARTIFACT: &str = ".axiom/contracts/database.axiom";
 const BACKEND_ENTRY: &str = "main.acore";
 
-/// The providers the development host (`axiom run`) constructs
-/// (`axiom-runtime/server/src/providers.rs`, `ProviderSet::new_inner`). An
-/// adapter provider outside this set (`awsS3`, `awsSqs`, …) is refused before
-/// start with `AIN362` (DC2-7).
-pub const DEVELOPMENT_HOST_PROVIDERS: &[&str] =
-    &["database", "httpClient", "jsonSnapshot", "libsql", "localUpload", "memoryCache", "postgres", "publicConfiguration"];
+/// Whether the development host (`axiom run`) constructs `provider`. The
+/// set is the runtime's own (`axiom_server::providers::native_host_providers`:
+/// its fixed providers and the cloud families that have a core). A provider
+/// outside it is refused before start with `AIN362` (DC2-7).
+pub fn development_host_provides(provider: &str) -> bool {
+    axiom_server::providers::native_host_providers().contains(provider)
+}
 
 /// `--target` of `axiom infra link` and `axiom server deployment`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -455,6 +456,12 @@ fn sibling_contracts(infra: &InfraProject, backend: &BackendBuilt) -> Result<Vec
 
 /// Run the link step for `job`. Errors are printed and fail; nothing is written.
 pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
+    let outputs = read_outputs(&environment_dir(&job.infra.root, job.environment, job.instance))?;
+    link_job_with(job, outputs.as_ref())
+}
+
+/// `link_job` with the outputs given (`None`: link as if none were applied).
+fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>) -> Result<Linked> {
     let siblings_owned = sibling_contracts(job.infra, job.backend)?;
     let siblings: Vec<SiblingInput<'_>> = siblings_owned
         .iter()
@@ -462,7 +469,6 @@ pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
         .collect();
     let env_dir = environment_dir(&job.infra.root, job.environment, job.instance);
     let dir = env_dir.join(workload_dir_name(&job.workload));
-    let outputs = read_outputs(&env_dir)?;
     let previous = std::fs::read(dir.join("link.json")).ok().and_then(|b| LinkRecord::from_canonical_bytes(&b).ok());
     let contract_sha256 = Sha256Digest::parse(&job.backend.plan.contract_sha256)
         .ok_or_else(|| anyhow!("the backend plan's contractSha256 is not a digest"))?;
@@ -481,7 +487,7 @@ pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
             lock_entry: job.backend.lock_entry.as_ref(),
         },
         siblings: &siblings,
-        outputs: outputs.as_ref(),
+        outputs,
         target: job.target,
         approval: if job.plan_mode { Approval::PlanMode } else { Approval::Auto },
         previous: previous.as_ref(),
@@ -627,6 +633,35 @@ impl DevSession {
         self.values(&linked).map(drop)
     }
 
+    /// `check` without the values: link errors and adapters the development
+    /// host lacks. `axiom run` runs it before the sandbox starts, because
+    /// `INFRA_` values exist only once the environment is applied.
+    /// Outputs are not read: the environment is applied right after, which
+    /// writes them again (they may be stale or absent before).
+    pub fn check_link(&self, backend: &BackendBuilt) -> Result<()> {
+        let linked = link_job_with(&self.job(backend), None)?;
+        if let Some(deployment) = &linked.output.deployment {
+            check_providers(deployment)?;
+        }
+        Ok(())
+    }
+
+    /// Backend resource → `sqlDatabase` logical id, for each storage
+    /// resource the link binds to a declared `sqlDatabase` (DC2-8, `via`
+    /// storage or bind).
+    pub fn database_exports(&self, backend: &BackendBuilt) -> Result<BTreeMap<String, String>> {
+        let linked = link_job(&self.job(backend))?;
+        Ok(linked
+            .output
+            .record
+            .bindings
+            .iter()
+            .filter(|b| matches!(b.via, BindingVia::Storage | BindingVia::Bind) && b.interface.is_none())
+            .filter_map(|b| b.export.clone().map(|e| (b.resource.clone(), e)))
+            .filter(|(_, e)| e.starts_with("sqlDatabase."))
+            .collect())
+    }
+
     /// Link with the plan the server runs, write the files, and set the
     /// `INFRA_` values from the workload's `outputs.json`. Returns the
     /// workload directory.
@@ -673,16 +708,18 @@ impl DevSession {
         }
         if !absent.is_empty() {
             return Err(failed(format!(
-                "AIN311: no outputs for {} provide {}; applying an environment is not available yet, so bind the resource to values you supply",
+                "AIN311: no outputs for {} provide {}; run `axiom infra apply --env {}` in {} to apply the environment",
                 self.environment,
-                absent.into_iter().collect::<Vec<_>>().join(", ")
+                absent.into_iter().collect::<Vec<_>>().join(", "),
+                self.environment,
+                self.import.infra_root.display()
             )));
         }
         Ok(values)
     }
 }
 
-fn scalar(value: &TypedValue) -> String {
+pub(crate) fn scalar(value: &TypedValue) -> String {
     match value {
         TypedValue::String(s) | TypedValue::Int(s) | TypedValue::Enum(s) => s.clone(),
         TypedValue::Bool(b) => b.to_string(),
@@ -695,7 +732,7 @@ pub fn check_providers(deployment: &Deployment) -> Result<()> {
     let missing: Vec<(&String, &String)> = deployment
         .bindings
         .iter()
-        .filter(|(_, b)| !DEVELOPMENT_HOST_PROVIDERS.contains(&b.provider.as_str()))
+        .filter(|(_, b)| !development_host_provides(&b.provider))
         .map(|(name, b)| (name, &b.provider))
         .collect();
     if missing.is_empty() {
@@ -1004,4 +1041,97 @@ pub fn infra_lock(start: &Path, as_json: bool) -> Result<()> {
         println!("Wrote {} ({} project{})", path.display(), lock.projects.len(), if lock.projects.len() == 1 { "" } else { "s" });
     }
     Ok(())
+}
+
+/// The link step in plan mode for every declared workload of `infra`, for
+/// the authority section of `axiom infra plan` and `apply` (IF4 design
+/// contract §1.1 item 2; part 50 §4.2). `None` when the project declares no
+/// workload. As the development link does, the infrastructure package and
+/// each backend's lock entry for it are brought up to date first; the
+/// backends are built into a staging folder and no link file is written.
+pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance: Option<&str>) -> Result<Option<Vec<LinkRecord>>> {
+    if infra.plan.workloads.is_empty() {
+        return Ok(None);
+    }
+    load_infra(&infra.root, true)?;
+    let backends = projects_of_kind(infra, "backend")?;
+    let staging = tempfile::tempdir()?;
+    let mut built: BTreeMap<String, BackendBuilt> = BTreeMap::new();
+    let mut records = Vec::new();
+    for w in &infra.plan.workloads {
+        let alias = &w.backend;
+        if !built.contains_key(alias) {
+            let Some((_, dir)) = backends.iter().find(|(a, _)| a == alias) else {
+                bail!("AIN306: workload backend `{alias}` is not a [projects.<alias>] entry with kind = \"backend\"");
+            };
+            let import = backend_import(dir)?.filter(|i| i.infra_root == infra.root).ok_or_else(|| {
+                anyhow!("AIN301: backend `{alias}` ({}) does not import this infrastructure project as a package", dir.display())
+            })?;
+            refresh_lock(&import)?;
+            let out = staging.path().join(alias).join("backend.axiom");
+            built.insert(alias.clone(), build_backend(dir, &import, Some(&out)).await?);
+        }
+        let job = LinkJob {
+            infra,
+            backend: &built[alias],
+            alias,
+            environment,
+            instance,
+            workload: WorkloadSelector::Declared(&w.id),
+            target: TargetClass::Development,
+            plan_mode: true,
+        };
+        records.push(link_job(&job)?.output.record);
+    }
+    Ok(Some(records))
+}
+
+#[cfg(test)]
+mod development_host_tests {
+    use super::development_host_provides;
+
+    #[test]
+    fn development_host_providers_come_from_the_runtime() {
+        for p in ["awsS3", "gcpStorage", "awsSqs", "gcpPubSubQueue", "awsSns", "gcpPubSubTopic", "awsDynamoDb", "gcpFirestore"] {
+            assert!(development_host_provides(p), "{p}");
+        }
+        for p in ["database", "httpClient", "jsonSnapshot", "localUpload", "memoryCache", "postgres", "publicConfiguration"] {
+            assert!(development_host_provides(p), "{p}");
+        }
+        // No cache core on this host yet: still refused with AIN362.
+        for p in ["awsValkey", "gcpValkey", "nope"] {
+            assert!(!development_host_provides(p), "{p}");
+        }
+    }
+
+    fn binding(provider: &str) -> axiom_lib::backend::ProviderBinding {
+        axiom_lib::backend::ProviderBinding {
+            configuration_sha256: None,
+            secrets: Default::default(),
+            provider: provider.into(),
+            interface_sha256: String::new(),
+            configuration: Default::default(),
+        }
+    }
+
+    #[test]
+    fn ain362_names_only_the_providers_without_a_core() {
+        let mut deployment = axiom_lib::backend::Deployment {
+            format: axiom_lib::backend::DEPLOYMENT_FORMAT.into(),
+            plan_sha256: String::new(),
+            capabilities: Default::default(),
+            bindings: [("files", "awsS3"), ("orders", "awsSqs"), ("events", "gcpPubSubTopic")]
+                .into_iter()
+                .map(|(n, p)| (n.to_owned(), binding(p)))
+                .collect(),
+            grants: Default::default(),
+            authentication: None,
+            coordination: None,
+        };
+        super::check_providers(&deployment).unwrap();
+        deployment.bindings.insert("hot".into(), binding("awsValkey"));
+        let e = super::check_providers(&deployment).unwrap_err().to_string();
+        assert!(e.contains("AIN362") && e.contains("`hot` needs the awsValkey adapter"), "{e}");
+        assert!(!e.contains("awsS3") && !e.contains("awsSqs") && !e.contains("gcpPubSubTopic"), "{e}");
+    }
 }

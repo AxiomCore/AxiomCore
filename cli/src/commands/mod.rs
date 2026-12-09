@@ -35,7 +35,10 @@ pub mod infra_link;
 pub mod infra_local;
 pub mod infra_engine;
 pub mod infra_sandbox;
+pub mod infra_seed;
 pub mod engine_manifest;
+pub mod infra_show;
+pub mod infra_watch;
 pub mod frontend_wiring;
 pub mod init;
 pub mod init_flutter;
@@ -74,6 +77,7 @@ mod server_development;
 mod server_builder;
 mod server_workflow;
 pub mod test;
+pub mod test_sandbox;
 pub mod ui;
 pub mod watch;
 

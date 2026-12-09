@@ -1,4 +1,4 @@
-//! `axiom infra sandbox up | status | env | logs | reset | down | destroy | show`:
+//! `axiom infra sandbox up | status | env | logs | reset | down | destroy | show | purge`:
 //! the local sandbox of an emulated environment (IF4 design contract §2.4,
 //! part 70 §2–§3).
 //!
@@ -20,8 +20,7 @@
 //! is not available yet; a GCP plan uses the emulator named by
 //! `AXIOM_INFRA_GCP_ENDPOINT` (builds with the `infra-gcp` feature).
 //!
-//! `show` is deliberately minimal here: a bucket's objects, or a row's
-//! attributes for any other kind.
+//! `show` and `purge` live in `infra_show.rs`.
 //!
 //! The state folder is dot-prefixed (`.sandbox`), so it can never meet a
 //! link folder `.axiom/infrastructure/<env>/<workload>` (an environment name
@@ -33,14 +32,14 @@ use super::infra_engine::{self as eng, AllowFlags, Done, Fail, Project, Res};
 use super::infra_link;
 use anyhow::Result;
 use clap::Subcommand;
-use infra_model::enums::{ProviderKind, ResourceKind};
+use infra_model::enums::ProviderKind;
 use infra_model::plan::{Plan, PlanEnvironment};
 use infra_model::value::TypedValue;
 use infra_sandbox::classes::{self, PlannedResource};
 use infra_sandbox::config::{EngineConfig, Mode as SandboxMode, SandboxPaths, DEFAULT_REGION};
 use infra_sandbox::engine::{ProviderKind as SbProvider, SandboxEngine};
+use infra_sandbox::events::{self, EventActor, EventKind, SandboxEvent};
 use infra_sandbox::floci::FlociEngine;
-use infra_sandbox::inspect::Page;
 use infra_sandbox::install::{self, Installer};
 use infra_sandbox::manifest::{self, Manifest, Platform};
 use infra_sandbox::supervisor::{EngineRecord, Liveness, SandboxStatus, Supervisor};
@@ -50,7 +49,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use infra_engine::{EnvContext, StateStore};
+use infra_engine::EnvContext;
 
 /// The sandbox subcommands.
 #[derive(Debug, Subcommand)]
@@ -62,10 +61,19 @@ pub enum SandboxAction {
     /// sandbox class of every resource and, once applied, the fidelity
     /// report. Refuses resources the sandbox cannot realise before starting
     /// anything.
+    ///
+    /// With --watch, keeps running: each change to the infrastructure
+    /// sources is planned and applied to the running sandbox. Creates and
+    /// in-place updates apply at once; a change that deletes or replaces
+    /// data is held until confirmed at a terminal prompt (never without a
+    /// terminal). Ctrl-C stops watching; the sandbox keeps running.
     Up {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Keep watching the sources and apply changes to the sandbox.
+        #[arg(long)]
+        watch: bool,
     },
     /// Show whether the sandbox is running, where, and its last fidelity report.
     ///
@@ -123,17 +131,65 @@ pub enum SandboxAction {
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
     },
-    /// Show one resource's data in the sandbox (a bucket's objects), read-only.
+    /// Show one resource's data in the sandbox, read-only.
+    ///
+    /// RESOURCE is a logical id (`bucket.uploads`), a bare name unique across
+    /// kinds (`uploads`), or `mail`. Buckets list objects (or show one object
+    /// with KEY), queues are peeked without being received, collections are
+    /// scanned (or looked up with --key/--sort), topics list subscriptions,
+    /// subscriptions, secrets and keys show their settings. A secret's value
+    /// appears only with --reveal, on a terminal or in a new --out file.
     Show {
-        /// Resource id, for example `bucket.uploads`.
+        /// Resource id, bare name or `mail`.
         #[arg(value_name = "RESOURCE")]
         resource: String,
+        /// Object key (buckets).
+        #[arg(value_name = "KEY")]
+        object: Option<String>,
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
         /// Most items to list.
         #[arg(long, default_value_t = 50, value_name = "N")]
         limit: u32,
+        /// Only object keys starting with this prefix (buckets).
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+        /// Continue from the token a previous page printed.
+        #[arg(long, value_name = "TOKEN")]
+        next: Option<String>,
+        /// Partition key value (collections).
+        #[arg(long, value_name = "VALUE")]
+        key: Option<String>,
+        /// Sort key value, with --key (collections).
+        #[arg(long, value_name = "VALUE")]
+        sort: Option<String>,
+        /// Only mail to this address (mail).
+        #[arg(long, value_name = "ADDRESS")]
+        to: Option<String>,
+        /// One captured message by id (mail).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Show a secret's value (a terminal only, or with --out).
+        #[arg(long)]
+        reveal: bool,
+        /// Write the object, or with --reveal the secret value, to this new file (mode 0600).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Delete every message in a sandbox queue.
+    ///
+    /// Asks for confirmation on a terminal; without one, --yes is required.
+    Purge {
+        /// Queue id or bare name, for example `queue.jobs`.
+        #[arg(value_name = "QUEUE")]
+        resource: String,
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// Purge without asking.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -148,6 +204,7 @@ impl SandboxAction {
             Self::Down { .. } => "sandbox down",
             Self::Destroy { .. } => "sandbox destroy",
             Self::Show { .. } => "sandbox show",
+            Self::Purge { .. } => "sandbox purge",
         }
     }
 }
@@ -239,11 +296,60 @@ pub(super) fn refuse_stale(project: &Path, env: &str) -> std::result::Result<(),
 }
 
 // ---------------------------------------------------------------------------
+// Sandbox events (`events.jsonl`, IF5 DC5-5)
+
+/// Who is acting for the events this process writes: `cli` unless `axiom
+/// run` or watch said otherwise at its start.
+static ACTOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(super) fn set_actor(actor: EventActor) {
+    let n = match actor {
+        EventActor::Cli => 0,
+        EventActor::Run => 1,
+        EventActor::Watch => 2,
+        EventActor::Test => 3,
+    };
+    ACTOR.store(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(super) fn actor() -> EventActor {
+    match ACTOR.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => EventActor::Run,
+        2 => EventActor::Watch,
+        3 => EventActor::Test,
+        _ => EventActor::Cli,
+    }
+}
+
+/// Append one event to the sandbox of `env`, as the current actor. Only
+/// where a sandbox folder exists: a live environment, or one never brought
+/// up, gets no folder for an event. Never fails the command (a warning).
+pub(super) fn record(project: &Path, env: &str, kind: EventKind, summary: impl Into<String>, change: Option<&str>) {
+    let paths = sandbox_paths(project, env);
+    if !paths.root.is_dir() {
+        return;
+    }
+    let mut e = SandboxEvent::new(env, kind, actor(), summary);
+    if let Some(sha) = change {
+        e = e.with_change(sha);
+    }
+    if let Err(err) = events::append(&paths, &e) {
+        eprintln!("warning: could not write {}: {}", paths.events().display(), err.message);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dispatch
 
 /// Run one sandbox command for the project that owns `start`.
 pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<()> {
     let name = action.name();
+    if let SandboxAction::Up { env, watch: true } = action {
+        if as_json {
+            return eng::emit(name, true, Err(Fail::new("AXINFRA_CLI", "--watch prints as it goes; it does not take --json")));
+        }
+        return super::infra_watch::sandbox_up_watch(start, env.as_deref()).await;
+    }
     if let SandboxAction::Logs { env, lines, follow: true } = action {
         if !as_json {
             return match follow_logs(start, env.as_deref(), *lines).await {
@@ -252,13 +358,31 @@ pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<
             };
         }
     }
-    let result = dispatch(start, action).await;
+    let result = match action {
+        SandboxAction::Show { resource, object, env, limit, prefix, next, key, sort, to, id, reveal, out } => {
+            let req = super::infra_show::ShowRequest {
+                resource: resource.clone(),
+                object: object.clone(),
+                prefix: prefix.clone(),
+                limit: *limit,
+                next: next.clone(),
+                key: key.clone(),
+                sort: sort.clone(),
+                to: to.clone(),
+                id: id.clone(),
+            };
+            let output = super::infra_show::CliOutput { reveal: *reveal, out: out.clone() };
+            super::infra_show::run_show(start, env.as_deref(), &req, &output, as_json).await
+        }
+        SandboxAction::Purge { resource, env, yes } => super::infra_show::run_purge(start, env.as_deref(), resource, *yes).await,
+        _ => dispatch(start, action).await,
+    };
     eng::emit(name, as_json, result)
 }
 
 async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
     match action {
-        SandboxAction::Up { env } => {
+        SandboxAction::Up { env, .. } => {
             let p = Project::load(start)?;
             let env = p.environment(env.as_deref())?;
             up(&p, &env).await
@@ -293,21 +417,16 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
             let (place, project) = Place::find(start, env.as_deref())?;
             destroy(&place, project.as_ref()).await
         }
-        SandboxAction::Show { resource, env, limit } => {
-            let p = Project::load(start)?;
-            let env = p.environment(env.as_deref())?;
-            refuse_stale(p.root(), &env)?;
-            show(&p, &env, resource, *limit).await
-        }
+        SandboxAction::Show { .. } | SandboxAction::Purge { .. } => unreachable!("`run` sends show and purge to infra_show"),
     }
 }
 
 /// Where a sandbox lives. `status`, `env`, `logs`, `down` and `destroy`
 /// work from this alone, so a project whose sources no longer compile can
 /// still stop its sandbox.
-struct Place {
-    root: PathBuf,
-    env: String,
+pub(super) struct Place {
+    pub(super) root: PathBuf,
+    pub(super) env: String,
 }
 
 impl Place {
@@ -348,7 +467,7 @@ impl Place {
 // up
 
 /// Each resource with the sandbox engine of its provider.
-fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedResource>, Fail> {
+pub(super) fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedResource>, Fail> {
     let mut out = Vec::new();
     for r in &plan.resources {
         let provider = match plan.provider(&r.provider).map(|x| x.kind) {
@@ -380,7 +499,7 @@ pub(super) fn check_classes(resources: &[PlannedResource]) -> std::result::Resul
 
 /// The region of the environment's first AWS provider that sets one, else
 /// the emulator's default.
-fn aws_region(plan: &Plan, penv: &PlanEnvironment) -> String {
+pub(super) fn aws_region(plan: &Plan, penv: &PlanEnvironment) -> String {
     let params = infra_engine::resolve::parameter_values(plan, penv);
     for prov in plan.providers.iter().filter(|p| p.kind == ProviderKind::Aws) {
         let setting = penv.providers.iter().find(|x| x.provider == prov.id).and_then(|x| x.settings.iter().find(|s| s.name == "region"));
@@ -458,6 +577,7 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         engines.push(g.clone());
     }
     let mut minted = false;
+    let mut seed_target = None;
     if uses(ProviderKind::Aws) {
         let engine = aws_engine()?;
         let installer = installer()?;
@@ -469,6 +589,9 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         let outcome = sup.up_locked(&engine, &installed, config, &Stderr).await?;
         let creds = sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, BTreeMap::new()).await?;
         minted = !creds.deployer.access_key_id.is_empty();
+        if minted {
+            seed_target = Some((outcome.endpoint.clone(), outcome.record.region.clone(), creds.deployer.clone()));
+        }
         drop(lock);
         let r = &outcome.record;
         human.push(format!(
@@ -507,6 +630,30 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
             if !fidelity.is_null() {
                 j["fidelity"] = fidelity;
                 human.push(text.trim_end().to_owned());
+            }
+        }
+    }
+    let summary: Vec<String> = engines
+        .iter()
+        .map(|e| format!("{} {} on port {}", e["engine"].as_str().unwrap_or(""), if e["reused"] == true { "reused" } else { "started" }, e["port"]))
+        .collect();
+    record(p.root(), env, EventKind::Up, format!("sandbox up: {}", summary.join(", ")), None);
+    // Seeds of resources that exist but were never seeded (IF5 DC5-16).
+    if let Some((endpoint, region, deployer)) = seed_target {
+        match super::infra_seed::load(p, env, endpoint, &region, &deployer, &super::infra_seed::Scope::New).await {
+            Ok(Some((seeds, text))) => {
+                j["seeds"] = seeds;
+                if !text.is_empty() {
+                    human.push(text);
+                }
+            }
+            Ok(None) => {}
+            Err(f) => {
+                let seeds = f.data.get("seeds").cloned().unwrap_or(Value::Null);
+                j["seeds"] = seeds;
+                let message = format!("the sandbox is up, but loading seeds failed: {}", f.message);
+                let exit = f.exit;
+                return Err(Fail::new(f.code, message).exit(exit).data(j));
             }
         }
     }
@@ -586,7 +733,7 @@ async fn status(place: &Place) -> Res {
 }
 
 /// The running AWS engine of a sandbox and its deployer key.
-async fn running_at(place: &Place) -> std::result::Result<(EngineRecord, infra_sandbox::sigv4::AccessKey, Supervisor), Fail> {
+pub(super) async fn running_at(place: &Place) -> std::result::Result<(EngineRecord, infra_sandbox::sigv4::AccessKey, Supervisor), Fail> {
     let env = &place.env;
     let sup = place.supervisor();
     let engine = aws_engine()?;
@@ -754,9 +901,12 @@ async fn reset(p: &Project, env: &str, apply: bool) -> Res {
         infra_sandbox::util::write_json(&sup.paths.credentials(), &c, 0o600)?;
         sup.bootstrap(&engine, &record.endpoint(), &record.region, BTreeMap::new()).await?;
         let retired = retire_state(p, env)?;
+        // The data is gone: everything is seeded again by the apply below.
+        super::infra_seed::forget(p.root(), env);
         sup.set_status(SandboxStatus::Ready, None)?;
         retired
     };
+    record(p.root(), env, EventKind::Reset, "sandbox data wiped, keys minted again", None);
     let mut j = json!({"environment": env, "reset": true, "stateRetiredTo": retired});
     let mut human = format!(
         "Sandbox `{env}` reset; keys minted again{}",
@@ -829,6 +979,7 @@ async fn down(place: &Place) -> Res {
     if !local.is_empty() {
         human.push_str(&format!("\nLocal database server(s) stopped, data kept: {}", local.join(", ")));
     }
+    record(&place.root, env, EventKind::Down, if pids.is_empty() { "sandbox down (was not running); data kept" } else { "sandbox down; data kept" }, None);
     let mut done = Done::ok(json!({"environment": env, "stoppedPids": pids, "ports": ports, "portsHeldByOthers": held, "localStopped": local}), human);
     if !held.is_empty() {
         done.human.push_str("\nAnother program now listens on the sandbox port; the next start picks a new one.");
@@ -864,49 +1015,6 @@ async fn destroy(place: &Place, project: Option<&Project>) -> Res {
             retired.map(|r| format!("; state moved to {}", r.display())).unwrap_or_default()
         ),
     ))
-}
-
-// ---------------------------------------------------------------------------
-// show
-
-async fn show(p: &Project, env: &str, resource: &str, limit: u32) -> Res {
-    p.emulated(env)?;
-    let cx = EnvContext::new(p.plan(), env, None)?;
-    let state = if p.root().join(".axiom/infrastructure/state").is_dir() { p.store()?.read(&cx.env_key)? } else { None };
-    let state = state.ok_or_else(|| Fail::new("AXINFRA_STATE_MISSING", format!("`{env}` has no state yet; run `axiom infra apply --env {env}`")))?;
-    let row = state
-        .row(resource)
-        .ok_or_else(|| Fail::new("AXINFRA_STATE_MISSING", format!("`{resource}` has no state row in `{env}`")))?;
-    let base = json!({"environment": env, "resource": resource, "kind": row.kind.as_str(), "physicalName": row.physical_name, "status": row.status.as_str()});
-    if row.kind != ResourceKind::Bucket || row.provider_kind != ProviderKind::Aws {
-        let attrs: BTreeMap<String, Value> = row.attributes.iter().map(|a| (a.name.clone(), serde_json::to_value(&a.value).unwrap_or(Value::Null))).collect();
-        let mut j = base;
-        j["attributes"] = json!(attrs);
-        return Ok(Done::ok(j, format!("{resource} ({}): {}; attributes: {}", row.physical_name, row.status.as_str(), attrs.keys().cloned().collect::<Vec<_>>().join(", "))));
-    }
-    let place = Place { root: p.root().to_path_buf(), env: env.to_owned() };
-    let (record, deployer, _) = running_at(&place).await?;
-    let engine = aws_engine()?;
-    let inspector = engine
-        .inspector(&record.endpoint(), &record.region, &deployer)
-        .ok_or_else(|| Fail::new("AXINFRA_SANDBOX_INSPECT", "this engine cannot show data"))?;
-    let page = inspector.list_objects(&row.physical_name, "", Page { limit, token: None }).await?;
-    let objects: Vec<Value> = page.objects.iter().map(|o| json!({"key": o.key, "size": o.size, "etag": o.etag})).collect();
-    let human = if objects.is_empty() {
-        format!("{resource} ({}): empty", row.physical_name)
-    } else {
-        format!(
-            "{resource} ({}): {} object(s){}\n{}",
-            row.physical_name,
-            objects.len(),
-            if page.next.is_some() { ", more with a higher --limit" } else { "" },
-            page.objects.iter().map(|o| format!("  {}  {} B", o.key, o.size)).collect::<Vec<_>>().join("\n")
-        )
-    };
-    let mut j = base;
-    j["objects"] = json!(objects);
-    j["truncated"] = json!(page.next.is_some());
-    Ok(Done::ok(j, human))
 }
 
 #[cfg(test)]
@@ -951,7 +1059,7 @@ mod tests {
             "provider cloud(kind: ProviderKind.aws, default: true)\ncache sessions(memory: 2Gi)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n",
         );
         // No engine root is consulted: the class check fails first.
-        let fail = dispatch(dir.path(), &SandboxAction::Up { env: None }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: None, watch: false }).await.err().expect("refused");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_CLASS", "{}", fail.message);
         assert!(fail.message.contains("cache"), "{}", fail.message);
         assert!(fail.message.contains("cannot run in a sandbox") && fail.message.contains("(sandbox class: unsupported)"), "{}", fail.message);
@@ -968,7 +1076,7 @@ mod tests {
         let old = dir.path().join(".axiom/infrastructure/sandbox/sandbox");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("engine.json"), "{}").unwrap();
-        for action in [SandboxAction::Status { env: None }, SandboxAction::Up { env: None }, SandboxAction::Down { env: None }] {
+        for action in [SandboxAction::Status { env: None }, SandboxAction::Up { env: None, watch: false }, SandboxAction::Down { env: None }] {
             let fail = dispatch(dir.path(), &action).await.err().expect("refused");
             assert_eq!(fail.code, "AXINFRA_SANDBOX_CONFIG_DRIFT", "{}", fail.message);
             assert!(fail.message.contains("axiom infra sandbox destroy --env sandbox"), "{}", fail.message);
@@ -985,7 +1093,7 @@ mod tests {
             dir.path(),
             "provider cloud(kind: ProviderKind.aws, default: true)\nparameter account(type: String)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nenvironment prod(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-2\", account: Parameters.account)\n}\n",
         );
-        let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()) }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()), watch: false }).await.err().expect("refused");
         assert_eq!(fail.code, "AIN112", "{}", fail.message);
     }
 

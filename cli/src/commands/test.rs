@@ -1,15 +1,15 @@
 use anyhow::{anyhow, Context, Result};
 use axiom_test_runner::models::TestConfig;
-use axiom_test_runner::runner::{EndpointInfo, Runner};
+use axiom_test_runner::runner::{EndpointInfo, Runner, TestRunResult};
 use console::{style, Emoji};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static CHECK_MARK: Emoji<'_, '_> = Emoji("✔", "v");
 static CROSS_MARK: Emoji<'_, '_> = Emoji("✘", "x");
 
-fn load_test_configuration(
+pub(super) fn load_test_configuration(
     source: &Path,
     variant: Option<&str>,
 ) -> Result<(HashMap<String, EndpointInfo>, TestConfig)> {
@@ -55,11 +55,16 @@ fn load_test_configuration(
     Ok((endpoints, test_config))
 }
 
+/// `axiom test`. Returns the exit code instead of exiting (DC5-12), so a
+/// sandbox run's drop guard always tears it down: 0 all passed, 1 a test
+/// failed; with `--sandbox` also 2 (sandbox not prepared) and 130
+/// (interrupted).
 pub async fn handle_test(
     file: Option<PathBuf>,
     tag: Option<String>,
     variant: Option<String>,
-) -> Result<()> {
+    sandbox: Option<super::test_sandbox::SandboxTestArgs>,
+) -> Result<i32> {
     let file_path = file.unwrap_or_else(|| PathBuf::from("axiom.acore"));
 
     if !file_path.exists() {
@@ -76,26 +81,41 @@ pub async fn handle_test(
             .bold()
     );
 
-    let (endpoints, mut test_config) = load_test_configuration(&file_path, variant.as_deref())?;
+    // A sandbox run reads the configuration from its own copy of the
+    // projects, once the copy's packages are built and locked.
+    if let Some(args) = sandbox {
+        return Ok(super::test_sandbox::run(&file_path, tag.as_deref(), variant.as_deref(), args).await);
+    }
 
-    // Apply Tag Filtering
-    if let Some(target_tag) = tag {
-        test_config.suites.retain(|s| s.tags.contains(&target_tag));
-        if test_config.suites.is_empty() {
-            println!(
-                "{}",
-                style(format!("No suites found matching tag '{}'", target_tag)).yellow()
-            );
-            return Ok(());
-        }
+    let (endpoints, mut test_config) = load_test_configuration(&file_path, variant.as_deref())?;
+    if !select_tag(&mut test_config, tag.as_deref()) {
+        return Ok(0);
     }
 
     // 4. Execute the Runner
     let mut runner = Runner::new(endpoints);
     let start_time = Instant::now();
     let result = runner.run(test_config).await?;
-    let total_time = start_time.elapsed();
+    print_results(&result, start_time.elapsed());
+    Ok(if result.total_failed > 0 { 1 } else { 0 })
+}
 
+/// Keep the suites tagged `tag`. False (after saying so) when none is left.
+pub(super) fn select_tag(config: &mut TestConfig, tag: Option<&str>) -> bool {
+    let Some(target_tag) = tag else { return true };
+    config.suites.retain(|s| s.tags.iter().any(|t| t == target_tag));
+    if config.suites.is_empty() {
+        println!(
+            "{}",
+            style(format!("No suites found matching tag '{}'", target_tag)).yellow()
+        );
+        return false;
+    }
+    true
+}
+
+/// The console report of a finished run.
+pub(super) fn print_results(result: &TestRunResult, total_time: Duration) {
     // 5. Console Reporter
     println!("\n{}", style("Test Results:").bold().underlined());
 
@@ -153,12 +173,6 @@ pub async fn handle_test(
         ))
     );
     println!("Time:  {:.2}s", total_time.as_secs_f64());
-
-    if result.total_failed > 0 {
-        std::process::exit(1);
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -730,7 +730,11 @@ pub(super) async fn running_at(place: &Place) -> std::result::Result<(EngineReco
         return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("no sandbox is running for `{env}`; run `axiom infra sandbox up`")));
     };
     if live != Liveness::Running {
-        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox for `{env}` is {}; run `axiom infra sandbox up`", liveness_word(&live))));
+        let why = match &live {
+            Liveness::Stale(d) | Liveness::Hung(d) => format!(" ({d})"),
+            Liveness::Running | Liveness::Stopped => String::new(),
+        };
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the sandbox for `{env}` is {}{why}; run `axiom infra sandbox up`", liveness_word(&live))));
     }
     let deployer = sup
         .load_or_create_credentials()?

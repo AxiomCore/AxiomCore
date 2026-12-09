@@ -118,7 +118,7 @@ least one `deliver`, as a collection with the id
 | Setting | Value |
 | --- | --- |
 | Kind | `collection`: DynamoDB on AWS, Firestore on Google Cloud |
-| Key | `pk`, sort key `sk`, expiry attribute set |
+| Key schema and expiry | Managed by Axiom |
 | Physical name | Chosen by the usual naming rule, so two environments never share one |
 | Lease of a running task | 30 seconds |
 | Records kept | 1 day |
@@ -137,7 +137,7 @@ approval:
 | Grant | Reason |
 | --- | --- |
 | Send, receive, change visibility and delete on each routed queue (publish and consume on Google Cloud) | Delivering and acknowledging tasks |
-| Send to, receive from and delete on each routed queue's dead-letter queue | Dead letters and redrive |
+| Send, receive, change visibility and delete on each routed queue's dead-letter queue (publish to the dead-letter topic and consume on its subscription on Google Cloud) | Dead letters and redrive |
 | `kms:Decrypt` and `kms:GenerateDataKey` on the queue's key | `the queue is encrypted with a customer-managed key`, only for such a queue |
 | `get`, `put`, `delete` and `query` on `collection.$delivery.<workload>` | `delivery task records` |
 

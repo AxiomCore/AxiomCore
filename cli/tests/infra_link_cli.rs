@@ -143,6 +143,18 @@ impl Shop {
         Shop::new(&infra, &backend)
     }
 
+    /// The bucket variant plus a cache bound to the backend: the cloud
+    /// cache families have no core in this server yet.
+    fn cache_variant() -> Shop {
+        let bucket = Shop::bucket_variant();
+        let infra = std::fs::read_to_string(bucket.infra().join("main.acore")).unwrap();
+        let backend = std::fs::read_to_string(bucket.backend().join("main.acore")).unwrap();
+        let infra = format!("{infra}\ncache hot(memory: 1Gi)\n");
+        let at = backend.find("resource orders(").unwrap();
+        let backend = format!("{}resource hot(from: Infra.Caches.hot)\n{}", &backend[..at], &backend[at..]);
+        Shop::new(&infra, &backend)
+    }
+
     fn link(&self, args: &[&str]) -> Output {
         let mut all = vec!["infra", "link"];
         all.extend_from_slice(args);
@@ -588,8 +600,12 @@ fn b9_server_deployment_without_infrastructure_keeps_the_hand_written_path() {
 // ------------------------------------------------------------ axiom run
 
 #[test]
-fn b10_run_refuses_a_bucket_the_development_host_cannot_serve_before_start() {
-    let shop = Shop::bucket_variant();
+fn b10_run_refuses_a_cache_the_development_host_cannot_serve_before_start() {
+    // The bucket and the queue have cores in the development host now
+    // (no AIN362 for them). A bound cache has none, and the sandbox cannot
+    // realise one either: `axiom run` refuses it before start, naming only
+    // the cache. (AIN362 itself: `development_host_tests` in infra_link.rs.)
+    let shop = Shop::cache_variant();
     // DATABASE_URL points nowhere: the refusal must come before any database work.
     let out = axiom(
         &shop.backend(),
@@ -598,8 +614,9 @@ fn b10_run_refuses_a_bucket_the_development_host_cannot_serve_before_start() {
     );
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("AIN362"), "{}", text(&out));
-    assert!(err.contains("files") && err.contains("awsS3"), "{}", text(&out));
+    assert!(err.contains("cache.hot"), "{}", text(&out));
+    assert!(err.contains("AXINFRA_SANDBOX_CLASS") || err.contains("AIN362"), "{}", text(&out));
+    assert!(!err.contains("awsS3") && !err.contains("awsSqs"), "{}", text(&out));
     assert!(!err.contains("invalid.invalid"), "{}", text(&out));
     assert!(tree(&shop.generated()).is_empty());
 }

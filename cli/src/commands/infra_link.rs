@@ -41,12 +41,13 @@ const BACKEND_ARTIFACT: &str = ".axiom/contracts/backend.axiom";
 const DATABASE_ARTIFACT: &str = ".axiom/contracts/database.axiom";
 const BACKEND_ENTRY: &str = "main.acore";
 
-/// The providers the development host (`axiom run`) constructs
-/// (`axiom-runtime/server/src/providers.rs`, `ProviderSet::new_inner`). An
-/// adapter provider outside this set (`awsS3`, `awsSqs`, …) is refused before
-/// start with `AIN362` (DC2-7).
-pub const DEVELOPMENT_HOST_PROVIDERS: &[&str] =
-    &["database", "httpClient", "jsonSnapshot", "libsql", "localUpload", "memoryCache", "postgres", "publicConfiguration"];
+/// Whether the development host (`axiom run`) constructs `provider`. The
+/// set is the runtime's own (`axiom_server::providers::native_host_providers`:
+/// its fixed providers and the cloud families that have a core). A provider
+/// outside it is refused before start with `AIN362` (DC2-7).
+pub fn development_host_provides(provider: &str) -> bool {
+    axiom_server::providers::native_host_providers().contains(provider)
+}
 
 /// `--target` of `axiom infra link` and `axiom server deployment`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -731,7 +732,7 @@ pub fn check_providers(deployment: &Deployment) -> Result<()> {
     let missing: Vec<(&String, &String)> = deployment
         .bindings
         .iter()
-        .filter(|(_, b)| !DEVELOPMENT_HOST_PROVIDERS.contains(&b.provider.as_str()))
+        .filter(|(_, b)| !development_host_provides(&b.provider))
         .map(|(name, b)| (name, &b.provider))
         .collect();
     if missing.is_empty() {
@@ -1083,4 +1084,54 @@ pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance
         records.push(link_job(&job)?.output.record);
     }
     Ok(Some(records))
+}
+
+#[cfg(test)]
+mod development_host_tests {
+    use super::development_host_provides;
+
+    #[test]
+    fn development_host_providers_come_from_the_runtime() {
+        for p in ["awsS3", "gcpStorage", "awsSqs", "gcpPubSubQueue", "awsSns", "gcpPubSubTopic", "awsDynamoDb", "gcpFirestore"] {
+            assert!(development_host_provides(p), "{p}");
+        }
+        for p in ["database", "httpClient", "jsonSnapshot", "localUpload", "memoryCache", "postgres", "publicConfiguration"] {
+            assert!(development_host_provides(p), "{p}");
+        }
+        // No cache core on this host yet: still refused with AIN362.
+        for p in ["awsValkey", "gcpValkey", "nope"] {
+            assert!(!development_host_provides(p), "{p}");
+        }
+    }
+
+    fn binding(provider: &str) -> axiom_lib::backend::ProviderBinding {
+        axiom_lib::backend::ProviderBinding {
+            configuration_sha256: None,
+            secrets: Default::default(),
+            provider: provider.into(),
+            interface_sha256: String::new(),
+            configuration: Default::default(),
+        }
+    }
+
+    #[test]
+    fn ain362_names_only_the_providers_without_a_core() {
+        let mut deployment = axiom_lib::backend::Deployment {
+            format: axiom_lib::backend::DEPLOYMENT_FORMAT.into(),
+            plan_sha256: String::new(),
+            capabilities: Default::default(),
+            bindings: [("files", "awsS3"), ("orders", "awsSqs"), ("events", "gcpPubSubTopic")]
+                .into_iter()
+                .map(|(n, p)| (n.to_owned(), binding(p)))
+                .collect(),
+            grants: Default::default(),
+            authentication: None,
+            coordination: None,
+        };
+        super::check_providers(&deployment).unwrap();
+        deployment.bindings.insert("hot".into(), binding("awsValkey"));
+        let e = super::check_providers(&deployment).unwrap_err().to_string();
+        assert!(e.contains("AIN362") && e.contains("`hot` needs the awsValkey adapter"), "{e}");
+        assert!(!e.contains("awsS3") && !e.contains("awsSqs") && !e.contains("gcpPubSubTopic"), "{e}");
+    }
 }

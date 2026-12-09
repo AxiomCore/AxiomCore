@@ -603,14 +603,53 @@ async fn running_at(place: &Place) -> std::result::Result<(EngineRecord, infra_s
     Ok((record, deployer, sup))
 }
 
-async fn env_vars(place: &Place) -> Res {
+/// The four values a local process needs to reach the running AWS sandbox:
+/// endpoint, region and the sandbox deployer key.
+async fn aws_vars(place: &Place) -> std::result::Result<[(&'static str, String); 4], Fail> {
     let (record, deployer, _) = running_at(place).await?;
-    let vars = [
+    Ok([
         ("AWS_ENDPOINT_URL", record.endpoint.clone()),
         ("AWS_REGION", record.region.clone()),
         ("AWS_ACCESS_KEY_ID", deployer.access_key_id.clone()),
         ("AWS_SECRET_ACCESS_KEY", deployer.secret_access_key.clone()),
-    ];
+    ])
+}
+
+/// Process variables that would give the backend another AWS identity than
+/// the sandbox key (the host's signers read the process environment).
+const AWS_IDENTITY_VARIABLES: &[&str] = &[
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
+/// `axiom run` against a sandbox: give this process (and so the backend's
+/// cloud identity, read from the process environment) the sandbox's AWS
+/// endpoint, region and key, the values `axiom infra sandbox env` prints.
+/// Variables naming another AWS identity are removed first, so the
+/// backend never reaches a real account. Values are never printed.
+pub(crate) async fn use_aws_sandbox_identity(root: &Path, env: &str) -> Result<()> {
+    let place = Place { root: root.to_path_buf(), env: env.to_owned() };
+    let vars = aws_vars(&place).await.map_err(|f| anyhow::anyhow!("{}: {}", f.code, f.message))?;
+    for name in AWS_IDENTITY_VARIABLES {
+        std::env::remove_var(name);
+    }
+    for (name, value) in vars {
+        std::env::set_var(name, value);
+    }
+    Ok(())
+}
+
+async fn env_vars(place: &Place) -> Res {
+    let vars = aws_vars(place).await?;
     let human = vars.iter().map(|(k, v)| format!("export {k}={}", shell_quote(v))).collect::<Vec<_>>().join("\n");
     let map: serde_json::Map<String, Value> = vars.iter().map(|(k, v)| ((*k).to_owned(), Value::String(v.clone()))).collect();
     Ok(Done::ok(json!({"environment": place.env, "variables": map}), human))

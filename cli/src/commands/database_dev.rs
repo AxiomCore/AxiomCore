@@ -1540,6 +1540,13 @@ pub async fn run_backend_with(
         let mut backend = super::infra_link::read_backend(&root, &source_dir, &output, &plan_path, Some(&session.import))?;
         backend.plan = plan.clone();
         let dir = session.link(&backend)?;
+        // A binding to an AWS family signs with the host's cloud identity,
+        // which is the process environment: the sandbox's key, never the
+        // developer's own (GCP families on a loopback endpoint need none).
+        let deployment: Deployment = serde_json::from_slice(&std::fs::read(dir.join("deployment.json"))?)?;
+        if deployment.bindings.values().any(|b| b.provider.starts_with("aws")) {
+            super::infra_sandbox::use_aws_sandbox_identity(&session.import.infra_root, &session.environment).await?;
+        }
         let delivery = dir.join("delivery.json");
         let secrets = match std::fs::read_to_string(dir.join("secrets.toml")) {
             Ok(text) => {
@@ -1559,14 +1566,14 @@ pub async fn run_backend_with(
         };
         println!("Development API key: {token}");
         println!("Backend: http://{host}:{port}");
-        let server = super::serve::load_host_with_resolver(
-            &output,
-            &plan_path,
-            &dir.join("deployment.json"),
-            None,
-            delivery.is_file().then_some(delivery.as_path()),
-            secrets,
-        )?;
+        // Cloud provider cores build blocking HTTP clients, which must not be
+        // created on the async runtime (as `axiom server run` does).
+        let (output, plan_path, deployment_path) = (output.clone(), plan_path.clone(), dir.join("deployment.json"));
+        let delivery = delivery.is_file().then_some(delivery);
+        let server = tokio::task::spawn_blocking(move || {
+            super::serve::load_host_with_resolver(&output, &plan_path, &deployment_path, None, delivery.as_deref(), secrets)
+        })
+        .await??;
         let cancellation = axiom_server::invocation::InvocationCancellation::default();
         let token = cancellation.clone();
         tokio::spawn(async move {

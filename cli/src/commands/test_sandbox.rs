@@ -189,7 +189,8 @@ impl Setup {
         })?;
         let project = Project::load(&import.infra_root)?;
         let environment = project.environment(args.environment.as_deref())?;
-        // A live environment is refused (AIN112, DC4-8).
+        // A live environment is refused with the permanent AIN231 (DC8-1),
+        // before any credential is read.
         project.emulated(&environment)?;
         let plan = project.plan();
         // Classes before any engine: needsDocker or unsupported → exit 2.

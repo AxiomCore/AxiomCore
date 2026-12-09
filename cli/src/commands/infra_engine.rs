@@ -8,12 +8,17 @@
 //! lives in `<project>/.axiom/infrastructure/state`, outputs in
 //! `<project>/.axiom/infrastructure/<env>/outputs.json`.
 //!
-//! Only emulated environments are driven. A live environment is refused
-//! with `AIN112` before any credential or cloud is read (DC4-8). An emulated
-//! environment's AWS providers are bound to the running local sandbox with
-//! its minted deployer key; GCP providers (non-default `infra-gcp` feature,
-//! until the GCP sandbox engine exists) to the emulator named by
-//! `AXIOM_INFRA_GCP_ENDPOINT`.
+//! An emulated environment's AWS providers are bound to the running local
+//! sandbox with its minted deployer key; GCP providers to the emulator named
+//! by `AXIOM_INFRA_GCP_ENDPOINT`. State lives in the local store.
+//!
+//! A live environment (IF8, DC8-1 and §2.3) is driven by `plan`, `apply`,
+//! `destroy`, `drift`, `outputs` and `status`, in a fixed order: endpoint
+//! overrides refused (DC8-23); the credential of every provider the plan
+//! uses resolved (DC8-3, `infra_credentials`); the account guard (DC8-2);
+//! only then the state store of `[state]` (DC8-6) is read. Sandbox-only
+//! commands keep refusing a live environment, now with the permanent
+//! `AIN231`, before any credential is read.
 //!
 //! Conventions: `--json` prints exactly one JSON object on stdout; progress
 //! and human text go to stderr/stdout as in the other `infra` commands.
@@ -28,6 +33,8 @@ use infra_engine::{
     apply, decide, drift, plan, ApplyRequest, ApprovalDecision, ApprovalInput, EnvContext, LocalStateStore, PlanRequest, Planned,
     ProviderBinding, RunKind, StateStore, Target, WorkloadAuthority, WorkloadDerived, DriftFinding,
 };
+use infra_engine::{EnvironmentClass, LockInfo, LockRequest, StateLock, StoreDescription};
+use super::infra_credentials::{self as creds, GuardEndpoints, LiveEnv};
 use infra_model::change::{ChangeSet, RiskClass};
 use infra_model::codec::{Document, Timestamp};
 use infra_model::driver::Probe;
@@ -74,6 +81,13 @@ const DEFAULT_EMULATED_GCP_PROJECT: &str = "axiom-sandbox";
 const DEFAULT_EMULATED_GCP_REGION: &str = "us-central1";
 /// `Ctx::deadline_ms` for every driver call.
 const DEADLINE_MS: u64 = 600_000;
+/// `Ctx::deadline_ms` in a live environment: part 30 §5.3's `inProgress`
+/// ceiling (60 min).
+const LIVE_DEADLINE_MS: u64 = 3_600_000;
+/// The permanent refusal of a live environment by a sandbox-only command (DC8-1).
+pub const EMULATED_ONLY: &str = "AIN231";
+/// A store kind this build cannot open for the environment.
+pub const STATE_STORE_UNAVAILABLE: &str = "AXINFRA_STATE_STORE_UNAVAILABLE";
 
 // ---------------------------------------------------------------------------
 // Results
@@ -273,7 +287,7 @@ pub async fn run(start: &Path, command: EngineCommand<'_>, as_json: bool) -> Res
     emit(name, as_json, result)
 }
 
-async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
+pub(super) async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
     let project = Project::load(start)?;
     match command {
         EngineCommand::Plan { env, out, refresh } => {
@@ -322,6 +336,11 @@ impl Project {
         &self.infra.plan
     }
 
+    /// The project's `AxiomDeps.toml` (`[state]`, `[approvers]`).
+    pub(super) fn manifest(&self) -> &axiom_lib::deps_manifest::AxiomDepsManifestV2 {
+        &self.infra.manifest
+    }
+
     pub(super) fn root(&self) -> &Path {
         &self.infra.root
     }
@@ -331,24 +350,42 @@ impl Project {
         infra_link::select_environment(self.plan(), named, "--env").map_err(Fail::cli)
     }
 
-    /// The environment, refused with `AIN112` when it is live (DC4-8). Runs
-    /// before any credential, sandbox or cloud is read.
+    /// The environment, refused with the permanent `AIN231` when it is live:
+    /// for the commands that only make sense against a sandbox (`sandbox`,
+    /// `watch`, `show`, `test --sandbox`, `axiom run`; DC8-1). Runs before
+    /// any credential, sandbox or cloud is read.
     pub(super) fn emulated(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
-        let e = self.plan().environment(env).ok_or_else(|| Fail::new("AIN310", format!("environment `{env}` is not declared")))?;
+        let e = self.declared(env)?;
         if e.mode != PlanMode::Emulated {
             return Err(Fail::new(
-                "AIN112",
-                format!("`{env}` is a live environment; planning and applying live environments is available in a later release"),
+                EMULATED_ONLY,
+                format!("`{env}` is a live environment; this command runs only against an emulated environment (running a backend locally against a live account is not supported)"),
             ));
         }
         Ok(e)
     }
 
+    /// A declared environment, emulated or live (DC8-1 split).
+    pub(super) fn declared(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
+        self.plan().environment(env).ok_or_else(|| Fail::new("AIN310", format!("environment `{env}` is not declared")))
+    }
+
+    /// The emulated environments' file store.
     pub(super) fn store(&self) -> std::result::Result<LocalStateStore, Fail> {
         Ok(LocalStateStore::new(self.root().join(".axiom/infrastructure/state"))?)
     }
 
-    fn state(&self, cx: &EnvContext<'_>, store: &LocalStateStore) -> std::result::Result<State, Fail> {
+    /// The `[state]` row of a live environment (DC8-6): its store kind and,
+    /// for a bucket store, the row. `axiomCloud` when nothing is configured.
+    pub(super) fn state_config(&self, env: &str) -> (axiom_lib::deps_manifest::StateStoreKind, Option<&axiom_lib::deps_manifest::StateEnvironment>) {
+        use axiom_lib::deps_manifest::StateStoreKind;
+        let table = self.infra.manifest.state.as_ref();
+        let row = table.and_then(|t| t.environments.get(env));
+        let kind = row.map(|r| r.store).or_else(|| table.and_then(|t| t.default)).unwrap_or(StateStoreKind::AxiomCloud);
+        (kind, row)
+    }
+
+    pub(super) fn state(&self, cx: &EnvContext<'_>, store: &dyn StateStore) -> std::result::Result<State, Fail> {
         match store.read(&cx.env_key)? {
             Some(s) => Ok(s),
             None => Ok(cx.fresh_state(infra_model::codec::Uuid::new_v4()?, None)?),
@@ -537,13 +574,423 @@ fn gcp_binding(_plan: &Plan, _penv: &infra_model::plan::PlanEnvironment, provide
 }
 
 // ---------------------------------------------------------------------------
+// Live environments (IF8 §2.3)
+
+/// The state store an engine command uses: the local file store for an
+/// emulated environment, a bucket store for a live one (DC8-6, DC8-7).
+pub(super) enum Store {
+    Local(LocalStateStore),
+    S3(infra_state::S3StateStore),
+    Gcs(infra_state::GcsStateStore),
+}
+
+impl Store {
+    pub(super) fn as_dyn(&self) -> &dyn StateStore {
+        match self {
+            Self::Local(s) => s,
+            Self::S3(s) => s,
+            Self::Gcs(s) => s,
+        }
+    }
+
+    /// A change set's base serial was seen: a remote store refuses an older
+    /// object from now on as a rollback (STORE-S3 `observe_serial`,
+    /// STORE-GCS `note_serial`, S-G3).
+    pub(super) fn note_serial(&self, env_key: &str, serial: infra_model::codec::Dec) {
+        match self {
+            Self::Local(_) => {}
+            Self::S3(s) => s.observe_serial(env_key, serial),
+            Self::Gcs(s) => s.note_serial(env_key, serial),
+        }
+    }
+}
+
+/// A store whose writer lock records the operation (`apply`, `destroy`):
+/// the engine's `apply` calls `lock(key, holder)`, so the operation is added
+/// here (E-D79) and shows in `AXINFRA_STATE_LOCKED` and `state unlock`.
+pub(super) struct WithOperation<'a> {
+    pub(super) inner: &'a dyn StateStore,
+    pub(super) operation: &'static str,
+}
+
+impl StateStore for WithOperation<'_> {
+    fn kind(&self) -> infra_model::change::StateStore {
+        self.inner.kind()
+    }
+    fn describe(&self) -> StoreDescription {
+        self.inner.describe()
+    }
+    fn read(&self, environment_key: &str) -> infra_engine::EngineResult<Option<State>> {
+        self.inner.read(environment_key)
+    }
+    fn lock_with(&self, environment_key: &str, request: &LockRequest) -> infra_engine::EngineResult<Box<dyn StateLock>> {
+        let mut request = request.clone();
+        if request.operation.is_none() {
+            request.operation = Some(self.operation.to_owned());
+        }
+        self.inner.lock_with(environment_key, &request)
+    }
+    fn lock(&self, environment_key: &str, holder: &str) -> infra_engine::EngineResult<Box<dyn StateLock>> {
+        self.lock_with(environment_key, &LockRequest::new(holder).with_operation(self.operation))
+    }
+    fn inspect_lock(&self, environment_key: &str) -> infra_engine::EngineResult<Option<LockInfo>> {
+        self.inner.inspect_lock(environment_key)
+    }
+    fn break_lock(&self, environment_key: &str, lock_id: &str) -> infra_engine::EngineResult<Option<LockInfo>> {
+        self.inner.break_lock(environment_key, lock_id)
+    }
+}
+
+/// What a live binding learned: each provider's credential provenance (kind
+/// only) and the GCP drivers, for the plan-time custom-role budget.
+#[derive(Default)]
+pub(super) struct Live {
+    /// Provider id → credential source (log-safe).
+    pub(super) sources: BTreeMap<String, String>,
+    /// Some provider's credential came from CI federation (DC8-5).
+    pub(super) federated: bool,
+    /// Provider id → the caller principal the account guard saw (AWS), for
+    /// the no-self-approval rule (DC8-13).
+    pub(super) principals: BTreeMap<String, String>,
+    #[cfg(feature = "infra-gcp")]
+    gcp: BTreeMap<String, Arc<infra_gcp::GcpDriver>>,
+}
+
+/// An engine command's target, store and (live) credentials.
+pub(super) struct Bound {
+    pub(super) target: Target,
+    pub(super) run: Option<Running>,
+    pub(super) store: Store,
+    pub(super) live: Option<Live>,
+}
+
+/// The environment, the transport and the guard endpoints a live command
+/// uses. Tests in this crate replace them through [`test_live`]; the binary
+/// always reads the process environment and the public endpoints.
+struct LiveInputs {
+    env: LiveEnv,
+    guard: GuardEndpoints,
+    transport: Arc<dyn infra_state::Transport>,
+    #[cfg(test)]
+    store_endpoint: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE: std::cell::RefCell<Option<(LiveEnv, GuardEndpoints, Option<String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run live commands on this thread against `env`, fake guard endpoints and
+/// (optionally) a fake bucket endpoint (tests only).
+#[cfg(test)]
+pub(super) fn test_live(env: LiveEnv, guard: GuardEndpoints, store_endpoint: Option<String>) {
+    TEST_LIVE.with(|t| *t.borrow_mut() = Some((env, guard, store_endpoint)));
+}
+
+fn live_inputs() -> std::result::Result<LiveInputs, Fail> {
+    let io = |e: infra_engine::EngineError| Fail::new(e.code, e.message);
+    #[cfg(test)]
+    {
+        // Tests never see the real environment or a real endpoint: without
+        // `test_live`, an empty environment and a loopback-only transport.
+        let (env, guard, store_endpoint) = TEST_LIVE.with(|t| t.borrow().clone()).unwrap_or_else(|| {
+            (LiveEnv::from_pairs([("HOME", "/nonexistent"), ("AWS_EC2_METADATA_DISABLED", "true")]), GuardEndpoints::public(), None)
+        });
+        let transport = Arc::new(infra_state::ReqwestTransport::loopback_only().map_err(io)?);
+        Ok(LiveInputs { env, guard, transport, store_endpoint })
+    }
+    #[cfg(not(test))]
+    {
+        let transport = Arc::new(infra_state::ReqwestTransport::new().map_err(io)?);
+        Ok(LiveInputs { env: LiveEnv::from_process(), guard: GuardEndpoints::public(), transport })
+    }
+}
+
+/// The target of an engine command (`plan`, `apply`, `destroy`, `drift`):
+/// the sandbox binding and local store of an emulated environment, or the
+/// live binding of §2.3.
+pub(super) async fn engine_target(p: &Project, env: &str) -> std::result::Result<Bound, Fail> {
+    let penv = p.declared(env)?;
+    if penv.mode == PlanMode::Emulated {
+        let (target, run) = target(p, env).await?;
+        return Ok(Bound { target, run, store: Store::Local(p.store()?), live: None });
+    }
+    live_target(p, env, penv).await
+}
+
+/// A provider setting of `penv` as a string (parameters resolved).
+fn setting(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider: &str, name: &str) -> Option<String> {
+    use infra_model::value::TypedValue;
+    let s = penv.providers.iter().find(|x| x.provider == provider)?.settings.iter().find(|s| s.name == name)?;
+    let v = match &s.value {
+        TypedValue::Parameter(id) => {
+            let param = penv.parameters.iter().find(|x| &x.parameter == id).map(|x| x.value.clone());
+            param.or_else(|| plan.parameters.iter().find(|x| &x.id == id).and_then(|x| x.default.clone()))?
+        }
+        v => v.clone(),
+    };
+    match v {
+        TypedValue::String(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+/// §2.3: endpoint overrides refused; credentials of the providers the plan
+/// uses (and of the bucket store's provider) resolved; each checked by the
+/// account guard; drivers bound with no endpoint override (DC8-23); then the
+/// state store of `[state]` opened. Nothing reads state before the guard.
+async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvironment) -> std::result::Result<Bound, Fail> {
+    let plan = p.plan();
+    let inputs = live_inputs()?;
+    creds::refuse_endpoint_overrides(&inputs.env, env)?;
+    let (store_kind, store_row) = p.state_config(env);
+    let store = match store_kind {
+        axiom_lib::deps_manifest::StateStoreKind::Bucket => store_row,
+        axiom_lib::deps_manifest::StateStoreKind::Local => {
+            return Err(Fail::new("AIN232", format!("`{env}` is a live environment; its state cannot use the local store (set [state.{env}] store = \"bucket\")")));
+        }
+        axiom_lib::deps_manifest::StateStoreKind::AxiomCloud => {
+            return Err(Fail::new(
+                STATE_STORE_UNAVAILABLE,
+                format!(
+                    "`{env}` keeps its state in Axiom Cloud, which this version of the CLI cannot reach yet; configure a bucket store with [state.{env}] store = \"bucket\" in AxiomDeps.toml"
+                ),
+            ));
+        }
+    };
+    let row = store.ok_or_else(|| Fail::new("AIN135", format!("[state] has no row for `{env}` with store = \"bucket\"")))?;
+    let store_provider = row.provider.clone().ok_or_else(|| Fail::new("AIN135", format!("[state.{env}] needs a provider")))?;
+    // `[state]` names a root `provider` by name; plan ids are `provider.<name>`.
+    let store_provider = if store_provider.starts_with("provider.") { store_provider } else { format!("provider.{store_provider}") };
+    // The providers the plan uses, plus the store's.
+    let mut used: BTreeSet<String> = plan.resources.iter().map(|r| r.provider.clone()).collect();
+    used.insert(store_provider.clone());
+    let mut t = Target { deadline_ms: LIVE_DEADLINE_MS, ..Default::default() };
+    let mut live = Live::default();
+    let mut identities: BTreeMap<String, creds::Resolved> = BTreeMap::new();
+    for id in &used {
+        // The plan keeps only providers some resource uses (with their
+        // environment settings), so a store provider must carry resources.
+        let prov = plan.provider(id).ok_or_else(|| {
+            Fail::new(
+                "AIN135",
+                format!("[state.{env}] names provider `{id}`, which no resource of `{env}` uses, so its account and region are unknown; name a provider that carries resources"),
+            )
+        })?;
+        // Overrides and messages use the declared name (`AXIOM_INFRA_CLOUD_PROFILE`).
+        let name = id.strip_prefix("provider.").unwrap_or(id);
+        let resolved = creds::resolve(name, prov.kind, &inputs.env)?;
+        let (expected, region) = match prov.kind {
+            ProviderKind::Aws => (setting(plan, penv, id, "account"), setting(plan, penv, id, "region")),
+            _ => (setting(plan, penv, id, "project"), setting(plan, penv, id, "region")),
+        };
+        let what = if prov.kind == ProviderKind::Aws { "account" } else { "project" };
+        let expected = expected.ok_or_else(|| Fail::new("AIN310", format!("provider {name} has no {what} in `{env}`")))?;
+        let region = region.ok_or_else(|| Fail::new("AIN310", format!("provider {name} has no region in `{env}`")))?;
+        // DC8-2: the guard, off the async runtime (the transport blocks).
+        let (r, e, g, tr, envname) = (resolved.clone(), inputs.env.clone(), inputs.guard.clone(), inputs.transport.clone(), env.to_owned());
+        let (exp, reg) = (expected.clone(), region.clone());
+        let principal = tokio::task::spawn_blocking(move || creds::account_guard(&r, &envname, &exp, &reg, &g, tr.as_ref(), &e))
+            .await
+            .map_err(|e| Fail::new("AXINFRA_CLI", format!("the account check stopped: {e}")))??;
+        if let Some(principal) = principal {
+            live.principals.insert(id.clone(), principal);
+        }
+        live.federated |= resolved.provenance.is_federated();
+        live.sources.insert(name.to_owned(), resolved.source.clone());
+        if plan.resources.iter().any(|r| &r.provider == id) {
+            let b = live_binding(plan, penv, id, &resolved, &region, &expected, &mut live)?;
+            t.providers.insert(id.clone(), b);
+        }
+        identities.insert(id.clone(), resolved);
+    }
+    let store = bucket_store(p, env, row, &store_provider, &identities[&store_provider], &inputs)?;
+    Ok(Bound { target: t, run: None, store, live: Some(live) })
+}
+
+/// The driver binding of one live provider: public endpoints only.
+fn live_binding(
+    plan: &Plan,
+    penv: &infra_model::plan::PlanEnvironment,
+    id: &str,
+    resolved: &creds::Resolved,
+    region: &str,
+    account: &str,
+    live: &mut Live,
+) -> std::result::Result<ProviderBinding, Fail> {
+    match &resolved.identity {
+        creds::Identity::Aws(identity) => {
+            // Tests never reach a real endpoint: their live drivers call the
+            // test's fake (or a closed loopback port).
+            #[cfg(test)]
+            let endpoint = Some(TEST_LIVE.with(|t| t.borrow().as_ref().and_then(|x| x.2.clone())).unwrap_or_else(|| "http://127.0.0.1:9".to_owned()));
+            #[cfg(not(test))]
+            let endpoint = None;
+            let config = infra_aws::AwsDriverConfig { endpoint, ..Default::default() };
+            let driver = Arc::new(infra_aws::AwsDriver::new(identity.clone(), config));
+            Ok(ProviderBinding::from_plan(plan, penv, id, driver, None, region, account)?)
+        }
+        creds::Identity::Google(identity) => gcp_live_binding(plan, penv, id, identity, region, account, live),
+    }
+}
+
+#[cfg(feature = "infra-gcp")]
+fn gcp_live_binding(
+    plan: &Plan,
+    penv: &infra_model::plan::PlanEnvironment,
+    id: &str,
+    identity: &Arc<infra_signers::google::GoogleIdentity>,
+    region: &str,
+    project: &str,
+    live: &mut Live,
+) -> std::result::Result<ProviderBinding, Fail> {
+    use infra_signers::google::{scopes, GoogleSigner};
+    let mut config = infra_gcp::GcpConfig::new(GoogleSigner::new(identity.clone(), [scopes::CLOUD_PLATFORM]));
+    config.endpoints = None;
+    // Tests never reach a real endpoint (see `live_binding`).
+    #[cfg(test)]
+    {
+        let url = TEST_LIVE.with(|t| t.borrow().as_ref().and_then(|x| x.2.clone())).unwrap_or_else(|| "http://127.0.0.1:9".to_owned());
+        config.endpoints = Some(infra_gcp::Endpoints::single(&url));
+    }
+    // §2.3: the live poll budget (15 min, at most 10 s between polls).
+    config.poll = infra_gcp::PollPolicy {
+        initial: std::time::Duration::from_millis(500),
+        max: std::time::Duration::from_secs(10),
+        budget: std::time::Duration::from_secs(15 * 60),
+        max_polls: 1_000,
+    };
+    // GCP-D37: the live binding serves the derived workload identities.
+    config.workload_identities = true;
+    let driver = Arc::new(infra_gcp::GcpDriver::new(config).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.to_string()))?);
+    live.gcp.insert(id.to_owned(), driver.clone());
+    Ok(ProviderBinding::from_plan(plan, penv, id, driver, None, region, project)?)
+}
+
+#[cfg(not(feature = "infra-gcp"))]
+fn gcp_live_binding(
+    _plan: &Plan,
+    _penv: &infra_model::plan::PlanEnvironment,
+    id: &str,
+    _identity: &Arc<infra_signers::google::GoogleIdentity>,
+    _region: &str,
+    _project: &str,
+    _live: &mut Live,
+) -> std::result::Result<ProviderBinding, Fail> {
+    Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("provider `{id}` (gcp) has no driver in this build")))
+}
+
+/// The bucket store of a live environment (DC8-6, DC8-9, DC8-10): S3 with
+/// AWS KMS, or GCS with Cloud KMS, signed with the store provider's
+/// credential.
+fn bucket_store(
+    p: &Project,
+    env: &str,
+    row: &axiom_lib::deps_manifest::StateEnvironment,
+    provider: &str,
+    resolved: &creds::Resolved,
+    inputs: &LiveInputs,
+) -> std::result::Result<Store, Fail> {
+    let plan = p.plan();
+    let penv = p.declared(env)?;
+    let malformed = |m: String| Fail::new("AIN135", m);
+    let bucket = row.bucket.clone().ok_or_else(|| malformed(format!("[state.{env}] needs a bucket")))?;
+    let key = row.key.clone().ok_or_else(|| malformed(format!("[state.{env}] needs a key (the KMS key that wraps each data key)")))?;
+    let prefix = row.prefix.clone().unwrap_or_default();
+    let transport = inputs.transport.clone();
+    let state_err = |e: infra_engine::EngineError| Fail::new(e.code, e.message);
+    match &resolved.identity {
+        creds::Identity::Aws(identity) => {
+            use infra_signers::aws::{AwsSigner, SigningSettings};
+            let region = setting(plan, penv, provider, "region").ok_or_else(|| Fail::new("AIN310", format!("provider {provider} has no region in `{env}`")))?;
+            // A key ARN names its own region; an alias or id is in the bucket's.
+            let key_region = key.strip_prefix("arn:aws:kms:").and_then(|r| r.split(':').next()).filter(|r| !r.is_empty()).unwrap_or(&region).to_owned();
+            creds::refresh(&AwsSigner::new(identity.clone(), SigningSettings::s3(region.clone())), transport.as_ref(), provider, &inputs.env)?;
+            let kms_signer = Arc::new(AwsSigner::new(identity.clone(), SigningSettings::new("kms", key_region.clone())));
+            #[allow(unused_mut)]
+            let mut kms = infra_state::AwsKms::new(key, &key_region, kms_signer, transport.clone());
+            let location = infra_state::S3Location { bucket, prefix, namespace: plan.namespace.clone(), region: region.clone() };
+            let signer = Arc::new(AwsSigner::new(identity.clone(), SigningSettings::s3(region)));
+            #[cfg(test)]
+            if let Some(url) = &inputs.store_endpoint {
+                kms = kms.with_test_endpoint(url).map_err(state_err)?;
+            }
+            #[allow(unused_mut)]
+            let mut store = infra_state::S3StateStore::new(location, signer, transport, Arc::new(kms)).map_err(state_err)?;
+            #[cfg(test)]
+            if let Some(url) = &inputs.store_endpoint {
+                store = store.with_test_endpoint(url).map_err(state_err)?;
+            }
+            Ok(Store::S3(store))
+        }
+        creds::Identity::Google(identity) => {
+            use infra_signers::google::GoogleSigner;
+            let kms_signer = Arc::new(GoogleSigner::new(identity.clone(), [infra_state::kms::GCP_KMS_SCOPE]));
+            #[allow(unused_mut)]
+            let mut kms = infra_state::GcpKms::new(key, kms_signer, transport.clone()).map_err(state_err)?;
+            let location = infra_state::GcsLocation::new(bucket, prefix, plan.namespace.clone()).map_err(state_err)?;
+            let signer = Arc::new(GoogleSigner::new(identity.clone(), [infra_state::gcs::GCS_SCOPE]));
+            #[cfg(test)]
+            if let Some(url) = &inputs.store_endpoint {
+                kms = kms.with_test_endpoint(url).map_err(state_err)?;
+            }
+            #[allow(unused_mut)]
+            let mut store = infra_state::GcsStateStore::new(location, Arc::new(kms), signer, transport);
+            #[cfg(test)]
+            if let Some(url) = &inputs.store_endpoint {
+                store = store.with_test_endpoint(url).map_err(state_err)?;
+            }
+            Ok(Store::Gcs(store))
+        }
+    }
+}
+
+/// IDENT-GCP: `AIN205` at plan time. The derived identities of a live GCP
+/// provider may not push the project's custom roles past 300; checked with
+/// one `iam.roles.list` per provider before anything is applied.
+#[cfg(feature = "infra-gcp")]
+async fn check_gcp_role_budget(p: &Project, env: &str, bound: &Bound, authority: Option<&[WorkloadAuthority]>) -> std::result::Result<(), Fail> {
+    let Some(live) = &bound.live else { return Ok(()) };
+    let Some(authority) = authority else { return Ok(()) };
+    if live.gcp.is_empty() {
+        return Ok(());
+    }
+    let grants = infra_engine::identities::requested_grants(authority);
+    let serving = infra_engine::identities::serving_providers(&bound.target);
+    let cx = EnvContext::new(p.plan(), env, None)?.with_identities(&grants, &serving)?;
+    for (provider, driver) in &live.gcp {
+        let props: Vec<&infra_model::driver::Properties> = cx
+            .resources
+            .values()
+            .filter(|r| r.kind == infra_model::ResourceKind::Identity && &r.provider == provider)
+            .map(|r| &r.properties)
+            .collect();
+        if props.is_empty() {
+            continue;
+        }
+        let b = bound.target.binding(provider)?;
+        let ctx = bound.target.ctx(b, PlanMode::Live, ownership(&p.plan().namespace, &cx.env_key, "identity", ""));
+        driver.check_custom_role_budget(&ctx, &props).await.map_err(|e| {
+            let code = if e.provider_code.starts_with("AIN") { e.provider_code.clone() } else { "AXINFRA_PROVIDER_ERROR".to_owned() };
+            Fail::new(code, format!("provider {provider}: {}", e.message))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "infra-gcp"))]
+async fn check_gcp_role_budget(_p: &Project, _env: &str, _bound: &Bound, _authority: Option<&[WorkloadAuthority]>) -> std::result::Result<(), Fail> {
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // plan, apply, destroy
 
-fn now() -> std::result::Result<Timestamp, Fail> {
+pub(super) fn now() -> std::result::Result<Timestamp, Fail> {
     Timestamp::parse(&infra_sandbox::util::now_rfc3339()).ok_or_else(|| Fail::new("AXINFRA_CLI", "the system clock is unreadable"))
 }
 
-fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
+pub(super) fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
     let actions: Vec<Value> = c
         .actions
         .iter()
@@ -579,7 +1026,7 @@ fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
     })
 }
 
-fn change_human(c: &ChangeSet, sha: &str) -> String {
+pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
     let mut s = format!("Change set for `{}` ({}):\n", c.environment, &sha[..12]);
     if c.actions.is_empty() {
         s.push_str("  no resources\n");
@@ -616,27 +1063,58 @@ fn change_human(c: &ChangeSet, sha: &str) -> String {
 }
 
 pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
+    let store = p.store()?;
+    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
+    compute_with(p, env, target, &store, imports, destroy, refresh, &inputs).await
+}
+
+/// [`compute`] against any store, with the link inputs already gathered.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compute_with(
+    p: &Project,
+    env: &str,
+    target: &Target,
+    store: &dyn StateStore,
+    imports: &[ImportedOutputs],
+    destroy: bool,
+    refresh: bool,
+    inputs: &LinkInputs,
+) -> std::result::Result<Planned, Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
-    let store = p.store()?;
-    let state = p.state(&cx, &store)?;
-    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
+    let state = p.state(&cx, store)?;
     let mut req = PlanRequest::new(plan_doc, env, &state, now()?);
+    req.store = store.kind();
     req.destroy = destroy;
     req.refresh = refresh;
     req.cli = CLI_VERSION.into();
     req.imports = imports.to_vec();
-    req.authority = inputs.authority;
-    req.derived = inputs.derived;
+    if !destroy {
+        req.authority = inputs.authority.clone();
+        req.derived = inputs.derived.clone();
+    }
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
 
+/// What a live command reports about its binding (never a credential).
+pub(super) fn live_json(bound: &Bound) -> Value {
+    match &bound.live {
+        Some(live) => json!({"credentials": live.sources, "store": bound.store.as_dyn().describe().to_string(), "runKind": if live.federated { "ci" } else { "auto" }}),
+        None => Value::Null,
+    }
+}
+
 async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> Res {
-    let (target, _run) = target(p, env).await?;
+    let bound = engine_target(p, env).await?;
     let imports = p.imports(env)?;
-    let planned = compute(p, env, &target, &imports, false, refresh).await?;
+    let inputs = p.link_inputs(env).await?;
+    check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
+    let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, &inputs).await?;
     let sha = planned.change_sha256.to_hex();
     let mut j = change_json(&planned.change_set, &sha, &planned.notes);
+    if bound.live.is_some() {
+        j["live"] = live_json(&bound);
+    }
     let mut human = change_human(&planned.change_set, &sha);
     if let Some(path) = out {
         let bytes = planned.change_set.to_canonical_bytes()?;
@@ -648,7 +1126,21 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
 }
 
 pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
-    let (target, run) = target(p, env).await?;
+    let class = EnvironmentClass::of(p.declared(env)?, None);
+    // DC8-14: a protected environment applies only a saved change set, whose
+    // bytes are what was approved. Refused before any credential is read.
+    if class == EnvironmentClass::Protected && (change_file.is_none() || destroy) {
+        let what = if destroy { "`destroy` is not available in a protected environment; remove the resources from the source, then" } else { "apply only a saved, approved change set:" };
+        return Err(Fail::new(
+            "AXINFRA_CHANGE_APPROVAL_REQUIRED",
+            format!(
+                "`{env}` is protected; {what} run `axiom infra plan --env {env} --out change.json`, approve it with `axiom infra approve --env {env} change.json`, then `axiom infra apply --env {env} --plan change.json`"
+            ),
+        )
+        .exit(exit::APPROVAL));
+    }
+    let bound = engine_target(p, env).await?;
+    let (target, run, store, live) = (&bound.target, &bound.run, &bound.store, &bound.live);
     // Part 70 §3.3: an apply holds the sandbox lock, so `up`, `reset`,
     // `down` and `destroy` wait for it (and it waits for them).
     let _sandbox_lock = match &run {
@@ -657,43 +1149,58 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     };
     let plan_doc = p.plan();
     let imports = p.imports(env)?;
+    let cx = EnvContext::new(plan_doc, env, None)?;
+    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let (change, notes) = match change_file {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| Fail::new("AXINFRA_CLI", format!("read {}: {e}", path.display())))?;
-            (ChangeSet::from_canonical_bytes(&bytes)?, Vec::new())
+            let change = ChangeSet::from_canonical_bytes(&bytes)?;
+            // The change set's base serial has been seen: a remote store
+            // refuses an older object from now on (rollback, S-G3).
+            store.note_serial(&cx.env_key, change.state.serial);
+            (change, Vec::new())
         }
         None => {
-            let planned = compute(p, env, &target, &imports, destroy, false).await?;
+            check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
+            let planned = compute_with(p, env, target, store.as_dyn(), &imports, destroy, false, &inputs).await?;
             (planned.change_set, planned.notes)
         }
     };
     let sha = change.change_sha256()?.to_hex();
-    let cx = EnvContext::new(plan_doc, env, None)?;
     let mut base = change_json(&change, &sha, &notes);
-    let allowed = flags.allowed();
-    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none();
-    let decision = decide(&ApprovalInput {
-        change: &change,
-        class: cx.class,
-        run: if interactive { RunKind::Interactive } else { RunKind::Ci },
-        flags: &allowed,
-        confirmed: false,
-        hash_approval: None,
-        runner: "axiom",
-        now_unix: infra_sandbox::util::unix_now(),
-    });
-    let approved = match decision {
-        ApprovalDecision::Approved(a) => a,
-        ApprovalDecision::NeedsConfirmation { risks } => {
-            return Err(Fail::new(
-                "AXINFRA_CHANGE_APPROVAL_REQUIRED",
-                format!("the change set has {} flagged risk(s); pass the --allow-* switches it lists", risks.len()),
-            )
-            .exit(exit::APPROVAL)
-            .data(base));
-        }
-        ApprovalDecision::Refused(e) => return Err(Fail::from(e).exit(exit::APPROVAL).data(base)),
+    let mut allowed = flags.allowed();
+    // DC8-15: in a protected environment the hash is the approval; the
+    // switches are ignored, with a warning.
+    if class == EnvironmentClass::Protected && !allowed.is_empty() {
+        let ignored: Vec<&str> = allowed.iter().filter_map(|c| c.flag()).collect();
+        eprintln!("warning: `{env}` is protected; {} ignored (the approved change set decides)", ignored.join(" "));
+        base["ignoredFlags"] = json!(ignored);
+        allowed.clear();
+    }
+    // DC8-5: a federated credential makes the run CI even with a terminal.
+    // Tests never prompt.
+    let federated = live.as_ref().is_some_and(|l| l.federated);
+    let interactive = !cfg!(test) && std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none() && !federated;
+    let run_kind = if interactive { RunKind::Interactive } else { RunKind::Ci };
+    // DC8-13: the hash approval record comes from the store's signed
+    // approvals (protected environments only). In CI, a run whose own
+    // identity is the approver's registered principal is that approver
+    // (no self-approval).
+    let hash_approval = if class == EnvironmentClass::Protected {
+        super::infra_approve::stored_approval(p, env, store, &change).map_err(|f| f.data(base.clone()))?
+    } else {
+        None
     };
+    let runner = super::infra_approve::runner(live.as_ref(), hash_approval.as_ref());
+    if let Some(a) = &hash_approval {
+        base["hashApproval"] = json!({"approver": a.approver, "expiresAt": a.expires_at_unix, "revoked": a.revoked});
+    }
+    let decision = Decision { change: &change, class: cx.class, run: run_kind, allowed: &allowed, hash_approval: hash_approval.as_ref(), runner: &runner };
+    let approved = decide_apply(&decision, &mut || {
+        eprint!("{}", change_human(&change, &sha));
+        confirm_typed(env)
+    })
+    .map_err(|f| f.data(base.clone()))?;
     if flags.strict_flags {
         let missing: BTreeSet<String> =
             change.risks.iter().filter(|r| r.flag.is_some() && !allowed.contains(&r.class)).filter_map(|r| r.flag.clone()).collect();
@@ -708,27 +1215,33 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             .data(base));
         }
     }
-    let store = p.store()?;
-    if let Some(r) = &run {
+    if let Some(r) = run {
         let _ = r.sup.set_status(SandboxStatus::Applying, Some(&change.plan_sha256.to_hex()));
     }
     // Producer outputs are read again just before apply: the engine refuses
     // a change set whose imports moved since it was planned.
     let imports = p.imports(env)?;
-    let mut req = ApplyRequest::new(plan_doc, &change, &approved, &store);
+    // E-D79: the writer lock records the operation.
+    let locking = WithOperation { inner: store.as_dyn(), operation: if destroy { "destroy" } else { "apply" } };
+    let mut req = ApplyRequest::new(plan_doc, &change, &approved, &locking);
     req.holder = format!("axiom pid {}", std::process::id());
     req.imports = imports.clone();
     // The derived inputs the change set was planned with (schedules); a
     // destroy derives nothing.
-    req.derived = if destroy { None } else { p.link_inputs(env).await?.derived };
-    let summary = match apply(&req, &target).await {
+    req.derived = if destroy { None } else { inputs.derived.clone() };
+    if live.is_some() {
+        base["live"] = live_json(&bound);
+    }
+    let summary = match apply(&req, target).await {
         Ok(s) => s,
         Err(e) => {
-            if let Some(r) = &run {
+            if let Some(r) = run {
                 let _ = r.sup.set_status(SandboxStatus::Ready, None);
             }
             let fail = Fail::from(e);
-            apply_event(p, env, &change, &sha, Some(&fail));
+            if live.is_none() {
+                apply_event(p, env, &change, &sha, Some(&fail));
+            }
             return Err(fail.data(base));
         }
     };
@@ -769,18 +1282,22 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
         human.push_str(&format!("Retained (left in the cloud, rows removed): {}\n", retained.join(", ")));
     }
     if let Some(e) = summary.error() {
-        if let Some(r) = &run {
+        if let Some(r) = run {
             let _ = r.sup.set_status(SandboxStatus::Ready, None);
         }
         eprint!("{human}");
         let fail = Fail::new(e.code, e.message);
-        apply_event(p, env, &change, &sha, Some(&fail));
+        if live.is_none() {
+            apply_event(p, env, &change, &sha, Some(&fail));
+        }
         return Err(fail.data(base));
     }
-    apply_event(p, env, &change, &sha, None);
+    if live.is_none() {
+        apply_event(p, env, &change, &sha, None);
+    }
     // Local servers of resources that have no row any more (retained) stop.
-    {
-        let state = store.read(&cx.env_key).ok().flatten();
+    if live.is_none() {
+        let state = store.as_dyn().read(&cx.env_key).ok().flatten();
         match infra_local::stop_unlisted(p.root(), &plan_doc.namespace, &cx.env_key, state.as_ref()).await {
             Ok(stopped) if !stopped.is_empty() => {
                 human.push_str(&format!("Stopped local database server(s), data kept: {}\n", stopped.join(", ")));
@@ -790,7 +1307,7 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             Err(e) => base["localStopError"] = json!(e.to_string()),
         }
         if let (true, Some(state)) = (run.is_none(), &state) {
-            let probes = infra_local::probe_rows(&target, &plan_doc.namespace, &cx.env_key, state).await;
+            let probes = infra_local::probe_rows(target, &plan_doc.namespace, &cx.env_key, state).await;
             if !probes.is_empty() {
                 for pr in &probes {
                     human.push_str(&format!("  probe {} {}\n", pr["resource"].as_str().unwrap_or(""), pr["probe"].as_str().unwrap_or("")));
@@ -799,23 +1316,25 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             }
         }
     }
-    // Outputs of the environment, for consumers, the link step and frontend builds.
-    match write_outputs(p, env, &target, &imports, destroy) {
+    // Outputs of the environment, for consumers, the link step and frontend
+    // builds; with the attributes read from external and Terraform-owned
+    // rows (EXTENG).
+    match write_outputs_with(p, env, target, store.as_dyn(), &imports, destroy, &summary.reads) {
         Ok(Some(path)) => {
             base["outputsPath"] = json!(path);
             human.push_str(&format!("Outputs: {}\n", path.display()));
         }
         Ok(None) => {}
         Err(f) => {
-            if let Some(r) = &run {
+            if let Some(r) = run {
                 let _ = r.sup.set_status(SandboxStatus::Ready, None);
             }
             return Err(f.data(base));
         }
     }
-    if let Some(r) = &run {
+    if let Some(r) = run {
         let _ = r.sup.set_status(SandboxStatus::Applied, Some(&change.plan_sha256.to_hex()));
-        match fidelity_report(p, env, &target, r).await {
+        match fidelity_report(p, env, target, r).await {
             Ok((j, h)) => {
                 base["fidelity"] = j;
                 human.push_str(&h);
@@ -850,6 +1369,57 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
         }
     }
     Ok(Done::ok(base, human))
+}
+
+/// What decides whether a change set may be applied (C8-9).
+pub(super) struct Decision<'a> {
+    pub(super) change: &'a ChangeSet,
+    pub(super) class: EnvironmentClass,
+    pub(super) run: RunKind,
+    /// Risk classes whose switch counts (cleared in protected environments).
+    pub(super) allowed: &'a BTreeSet<RiskClass>,
+    pub(super) hash_approval: Option<&'a infra_engine::HashApproval>,
+    pub(super) runner: &'a str,
+}
+
+/// The D4 table for `apply` (part 50 §4.2): automatic in emulated
+/// environments; in staging the switches, or (a person at a terminal) the
+/// typed environment name that `confirm` asks for; in protected ones the
+/// hash approval only. Refusals exit 4.
+pub(super) fn decide_apply(d: &Decision<'_>, confirm: &mut dyn FnMut() -> std::result::Result<bool, Fail>) -> std::result::Result<infra_engine::Approved, Fail> {
+    let input = |confirmed: bool| ApprovalInput {
+        change: d.change,
+        class: d.class,
+        run: d.run,
+        flags: d.allowed,
+        confirmed,
+        hash_approval: d.hash_approval,
+        runner: d.runner,
+        now_unix: infra_sandbox::util::unix_now(),
+    };
+    let mut decision = decide(&input(false));
+    // DC8-14: staging asks a person at a terminal to type the environment name.
+    if matches!(decision, ApprovalDecision::NeedsConfirmation { .. }) && d.run == RunKind::Interactive && d.class == EnvironmentClass::Staging && confirm()? {
+        decision = decide(&input(true));
+    }
+    match decision {
+        ApprovalDecision::Approved(a) => Ok(a),
+        ApprovalDecision::NeedsConfirmation { risks } => Err(Fail::new(
+            "AXINFRA_CHANGE_APPROVAL_REQUIRED",
+            format!("the change set has {} flagged risk(s) and the environment name was not typed; nothing was applied", risks.len()),
+        )
+        .exit(exit::APPROVAL)),
+        ApprovalDecision::Refused(e) => Err(Fail::from(e).exit(exit::APPROVAL)),
+    }
+}
+
+/// DC8-14: a person at a terminal confirms a staging change set by typing
+/// the environment's name. Anything else leaves it unapproved.
+pub(super) fn confirm_typed(env: &str) -> std::result::Result<bool, Fail> {
+    eprint!("Type the environment name `{env}` to apply this change set: ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| Fail::new("AXINFRA_CLI", format!("read the confirmation: {e}")))?;
+    Ok(line.trim() == env)
 }
 
 /// One `events.jsonl` line for an apply in a sandbox (DC5-5): `apply` with
@@ -963,22 +1533,53 @@ pub(crate) async fn delivery_env(
 /// Write `outputs.json` after a complete apply (removed after a destroy
 /// that left no rows). Returns the path written.
 pub(super) fn write_outputs(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool) -> std::result::Result<Option<PathBuf>, Fail> {
-    let cx = EnvContext::new(p.plan(), env, None)?;
     let store = p.store()?;
+    write_outputs_with(p, env, target, &store, imports, destroy, &BTreeMap::new())
+}
+
+/// [`write_outputs`] from any store, with the attributes an apply read from
+/// rows it keeps no state for (`ApplySummary::reads`).
+pub(super) fn write_outputs_with(
+    p: &Project,
+    env: &str,
+    target: &Target,
+    store: &dyn StateStore,
+    imports: &[ImportedOutputs],
+    destroy: bool,
+    reads: &BTreeMap<String, infra_model::driver::Attributes>,
+) -> std::result::Result<Option<PathBuf>, Fail> {
+    let cx = EnvContext::new(p.plan(), env, None)?;
     let path = p.env_dir(env).join("outputs.json");
     let state = store.read(&cx.env_key)?;
     let empty = state.as_ref().is_none_or(|s| s.resources.is_empty());
+    let approved = p.env_dir(env).join(infra_link::APPROVED_FILE);
     if destroy && empty {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Fail::new("AXINFRA_CLI", format!("remove {}: {e}", path.display()))),
+        for f in [&path, &approved] {
+            match std::fs::remove_file(f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Fail::new("AXINFRA_CLI", format!("remove {}: {e}", f.display()))),
+            }
         }
         return Ok(None);
     }
     let Some(state) = state else { return Ok(None) };
-    let outputs: Outputs = infra_engine::outputs::outputs(p.plan(), &state, target, imports)?;
+    let outputs: Outputs = infra_engine::outputs::outputs_with_reads(p.plan(), &state, target, imports, reads)?;
     let bytes = Document::to_canonical_bytes(&outputs)?;
+    // A live link reads the approved authority beside the outputs, so it
+    // needs no credential (IF8 DC8-1).
+    if state.mode == PlanMode::Live {
+        let file = infra_link::ApprovedFile {
+            format: infra_link::APPROVED_FORMAT.into(),
+            namespace: state.namespace.clone(),
+            environment: state.environment.clone(),
+            state: infra_model::change::StateSerialRef { lineage: state.lineage.clone(), serial: state.serial },
+            approved_authority: state.approved_authority.clone(),
+        };
+        let mut a = serde_json::to_vec_pretty(&file).map_err(|e| Fail::new("AXINFRA_CLI", format!("encode {}: {e}", approved.display())))?;
+        a.push(b'\n');
+        write_private(&approved, &a)?;
+    }
     write_private(&path, &bytes)?;
     Ok(Some(path))
 }
@@ -1066,17 +1667,17 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
 // drift, outputs, status
 
 async fn cmd_drift(p: &Project, env: &str) -> Res {
-    let (target, _run) = target(p, env).await?;
+    let bound = engine_target(p, env).await?;
+    let target = &bound.target;
     let cx = EnvContext::new(p.plan(), env, None)?;
-    let store = p.store()?;
-    let Some(state) = store.read(&cx.env_key)? else {
+    let Some(state) = bound.store.as_dyn().read(&cx.env_key)? else {
         return Ok(Done::ok(json!({"environment": env, "entries": [], "rows": 0, "note": "no state yet"}), format!("No state for `{env}`; nothing to compare")));
     };
     // Derived rows (schedules, delivery record stores) are compared like
     // declared ones.
     let derived = p.link_inputs(env).await?.derived;
     let cx = cx.with_derived(derived.as_deref(), &state)?;
-    let report = drift(&cx, &state, &target, 1).await?;
+    let report = drift(&cx, &state, target, 1).await?;
     let entries: Vec<Value> = report
         .entries
         .iter()
@@ -1125,7 +1726,8 @@ fn finding_text(f: &DriftFinding) -> String {
 }
 
 fn cmd_outputs(p: &Project, env: &str) -> Res {
-    p.emulated(env)?;
+    // Live environments too: the outputs file of the last apply (DC8-1).
+    p.declared(env)?;
     let dir = p.env_dir(env);
     let Some(outputs) = infra_link::read_outputs(&dir).map_err(Fail::cli)? else {
         return Err(Fail::new("AXINFRA_OUTPUTS_MISSING", format!("`{env}` has no outputs yet; run `axiom infra apply --env {env}`")));
@@ -1172,8 +1774,20 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
         let e = plan_doc.environment(name).ok_or_else(|| Fail::new("AIN310", format!("environment `{name}` is not declared")))?;
         let mode = if e.mode == PlanMode::Emulated { "emulated" } else { "live" };
         if e.mode != PlanMode::Emulated {
-            rows.push(json!({"environment": name, "mode": mode, "state": Value::Null}));
-            human.push_str(&format!("  {name:<12} live      (planned and applied in a later release)\n"));
+            // Reads no credential: the configured store and the outputs of
+            // the last apply. `plan --env` reads the state itself.
+            let (kind, row) = p.state_config(name);
+            let location = row.and_then(|r| r.bucket.as_ref().map(|b| format!("{b}/{}", r.prefix.clone().unwrap_or_default())));
+            let outputs = p.env_dir(name).join("outputs.json");
+            let protected = e.protected;
+            rows.push(json!({"environment": name, "mode": mode, "protected": protected, "state": Value::Null,
+                             "store": {"kind": kind.as_str(), "location": location}, "outputs": outputs.is_file().then_some(&outputs)}));
+            let store_text = match &location {
+                Some(l) => format!("{} store {l}", kind.as_str()),
+                None => format!("{} store", kind.as_str()),
+            };
+            let outputs_text = if outputs.is_file() { "outputs written" } else { "no outputs yet" };
+            human.push_str(&format!("  {name:<12} live{}  {store_text}; {outputs_text}; run `axiom infra plan --env {name}` to read its state\n", if protected { ", protected" } else { "" }));
             continue;
         }
         let cx = EnvContext::new(plan_doc, name, None)?;
@@ -1394,23 +2008,189 @@ mod tests {
         environment dev(mode: EnvironmentMode.emulated)\n\
         environment production(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-1\", account: Parameters.account)\n}\n";
 
+    /// C8-10: sandbox-only commands refuse a live environment with the
+    /// permanent code, before any credential lookup (an `AWS_PROFILE` naming a
+    /// missing profile is never read).
+    #[test]
+    fn sandbox_only_commands_refuse_live_with_the_permanent_code() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), SOURCE);
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}", f.message));
+        let fail = p.emulated("production").expect_err("refused");
+        assert_eq!(fail.code, EMULATED_ONLY, "{}", fail.message);
+        assert!(!fail.message.contains("later release") && !fail.message.contains("profile"), "{}", fail.message);
+        assert!(p.emulated("dev").is_ok());
+        assert!(!dir.path().join(".axiom/infrastructure").exists(), "a refusal writes nothing");
+    }
+
+    /// DC8-6: a live environment with no `[state]` row uses the Axiom Cloud
+    /// store, which this build cannot open: refused before any credential.
     #[tokio::test]
-    async fn live_environments_are_refused_before_any_sandbox_or_credential() {
+    async fn live_without_a_bucket_store_is_refused_before_credentials() {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
         for command in [
             EngineCommand::Plan { env: Some("production"), out: None, refresh: false },
-            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() },
             EngineCommand::Drift { env: Some("production") },
-            EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
-            EngineCommand::Outputs { env: Some("production") },
         ] {
             let name = command.name();
             let fail = dispatch(dir.path(), command).await.err().unwrap_or_else(|| panic!("{name} must fail"));
-            assert_eq!(fail.code, "AIN112", "{name}: {}", fail.message);
-            assert_eq!(fail.exit, exit::ERROR);
+            assert_eq!(fail.code, STATE_STORE_UNAVAILABLE, "{name}: {}", fail.message);
         }
         assert!(!dir.path().join(".axiom/infrastructure").exists(), "a refusal writes nothing");
+    }
+
+    /// DC8-14: a protected environment applies only a saved change set;
+    /// refused (exit 4) before any credential is read.
+    #[tokio::test]
+    async fn protected_apply_needs_a_saved_change_set() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), &SOURCE.replace("environment production(mode: EnvironmentMode.live)", "environment production(mode: EnvironmentMode.live, protected: true)"));
+        for command in [
+            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags { allow_destroy: true, ..Default::default() } },
+            EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
+        ] {
+            let name = command.name();
+            let fail = dispatch(dir.path(), command).await.err().unwrap_or_else(|| panic!("{name} must fail"));
+            assert_eq!(fail.code, "AXINFRA_CHANGE_APPROVAL_REQUIRED", "{name}: {}", fail.message);
+            assert_eq!(fail.exit, exit::APPROVAL);
+            assert!(fail.message.contains("--out change.json") && fail.message.contains("axiom infra approve"), "{}", fail.message);
+        }
+    }
+
+    /// `outputs` and `status` work for a live environment without credentials.
+    #[tokio::test]
+    async fn outputs_and_status_of_a_live_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        live_project(dir.path(), LIVE_EMPTY);
+        let fail = dispatch(dir.path(), EngineCommand::Outputs { env: Some("production") }).await.err().expect("no outputs yet");
+        assert_eq!(fail.code, "AXINFRA_OUTPUTS_MISSING", "{}", fail.message);
+        let done = dispatch(dir.path(), EngineCommand::Status { env: Some("production") }).await.unwrap_or_else(fail_done);
+        let row = &done.json["environments"][0];
+        assert_eq!(row["mode"], "live");
+        assert_eq!(row["store"]["kind"], "bucket");
+        assert_eq!(row["store"]["location"], "acme-infra-state/shop/");
+    }
+
+    const ACCOUNT: &str = "123456789012";
+    /// A live AWS project with one bucket and a bucket state store. A fresh
+    /// plan (no state, no refresh, no adoption) reads nothing from the cloud.
+    const LIVE_EMPTY: &str = "project(id: \"fixture.live\", version: \"0.1.0\")\n\
+        provider cloud(kind: ProviderKind.aws, default: true)\n\
+        parameter account(type: String)\n\
+        bucket files()\n\
+        environment dev(mode: EnvironmentMode.emulated)\n\
+        environment production(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-1\", account: Parameters.account)\n}\n";
+
+    fn live_project(dir: &Path, source: &str) {
+        std::fs::write(
+            dir.join("AxiomDeps.toml"),
+            "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[state.production]\nstore = \"bucket\"\nprovider = \"cloud\"\nbucket = \"acme-infra-state\"\nprefix = \"shop/\"\n\
+             key = \"arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.acore"), source).unwrap();
+    }
+
+    fn fail_done(f: Fail) -> Done {
+        panic!("{}: {}", f.code, f.message)
+    }
+
+    /// Keys in a test environment whose HOME holds no AWS or gcloud files.
+    fn live_env(home: &Path, extra: &[(&str, &str)]) -> LiveEnv {
+        let h = home.display().to_string();
+        let mut v: Vec<(String, String)> = vec![
+            ("HOME".into(), h.clone()),
+            ("AWS_CONFIG_FILE".into(), format!("{h}/none")),
+            ("AWS_SHARED_CREDENTIALS_FILE".into(), format!("{h}/none")),
+            ("AWS_EC2_METADATA_DISABLED".into(), "true".into()),
+            ("AWS_ACCESS_KEY_ID".into(), "AKIAIOSFODNN7EXAMPLE".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
+        ];
+        v.extend(extra.iter().map(|(k, x)| (k.to_string(), x.to_string())));
+        LiveEnv::from_pairs(v)
+    }
+
+    /// C8-12: an endpoint override with a live environment is refused before
+    /// any credential is read (the environment holds none of its own here,
+    /// so a later step would fail with another code).
+    #[tokio::test]
+    async fn live_endpoint_override_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        live_project(dir.path(), LIVE_EMPTY);
+        for var in ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AXIOM_INFRA_GCP_ENDPOINT"] {
+            test_live(LiveEnv::from_pairs([(var, "http://127.0.0.1:4566")]), GuardEndpoints::public(), None);
+            let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("refused");
+            assert_eq!(fail.code, creds::ENDPOINT_OVERRIDE, "{var}: {}", fail.message);
+        }
+        // No credential at all is a credential error once no override is set.
+        test_live(LiveEnv::from_pairs([("HOME", "/nonexistent"), ("AWS_CONFIG_FILE", "/nonexistent"), ("AWS_EC2_METADATA_DISABLED", "true")]), GuardEndpoints::public(), None);
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("refused");
+        assert_eq!(fail.code, creds::CREDENTIALS, "{}", fail.message);
+    }
+
+    /// DC8-2 (C8-6 on a fake STS): a credential for another account stops
+    /// the command before the state store is read; the fake saw only STS.
+    #[tokio::test]
+    async fn live_account_guard_runs_before_any_state_read() {
+        use super::super::infra_credentials::fake::{route, sts_identity, Server};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        live_project(dir.path(), LIVE_EMPTY);
+        let server = Server::start(vec![
+            route("/", Some("GetCallerIdentity"), 200, &sts_identity("210987654321")),
+            route("versioning", None, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+        ]);
+        test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("mismatch");
+        assert_eq!(fail.code, creds::ACCOUNT_MISMATCH, "{}", fail.message);
+        assert!(fail.message.contains("210987654321") && fail.message.contains(ACCOUNT), "{}", fail.message);
+        let seen = server.seen();
+        assert!(!seen.is_empty() && seen.iter().all(|s| s.body.contains("GetCallerIdentity")), "only STS was called: {seen:?}");
+    }
+
+    /// §2.3 on fakes: guard, then the bucket store (versioning probe, state
+    /// read) — a live plan of an empty project with no state.
+    #[tokio::test]
+    async fn live_plan_reads_the_bucket_store_after_the_guard() {
+        use super::super::infra_credentials::fake::{route, sts_identity, Server};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        live_project(dir.path(), LIVE_EMPTY);
+        let server = Server::start(vec![
+            route("/", Some("GetCallerIdentity"), 200, &sts_identity(ACCOUNT)),
+            route("versioning", None, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+        ]);
+        test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        assert_eq!(done.json["actions"].as_array().map(Vec::len), Some(1), "{}", done.json);
+        assert_eq!(done.json["actions"][0]["action"], "create", "{}", done.json);
+        assert_eq!(done.json["live"]["credentials"]["cloud"], "environment", "{}", done.json);
+        assert!(done.json["live"]["store"].as_str().unwrap_or("").contains("acme-infra-state"), "{}", done.json);
+        let seen = server.seen();
+        let first_s3 = seen.iter().position(|s| s.method == "GET").expect("the store was read");
+        assert!(seen[..first_s3].iter().any(|s| s.body.contains("GetCallerIdentity")), "the guard ran first: {seen:?}");
+        assert!(seen.iter().any(|s| s.target.contains("/acme-infra-state/shop/") && s.target.contains("production.state")), "{seen:?}");
+        // Nothing about the run is written locally (the state is remote).
+        assert!(!dir.path().join(".axiom/infrastructure/state").exists());
+        // A saved change set records the bucket store kind.
+        let out = dir.path().join("change.json");
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: Some(&out), refresh: false }).await.unwrap_or_else(fail_done);
+        let change = ChangeSet::from_canonical_bytes(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(change.state.store, infra_model::change::StateStore::Bucket, "{}", done.json);
+        assert_eq!(change.mode, PlanMode::Live);
+    }
+
+    /// E-D79: the lock a store wrapper takes records the operation.
+    #[test]
+    fn locks_record_the_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStateStore::new(dir.path().join("state")).unwrap();
+        let s = WithOperation { inner: &local, operation: "destroy" };
+        let _lock = s.lock("production", "axiom pid 1").unwrap();
+        let info = local.inspect_lock("production").unwrap().expect("held");
+        assert_eq!(info.operation.as_deref(), Some("destroy"));
+        assert_eq!(info.holder, "axiom pid 1");
     }
 
     #[tokio::test]

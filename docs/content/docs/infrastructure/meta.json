@@ -25,6 +25,9 @@
     "schedules",
     "object-events",
     "server-cache",
+    "network",
+    "ingress-and-domains",
+    "registry-and-images",
     "cli",
     "limits"
   ]

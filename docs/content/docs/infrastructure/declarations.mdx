@@ -150,6 +150,13 @@ exactly where an override is, plus provider settings.
 Nine resource kinds are available. Each registers its name in a namespace and
 appears in the contract with a logical id such as `bucket.uploads`.
 
+Five more kinds place and expose workloads: `network`, `ingress`, `hostname`,
+`certificate` and `registry`. They are Experimental, verified on emulators
+only, and documented on their own pages:
+[Networks and reachability](/infrastructure/network),
+[Ingress, hostnames and certificates](/infrastructure/ingress-and-domains) and
+[Registries and image builds](/infrastructure/registry-and-images).
+
 ### Common arguments
 
 Every resource kind accepts these arguments.
@@ -303,7 +310,9 @@ constructor argument is `AIN204`. Every argument is optional. Arguments marked
 | `Gcp.Kms.Key` | `encryptionKey` on `gcp` | `keyRing: String` (fixed). `protection: Gcp.Kms.Protection` (fixed). |
 
 There are no options for `topic`, `subscription`, AWS collections, AWS
-secrets or AWS keys.
+secrets or AWS keys. The `network` constructors `Aws.Vpc.Network`,
+`Gcp.Vpc.Network`, `Aws.Vpc.Subnets` and `Gcp.Vpc.Subnet` are on
+[Networks and reachability](/infrastructure/network#provider-options).
 
 ```acore title="Acore excerpt"
 bucket archive(options: Aws.S3.Bucket(tieringAfter: 30d))
@@ -349,6 +358,8 @@ nearest member suggested.
 | `Gcp.Kms.Protection` | `software`, `hsm` |
 | `WorkloadRuntime` | `container` (`function` and `worker` are `AIN112`) |
 | `Ingress` | `none`, `internal`, `public` |
+| `AwsNat` | `single`, `regional`, `none` |
+| `GcpEgress` | `privateRangesOnly`, `allTraffic` |
 
 Other `ProviderKind` members are recognised and refused with `AIN112`.
 

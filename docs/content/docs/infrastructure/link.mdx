@@ -415,10 +415,38 @@ resource gets.
 | --- | --- | --- |
 | `development` | `axiom run` | Storage resources use the development database. A `cache` bound to a backend resource is `AIN362`. |
 | `local-postgres` | `axiom server run` with a local PostgreSQL database | Storage resources use `postgres`. |
-| `hosted` | Axiom hosting | Bucket, queue, topic, collection and cache bindings are `AIN372`. Imported secrets, and a `credential` field in a resource's own configuration, are `AIN343`. An `httpClient` resource with no secret gets an empty credential (see [Configuration names](#configuration-names)). Configuration names must fit the hosted limits (`AIN382`). |
+| `hosted` | Axiom hosting | Bucket, queue, topic, collection and cache bindings are `AIN372` unless hosted egress allows them (see [Hosted egress](#hosted-egress)). Imported secrets, and a `credential` field in a resource's own configuration, are `AIN343`. An `httpClient` resource with no secret gets an empty credential (see [Configuration names](#configuration-names)). Configuration names must fit the hosted limits (`AIN382`). |
 
 A Google Cloud collection has no emulator, so binding one in an emulated
 environment is `AIN362` on every target.
+
+### Hosted egress
+
+A hosted backend reaches infrastructure only through the hosting egress, so
+`axiom infra link --target hosted` asks Axiom Cloud what it allows. It sends
+no credential request, and the other targets never ask. The folder must be
+linked to a Cloud project (`axiom project link`) and you must be signed in
+(`axiom login`).
+
+- **Emulated environment.** When the environment has a live hosted sandbox
+  (`axiom infra sandbox up --cloud`), its bindings go through the sandbox's
+  gateway. `deployment.json` lists the gateway host in `egressHosts`, with
+  the workload name the backend attests as. The gateway re-signs each call as
+  that workload's engine user, which may use only the resources the workload
+  binds. Without a live sandbox, the bindings stay `AIN372`, with the note
+  "run `axiom infra sandbox up --cloud`".
+- **Live environment** (`--dry-run` only for now). The link derives the exact
+  AWS and Google API hosts the bindings need: the service host and the
+  identity hosts. A deploy refuses any host a person has not approved; see
+  [Hosted sandboxes](/infrastructure/sandbox#hosted-egress-approvals) for the
+  approval routes. A cache stays `AIN372`.
+
+When Axiom Cloud cannot be asked (not signed in, no linked project, no
+network), the link keeps every `AIN372` and prints why on stderr:
+
+```text title="Output"
+note: could not ask Axiom Cloud about hosted egress for `sandbox` (AXINFRA_CLOUD_AUTH: you are not signed in to Axiom Cloud; run `axiom login` (...)); hosted bindings stay AIN372
+```
 
 ## Live environments
 

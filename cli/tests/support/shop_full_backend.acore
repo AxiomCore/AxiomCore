@@ -1,0 +1,33 @@
+project(id: "shop.backend", version: "1.0.0")
+use infrastructure Infra from "infra"
+
+model ObjectDelete { key: String ifVersion: String? }
+model ItemKey { pk: String sk: String? }
+model ItemDelete { key: Models.ItemKey ifVersion: String? }
+model Order { orderId: String }
+model OrderSend { body: Models.Order attributes: Map<String, String>? deduplicationId: String? }
+model OrderSent { messageId: String }
+model Ack { ok: Bool }
+
+resource files(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
+}
+resource avatars(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
+}
+resource sessions(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ItemDelete, output: Void, effect: EffectKind.delete)
+}
+resource orders(lifetime: ProviderLifetime.application) {
+  operation send(input: Models.OrderSend, output: Models.OrderSent, effect: EffectKind.publish)
+}
+
+action place(kind: ActionKind.command, input: Models.Order, output: Models.Ack) {
+  managed {
+    let sent = await Resources.orders.send(input: {body: {orderId: Input.orderId}})
+    await Resources.files.delete(input: {key: sent.messageId})
+    await Resources.avatars.delete(input: {key: sent.messageId})
+    await Resources.sessions.delete(input: {key: {pk: sent.messageId}})
+    return {ok: true}
+  }
+}

@@ -391,6 +391,68 @@ the new place if there is one. The link step's other folders under
 afterwards: the environment's state is moved aside, as for `reset`.
 `axiom doctor` reports a stale sandbox on its `infra_sandbox_location` row.
 
+## Hosted sandboxes (`--cloud`)
+
+`up`, `status`, `reset`, `down`, `env` and `show` take `--cloud` to run the
+environment's sandbox on Axiom Cloud instead of your machine, so a hosted
+backend can use it. The folder must be linked to a Cloud project
+(`axiom project link`) and you must be signed in (`axiom login`).
+
+```bash title="Terminal: infra/"
+axiom infra sandbox up --cloud --env sandbox
+axiom infra sandbox env --cloud --env sandbox
+```
+
+- `up --cloud` uploads a bundle (the plan, the seed files and the files they
+  reference) and waits until the instance is ready. Nothing is applied from
+  your machine. The instance applies the plan and loads the seed itself, on
+  every cold start, so a stopped instance comes back with exactly its declared
+  seed data.
+- `env --cloud` and `show --cloud` fetch the gateway credentials for that one
+  command. They are never written to the project, your profile or a state
+  folder. `reset --cloud` deploys a new revision with new credentials.
+- A hosted backend reaches the sandbox through the hosting egress. Link it
+  with `axiom infra link --target hosted` while the sandbox is live; see
+  [Hosted egress](/infrastructure/link#hosted-egress). The instance creates
+  one engine user per workload the plan declares, limited to the resources
+  that workload binds, plus one for the development workload `_dev`. A call
+  attested as any other workload is refused with `403`.
+
+Before any request, the CLI refuses:
+
+- an environment with Axiom Cloud resources (an `axiomCloud` provider), with
+  `AIN297`. Axiom Cloud resources are never emulated;
+- `--instance <name>`, with `AIN112`. Environment instances are not available
+  in this version;
+- a resource with no hosted engine, such as a `sqlDatabase`, with
+  `AXINFRA_SANDBOX_CLASS`. Use `axiom infra sandbox up` locally instead.
+
+### Hosted egress approvals
+
+In a live environment, a hosted backend reaches only the exact AWS and Google
+API hosts a person approved for that environment. `axiom infra link --target
+hosted --dry-run` shows the hosts a workload needs, and a deploy refuses any
+host without a live approval (`AXHOST_EGRESS_UNAPPROVED`). The approvals are
+managed through Axiom Cloud's API, under
+`/api/v1/projects/<project>/infrastructure/environments/<env>/egress-approvals`:
+
+| Request | Does |
+| --- | --- |
+| `GET /` | List the environment's approvals, revoked ones included. `effective` marks the live ones. |
+| `POST /` with `{"host": "s3.eu-west-2.amazonaws.com", "reason": "uploads"}` | Approve one exact host. |
+| `POST /<host>/revoke` | Revoke the live approval of a host. |
+
+Only exact hosts can be approved: AWS regional service endpoints
+(`<service>.<region>.amazonaws.com`), `sts.amazonaws.com`, and Google API hosts
+(`<service>.googleapis.com`). Wildcards are refused. The other rules:
+
+- only a person can approve; a CI principal is refused;
+- a protected environment needs a second, different person to confirm;
+- an environment has at most 16 approved hosts.
+
+A revocation takes effect at the next deploy, and live instances are narrowed
+in place.
+
 ## Related
 
 - [Plan and apply](/infrastructure/plan-and-apply)

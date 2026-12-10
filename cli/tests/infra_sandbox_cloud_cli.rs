@@ -15,6 +15,9 @@
 //! - reset gives a new revision with new keys (the old key is refused); down deletes;
 //! - C15-10: no gateway key or token ever lands in the project, the profile (`$HOME`) or the
 //!   CLI's state folder.
+//! - hosted egress: `axiom infra link --target hosted` is `AIN372` without a live hosted
+//!   sandbox, succeeds through it while it is live (`deployment.json` `egressHosts` names its
+//!   gateway host, attested as the workload), and is `AIN372` again after `down`.
 //!
 //! Needs the `hosted-sandbox-test-domain` feature (the local provisioner's endpoints are
 //! `http://<instance>.sbx.localhost:<port>`).
@@ -378,4 +381,90 @@ async fn wait_status(run: &impl Fn(&[&str]) -> Value, done: impl Fn(&Value) -> b
         assert!(Instant::now() < deadline, "timed out: {s}");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// The shop-full backend of `infra_link_cli.rs` (workload `api` binds `files`, `orders`,
+/// `sessions` and `avatars`).
+const SHOP_FULL_BACKEND: &str = include_str!("support/shop_full_backend.acore");
+
+/// shop-full (infrastructure, without its SQL database: a hosted sandbox serves cloud resources
+/// only), its backend and an empty database project; the infrastructure folder is linked to
+/// `slug` in a signed-in profile. Returns (temp dir, profile, infrastructure folder).
+fn hosted_shop(slug: &str, token: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acore/tests/fixtures/infrastructure/imports/valid/shop-full");
+    let (profile, infra, backend, database) = (root.join("profile"), root.join("infra"), root.join("backend"), root.join("database"));
+    for d in [&profile, &infra, &backend, &database] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::copy(fixture.join("AxiomDeps.toml"), infra.join("AxiomDeps.toml")).unwrap();
+    let source: String = std::fs::read_to_string(fixture.join("main.acore")).unwrap().lines().filter(|l| !l.contains("sqlDatabase")).map(|l| format!("{l}\n")).collect();
+    std::fs::write(infra.join("main.acore"), source).unwrap();
+    std::fs::write(
+        backend.join("AxiomDeps.toml"),
+        "type = \"backend\"\ntargets = [\"server\"]\n\n[packages.infra]\nartifact = \"../infra/.axiom/contracts/infra.axiom\"\nname = \"shop.infra\"\nkind = \"infrastructure\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(backend.join("main.acore"), SHOP_FULL_BACKEND).unwrap();
+    std::fs::write(database.join("AxiomDeps.toml"), "type = \"database\"\ntargets = [\"server\"]\n").unwrap();
+    let mut projects = serde_json::Map::new();
+    projects.insert(infra.to_string_lossy().into_owned(), json!(slug));
+    let auth = json!({"access_token": token, "refresh_token": "laxiom-refresh-unused", "projects": projects});
+    std::fs::write(profile.join("auth.json"), auth.to_string()).unwrap();
+    (dir, profile, infra)
+}
+
+/// F5 against laxiom: `axiom infra link --target hosted` asks the control plane for the
+/// environment's live hosted sandbox. Without one the bindings are `AIN372`; while one is live
+/// the link succeeds and `deployment.json` names its gateway host, attested as the workload;
+/// after `down` the refusal is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_link_follows_the_live_sandbox_against_laxiom() {
+    let Some(lx) = laxiom() else {
+        eprintln!("skipped: set AXIOM_TEST_LAXIOM_ENV and AXIOM_TEST_LOCALPROV_GATEWAY_BIN (scratch/HSB-CLI/laxiom-up.sh)");
+        return;
+    };
+    let (_d, profile, infra) = hosted_shop(&lx.project, &lx.token);
+    let run = |args: &[&str]| {
+        let out = axiom(&lx.url, &profile, &infra, args);
+        let v = json_of(args, &out);
+        assert!(out.status.success(), "{args:?}: {v}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+        v
+    };
+    let link = &["infra", "link", "--env", "sandbox", "--target", "hosted", "--json"];
+    let refused = |label: &str| {
+        let out = axiom(&lx.url, &profile, &infra, link);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{label}: the hosted link succeeded without a live sandbox\n{err}");
+        assert!(err.contains("AIN372") && err.contains("sandbox up --cloud"), "{label}: {err}");
+        assert!(!err.contains("could not ask Axiom Cloud"), "{label}: Cloud was asked: {err}");
+    };
+    let st = run(&["infra", "sandbox", "status", "--cloud", "--env", "sandbox", "--json"]);
+    if !st["sandbox"].is_null() && st["sandbox"]["status"] != "deleted" {
+        run(&["infra", "sandbox", "down", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+        wait_status(&run, |s| s.is_null() || s["status"] == "deleted").await;
+    }
+    refused("before up");
+
+    let up = run(&["infra", "sandbox", "up", "--cloud", "--env", "sandbox", "--json"]);
+    assert_eq!(up["sandbox"]["status"], "ready", "{up}");
+    let endpoint = up["sandbox"]["endpoint"].as_str().unwrap().to_owned();
+    let host = url::Url::parse(&endpoint).unwrap().host_str().unwrap().to_owned();
+    let linked = run(link);
+    let l = &linked["links"][0];
+    assert_eq!(l["workload"], "workload.api", "{linked}");
+    assert_eq!(l["egressHosts"], json!([{"host": host, "kind": "infraSandbox", "workload": "api"}]), "{linked}");
+    let dir = PathBuf::from(l["directory"].as_str().unwrap());
+    let deployment: Value = serde_json::from_slice(&std::fs::read(dir.join("deployment.json")).unwrap()).unwrap();
+    assert_eq!(deployment["egressHosts"], l["egressHosts"], "{deployment}");
+    eprintln!("F5: hosted link through {host}: {}", l["egressHosts"]);
+
+    run(&["infra", "sandbox", "down", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+    wait_status(&run, |s| s.is_null() || s["status"] == "deleted").await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !gateway_groups(&lx.gateway_bin).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    refused("after down");
 }

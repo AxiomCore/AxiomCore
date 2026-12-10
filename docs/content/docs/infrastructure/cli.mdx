@@ -7,8 +7,9 @@ pageType: reference
 `axiom infra` checks, builds, formats and inspects infrastructure projects,
 and generates a backend's deployment files for an emulated environment. Every
 subcommand on this page works offline: it reads and writes local files, never
-contacts a cloud provider and never reads cloud credentials or Axiom Cloud
-login. The commands that plan and apply an emulated environment in the local
+contacts a cloud provider and never reads cloud credentials. The one exception
+is `axiom infra link --target hosted`, which asks Axiom Cloud about hosted
+egress (see [Hosted egress](/infrastructure/link#hosted-egress)). The commands that plan and apply an emulated environment in the local
 sandbox are on [Plan and apply](/infrastructure/plan-and-apply) and
 [Sandbox](/infrastructure/sandbox).
 
@@ -363,8 +364,15 @@ files, as `Values to supply in the environment: APP_...`.
 
 With `--json`, stdout holds one object: `dryRun`, and `links`, one entry per
 workload with `directory`, `environment`, `workload`, `files`,
-`missingAppValues`, `warnings` and `record` (the link record, as in
+`missingAppValues`, `egressHosts` (as in `deployment.json`, empty unless the
+target is `hosted`), `warnings` and `record` (the link record, as in
 `link.json`).
+
+With `--target hosted`, the command first asks Axiom Cloud for the
+environment's live hosted sandbox (emulated environments) or for stage 3
+(live environments, `--dry-run`). The human output then lists each egress
+host after the files, as `egress <host> (infraSandbox)`. See
+[Hosted egress](/infrastructure/link#hosted-egress).
 
 ### Live environments and dry runs
 

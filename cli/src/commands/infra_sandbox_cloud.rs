@@ -217,6 +217,31 @@ async fn connect(root: &Path, env: &str) -> Result<(SandboxClient, EnvironmentRe
     Ok((sandbox, reference))
 }
 
+/// The live hosted sandbox of `env` for the link step (IF15 HS-11): the instance Axiom Cloud
+/// reports, while it is ready or being started or reset, with its gateway's exact host. `None`
+/// when the environment has none, or only a failed, expiring or deleted one. Never fetches a
+/// credential.
+pub(super) async fn live_sandbox(root: &Path, env: &str) -> Result<Option<axiom_lib::infrastructure::link::HostedSandbox>, Fail> {
+    let (client, env_ref) = connect(root, env).await?;
+    let Some(s) = client.status(&env_ref).await.map_err(cloud_fail)? else { return Ok(None) };
+    if !(s.status == SandboxStatus::Ready || s.status.is_pending()) {
+        return Ok(None);
+    }
+    let Some(endpoint) = &s.endpoint else { return Ok(None) };
+    let host = url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .filter(|h| axiom_lib::backend::is_exact_host(h))
+        .ok_or_else(|| Fail::new("AXINFRA_CLOUD", format!("the hosted sandbox of `{env}` reports an endpoint with no exact host")))?;
+    Ok(Some(axiom_lib::infrastructure::link::HostedSandbox { environment: env.to_owned(), host }))
+}
+
+/// Stage 3 (IF15 HS-13) for the link step: the folder is linked to an Axiom Cloud project the
+/// signed-in session reaches. The hosts a link derives still need an approval before a deploy.
+pub(super) async fn cloud_project(root: &Path, env: &str) -> Result<(), Fail> {
+    connect(root, env).await.map(|_| ())
+}
+
 /// The API's sandbox view as the CLI prints it (`--json` `sandbox`): the fields the control
 /// plane sent, unchanged, absent ones left out. It never carries a key.
 pub(super) fn sandbox_json(s: &Sandbox) -> Value {

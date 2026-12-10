@@ -28,6 +28,30 @@ The infrastructure compiler is Experimental. The limits below can change.
 | `description` text | 512 bytes | `AIN125` |
 | Contract package payload | 1 MiB | `AIN134` |
 
+## Function workloads
+
+A `runtime: function` workload has its own limits and refusals, all checked at
+`axiom infra plan`: a 1 MiB JSON request, a 6 MiB JSON response on Lambda and
+8 MiB on Cloud Run, a 250 MiB unzipped package on Lambda, action timeouts up to
+900 s on Lambda and 3,600 s on Cloud Run, and Lambda memory from 128 MiB to
+10,240 MiB. A function cannot use server-sent events, NDJSON streams,
+WebSockets, local uploads, in-memory caches or coordination, in-process
+schedules or a database binding. The full tables, generated from the function
+target profiles, are in [Function workloads](/infrastructure/functions#what-a-function-host-refuses).
+
+| Function limit or refusal | Code |
+| --- | --- |
+| `memory` off Lambda's grid on `aws` | `AIN201` |
+| A requirement the function profile cannot meet | `AIN361` |
+| Instance-local state (`localUpload`, `memoryCache`, `jsonSnapshot`, memory coordination) | `AIN365` |
+| An action timeout above the host's maximum | `AIN366` |
+| Work outside a request (in-process schedules, deliveries or webhooks) | `AIN367` |
+| Server-sent events, NDJSON streams and WebSockets | `AIN368` |
+| An upload maximum above Lambda's 6 MiB request | `AIN369` |
+| A queue `visibility` shorter than the Lambda function timeout plus 5 s | `AIN331` |
+| A `sqlDatabase` or `cache` binding on a function | `AIN360` |
+| A function package that a release CLI cannot build, because no published `axiom-server-host` is pinned | `AXPACKAGE_BOOTSTRAP_UNPINNED` |
+
 ## Recognised but not available yet
 
 The compiler knows every keyword the language will have. A keyword, argument or
@@ -41,8 +65,9 @@ refuses each one with `AIN112`.
 
 - Planning, applying, checking drift of and destroying a live environment.
   Emulated environments run in the local [sandbox](/infrastructure/sandbox).
-- Linking a live environment, provisioning a workload, and workload runtimes
-  other than containers.
+- Linking a live environment, provisioning a workload, and the `worker`
+  workload runtime. Function workloads are Experimental and verified on
+  emulators only; see [Function workloads](/infrastructure/functions).
 - Reading a frontend's public configuration, other than a contract's base URL,
   from infrastructure outputs (`[configuration.<name>]`). A base URL can be
   read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
@@ -59,7 +84,7 @@ refuses each one with `AIN112`.
 
 | Refused word or form | Code |
 | --- | --- |
-| `WorkloadRuntime.function`, `WorkloadRuntime.worker` | `AIN112` |
+| `WorkloadRuntime.worker` | `AIN112` |
 | `workload` arguments `labels`, `name`, `network`, `on`, `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |

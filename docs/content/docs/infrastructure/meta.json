@@ -25,6 +25,7 @@
     "schedules",
     "object-events",
     "server-cache",
+    "functions",
     "cli",
     "limits"
   ]

@@ -1,0 +1,115 @@
+---
+title: Sites
+description: Publish a frontend project's built files as a site on CloudFront, a Google Cloud load balancer or Axiom hosting, with hostnames, single-page fallback, content updates and the local site server.
+pageType: reference
+---
+
+A `site` publishes the built files of a frontend project: a private S3 bucket
+behind CloudFront on `aws`, a Cloud Storage bucket behind a global load
+balancer on `gcp`, or the frontend slot of Axiom hosting on `axiomCloud`.
+Each apply uploads only the files that changed.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Sites are Experimental and are not in any released Axiom CLI yet. They have
+been verified on local cloud emulators, test fakes and a local site server
+only, never on a real AWS, Google Cloud or Axiom Cloud account. Live `aws`
+and `gcp` environments are still refused with `AIN112`.
+</StatusNote>
+
+## Declare a site
+
+```acore title="Acore excerpt: infra/main.acore"
+site web(frontend: "web", spa: true, hostnames: [Hostnames.www])
+
+output siteUrl(value: Sites.web.url)
+```
+
+```toml title="infra/AxiomDeps.toml (excerpt)"
+[projects.web]
+path = "../web"
+kind = "frontend"
+```
+
+Namespace `Sites`.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `frontend` | `[projects]` alias | required | A `kind = "frontend"` entry (`AIN307`). |
+| `hostnames` | list of `Hostnames.<name>` | `[]` | Up to 25. Fixed: it cannot be overridden per environment. A hostname used by more than one site or ingress is `AIN299`. |
+| `spa` | `Bool` | `false` | Serve `index.html` for a path with no matching file, for single-page applications. |
+
+A site is not bound by a backend: `bind(to: Sites.web)` is `AIN141`. Use its
+`url` attribute in an output, or read it from a frontend; see
+[Frontend wiring](/infrastructure/frontend-wiring). The default removal is
+`destroy`.
+
+**A site is public.** Creating one, or adding a hostname to one, is an
+`exposure` risk in the change set (`--allow-exposure` in a live
+environment).
+
+## Content
+
+The CLI builds nothing itself: it reads the frontend's built folder (`dist`,
+`build` or `out`) and hands the engine a digest of its content, a sorted
+list of every file's SHA-256. Symbolic links in the folder are refused, so a
+site never publishes files from outside it. A new digest is an update: the
+changed files are uploaded, files no longer in the folder are deleted, and
+on `aws` the cache is invalidated once. The same digest changes nothing.
+
+`axiom infra drift` reports a site whose files were changed in the bucket,
+and `apply` puts the built files back.
+
+## What each provider creates
+
+| Provider | Created | Differences |
+| --- | --- | --- |
+| `aws` | A private S3 bucket, a CloudFront distribution that alone may read it (origin access control), `index.html` as the root object. With `spa`, 403 and 404 answer `/index.html` with status 200. With hostnames, a certificate in `us-east-1`, which CloudFront requires; a certificate elsewhere is refused before any call. | The bucket is never readable directly. |
+| `gcp` | A Cloud Storage bucket with public read access, a backend bucket on the site's own global load balancer, an HTTPS proxy on a certificate map and a redirect from HTTP. Without hostnames the site is served over HTTP only. | The bucket itself is publicly readable, because the load balancer serves it that way. No CDN, so nothing is invalidated. With `spa`, an unknown path answers 404 with the `index.html` body. |
+| `axiomCloud` | The project's frontend slot on Axiom hosting. | See [Axiom Cloud](/infrastructure/axiom-cloud). |
+
+## In the sandbox
+
+In an emulated `aws` or `gcp` environment the site is `substituted` by a local
+site server that `axiom run` starts on loopback. Its `url` points there.
+
+The server serves exactly what was applied. At start it hashes the built
+folder and refuses with `AXINFRA_SITE_CONTENT_STALE` when the folder differs
+from the content recorded at the last apply. Every response re-checks the
+file it serves: a file changed, added or removed since then answers 409 with
+the same code instead of serving content no apply recorded. Run
+`axiom infra apply`, or `axiom run`, to record the new content.
+
+| Request | Answer |
+| --- | --- |
+| `GET` or `HEAD` of a file | The file, with an `x-axiom-site-file-sha256` header. |
+| `/` or a folder | Its `index.html`. |
+| An unknown path with no extension, with `spa` | The root `index.html`. |
+| Any other unknown path | 404, `AXINFRA_SITE_NOT_FOUND`. |
+| A path that leaves the folder | 400, `AXINFRA_SITE_PATH`. |
+| Any other method | 405, `AXINFRA_SITE_METHOD`. |
+
+```text title="Fidelity note"
+Served by a local static server; CloudFront or the load balancer, caching and invalidation were not exercised.
+```
+
+## Verified on emulators only
+
+Verified:
+
+- on the AWS emulator: create, serving through the distribution, the
+  single-page fallback, anonymous bucket reads blocked, re-apply with no
+  change, new content, drift repair, a hostname alias, ownership and destroy;
+- on the Google Cloud load balancer test fake: create, re-apply, drift,
+  content change, adding and removing a hostname, retain and destroy;
+- the local site server: the applied content is served, a changed file
+  answers 409, and a stale folder is refused at start.
+
+Not verified: real CloudFront or load balancer serving, caching, invalidation
+timing and certificates issued by a real certificate authority.
+
+## Related
+
+- [Frontend wiring](/infrastructure/frontend-wiring)
+- [Identity](/infrastructure/identity)
+- [Axiom Cloud](/infrastructure/axiom-cloud)
+- [Error codes](/reference/error-codes#containers-databases-identity-and-sites)

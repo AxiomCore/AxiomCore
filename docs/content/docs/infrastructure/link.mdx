@@ -77,10 +77,13 @@ kind = "backend"
 | `ingress` | `Ingress` | `Ingress.internal` | `none`, `internal` or `public`. |
 | `scheduler` | `Schedulers.<name>` | the only scheduler on the workload's provider | Which scheduler fires the backend's schedules. See [Schedules](/infrastructure/schedules#choose-a-workloads-scheduler). |
 
-`memory`, `instances` and `ingress` are checked but not used yet: nothing is
-provisioned for a workload. Other arguments (`labels`, `name`, `network`, `on`,
-`options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention`) are
-`AIN112`, and so is a `workload` inside a composite-kind body. Two workloads
+How `memory`, `instances` and `ingress` are realised, and the other
+arguments (`labels`, `name`, `network`, `on`, `options`, `registry`,
+`removal`, `renamedFrom`, `runAs`), are on
+[Workloads on containers](/infrastructure/workloads). `logRetention` is
+`AIN112`, and so is a `workload` inside a composite-kind body. A workload
+binds an [identity](/infrastructure/identity) through its backend's
+authentication provider. Two workloads
 with one name are `AIN114`. A workload is never part of the public contract.
 
 Besides `bind`, a workload can hold `deliver` children, which route the
@@ -430,4 +433,5 @@ nothing. See [`axiom infra link`](/infrastructure/cli#axiom-infra-link).
 
 - [`axiom infra link` and `axiom infra lock`](/infrastructure/cli#axiom-infra-link)
 - [Use infrastructure in a backend](/infrastructure/backend-import)
+- [Workloads on containers](/infrastructure/workloads#host-fit)
 - [Error codes](/reference/error-codes#link-step)

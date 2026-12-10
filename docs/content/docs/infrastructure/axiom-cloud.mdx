@@ -1,0 +1,145 @@
+---
+title: Axiom Cloud provider
+description: Use ProviderKind.axiomCloud to put a project's database, secrets, identity, backend and site on Axiom Cloud with your own session, and run it locally against a local Axiom Cloud.
+pageType: reference
+---
+
+`ProviderKind.axiomCloud` puts resources on Axiom Cloud instead of AWS or
+Google Cloud: the managed database, secrets, the Axiom issuer, the backend on
+Axiom hosting and the frontend site. The CLI reaches Axiom Cloud with your own
+session, so no cloud credentials are involved.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+The `axiomCloud` provider is Experimental and is not in any released Axiom
+CLI yet. It has been verified on emulators only: a local Axiom Cloud control
+plane running on loopback, never the real Axiom Cloud. Identity on the local
+control plane is approximate; see [In the sandbox](#in-the-sandbox).
+</StatusNote>
+
+## Declare the provider
+
+```acore title="Acore excerpt: infra/main.acore"
+provider axiom(kind: ProviderKind.axiomCloud, default: true)
+
+parameter cloudProject(type: String)
+
+secret paymentKey(purpose: SecretPurpose.authenticateHttp)
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17, options: Axiom.Database(tier: Axiom.DatabaseTier.pro))
+identity users(kind: IdentityKind.axiomAuth)
+site web(frontend: "web")
+
+workload api(backend: "backend", runtime: WorkloadRuntime.container, instances: scale(min: 1, max: 1)) {
+  bind(resource: "db", to: SqlDatabases.main)
+  bind(resource: "payments", to: Secrets.paymentKey)
+  bind(resource: "auth", to: Identities.users)
+}
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+environment production(mode: EnvironmentMode.live) {
+  parameter cloudProject(value: "prj_shop")
+  provider axiom(project: Parameters.cloudProject)
+}
+
+output siteUrl(value: Sites.web.url)
+```
+
+| Provider setting | Meaning |
+| --- | --- |
+| `project` | The Cloud project. Without it, the project this folder is linked to with `axiom project link`. Neither is `AXINFRA_PROVIDER_UNBOUND`. |
+
+## Kinds
+
+| Kind | On Axiom Cloud | Rules |
+| --- | --- | --- |
+| `sqlDatabase` | The project's managed database | One per Cloud project; a second is `AIN201`. `Axiom.Database(tier:)`: `free` (the default) or `pro`. `tier: free` with `engine: SqlEngine.postgres17` is `AIN201`. A change of tier is a replacement. |
+| `secret` | A project secret | The value is set with the secret commands, never in source. |
+| `identity` | The Axiom issuer | `kind: IdentityKind.axiomAuth` only; `userPool` is `AIN201`. Workloads on `aws` and `gcp` can bind it too. See [Identity](/infrastructure/identity). |
+| `workload` | The backend on Axiom hosting | One instance and at most `512Mi` (`AIN201`). See [Host limits](#host-limits). |
+| `site` | The project's frontend slot | One site per project. See [Sites](/infrastructure/sites). |
+
+Other kinds, custom domains and more than one slot per kind are not available
+on `axiomCloud` yet.
+
+### Host limits
+
+Axiom hosting runs one replica with at most 512 MiB and carries requests of
+up to 1 MiB. The link step refuses a backend that needs more before any
+change, with `AIN361` or `AIN201`: Redis-backed delivery, WebSockets, more
+than 512 MiB, more than one replica, local disk, or outbound calls the host
+does not intercept. See [Host fit](/infrastructure/workloads#host-fit).
+
+## Live environments
+
+An environment whose providers are all `axiomCloud` (or `local`) can be
+`live`: Axiom Cloud is your own account, reached with the session from
+[`axiom login`](/tooling/cli-project#axiom-login). An environment that also uses `aws` or `gcp` is refused
+with `AIN112`, as for any live cloud environment. The session token is read
+on each call and never printed.
+
+Applying `axiomCloud` resources from CI is refused with
+`AXINFRA_AXIOM_CI_UNSUPPORTED` until Axiom Cloud issues CI tokens: a personal
+session must not be used unattended.
+
+The engine builds nothing. It reads each workload's container input, written
+by `axiom server package ... --output-input <DIR>`, and each site's built
+folder from `.axiom/infrastructure/<env>/axiom/<resource id>/`.
+
+### Deploys
+
+A new backend version is uploaded as a release, started, and checked on
+`/_axiom/ready`. Only a release that reports ready is activated. One that
+does not is never activated, the running release keeps its traffic, and the
+apply fails with `AXINFRA_ROLLOUT_UNHEALTHY`. See
+[Rollouts and rollback](/infrastructure/rollouts).
+
+Database migrations run through Axiom Cloud's hosted migration service, in
+the same order as on the other providers: before the backend rolls out. See
+[Databases and migrations](/infrastructure/databases#migrations).
+
+## In the sandbox
+
+An emulated environment whose providers are all `axiomCloud` uses a **local
+Axiom Cloud** as its sandbox: the Axiom Cloud control plane, with its own
+database and object store, running on loopback under
+`.axiom/infrastructure/.sandbox/<env>/axiom-cloud/`. The local control plane
+is not shipped with the CLI yet.
+
+| Kind | Sandbox class |
+| --- | --- |
+| `secret` | `exact` |
+| `sqlDatabase`, `site` | `approximate` |
+| `identity` | `approximate`. Needs the local project authentication service; without it, `sandbox up` is refused with `AXINFRA_SANDBOX_CLASS` before anything starts. |
+| `workload`, `migration` | `localEngine`: the backend runs as the local process `axiom run` starts, not on hosting. |
+
+Any other kind is refused with `AXINFRA_SANDBOX_CLASS` before the control
+plane starts. The engine reaches the local control plane with its own token;
+your `auth.json` is never read for a sandbox, and nothing listens beyond
+loopback.
+
+## Verified on emulators only
+
+Verified on a local Axiom Cloud control plane:
+
+- one database per project, a secret set, the issuer enabled with an Ed25519
+  JWKS, the site deployed;
+- a workload uploaded, checked and activated (release one, then two); a
+  broken release was never activated and traffic stayed on release two;
+- re-apply with no change, no drift, and destroy deleting the releases and
+  retaining the rest;
+- the sandbox: identity refused without project authentication, then
+  database, secret, identity and workload applied, with nothing listening
+  beyond loopback.
+
+Not verified: the real Axiom Cloud. On the local control plane, billing and
+database provisioning are stand-ins, so the database is approximate; hosted
+migrations were checked only up to the refusal for a missing release; and the
+engine waits about 10 minutes for a database left in progress.
+
+## Related
+
+- [Workloads on containers](/infrastructure/workloads)
+- [Identity](/infrastructure/identity)
+- [Sites](/infrastructure/sites)
+- [Sandbox](/infrastructure/sandbox)
+- [Error codes](/reference/error-codes#containers-databases-identity-and-sites)

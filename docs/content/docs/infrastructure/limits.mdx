@@ -39,10 +39,13 @@ later.
 The items below are planned. None of them can be used today, and the compiler
 refuses each one with `AIN112`.
 
-- Planning, applying, checking drift of and destroying a live environment.
+- Planning, applying, checking drift of and destroying a live environment
+  that uses `aws` or `gcp`. A live environment whose providers are all
+  `axiomCloud` is the exception; see [Axiom Cloud](/infrastructure/axiom-cloud#live-environments).
   Emulated environments run in the local [sandbox](/infrastructure/sandbox).
-- Linking a live environment, provisioning a workload, and workload runtimes
-  other than containers.
+- Linking a live environment, and workload runtimes other than containers.
+  Container workloads are provisioned in emulated environments; see
+  [Workloads on containers](/infrastructure/workloads).
 - Reading a frontend's public configuration, other than a contract's base URL,
   from infrastructure outputs (`[configuration.<name>]`). A base URL can be
   read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
@@ -50,30 +53,31 @@ refuses each one with `AIN112`.
   Schedulers and bucket notifications to a queue are available; see
   [Schedules](/infrastructure/schedules) and
   [Upload events](/infrastructure/object-events).
-- Networks, ingress, hostnames, certificates, registries, identity providers,
-  sites, alerts and notifications.
+- Networks, ingress, hostnames, certificates, registries, alerts and
+  notifications. Identity providers and sites are available; see
+  [Identity](/infrastructure/identity) and [Sites](/infrastructure/sites).
 - References to existing resources that the project does not manage, and
   provider-native resources.
-- Provider kinds other than `aws`, `gcp` and `local`, and environment instances.
+- Provider kinds other than `aws`, `gcp`, `axiomCloud` and `local`, and
+  environment instances. See [Axiom Cloud](/infrastructure/axiom-cloud).
 </StatusNote>
 
 | Refused word or form | Code |
 | --- | --- |
 | `WorkloadRuntime.function`, `WorkloadRuntime.worker` | `AIN112` |
-| `workload` arguments `labels`, `name`, `network`, `on`, `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention` | `AIN112` |
+| `workload` argument `logRetention` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
 | `external` | `AIN112` |
 | `network`, `ingress`, `hostname`, `certificate`, `registry` | `AIN112` |
-| `identity`, `site` | `AIN112` |
 | `alert`, `notification` | `AIN112` |
 | `native` | `AIN112` |
 | `environment(instances:)` | `AIN112` |
-| `ProviderKind.axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
+| `ProviderKind.cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
 | `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |
 | `axiom infra link` on a live environment without `--dry-run` | `AIN112` |
-| `axiom infra plan`, `apply`, `drift`, `destroy`, `outputs` or `sandbox up` on a live environment | `AIN112` |
+| `axiom infra plan`, `apply`, `drift`, `destroy`, `outputs`, `rollback` or `sandbox up` on a live environment that uses `aws` or `gcp` | `AIN112` |
 
 `domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any
 other unknown word is `AIN110` with the nearest known word.

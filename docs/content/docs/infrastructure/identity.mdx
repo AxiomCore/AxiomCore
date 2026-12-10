@@ -1,0 +1,122 @@
+---
+title: Identity
+description: Declare a user identity provider (a Cognito user pool, Identity Platform or the Axiom issuer), bind it to a backend's authentication provider, and see how its tokens are checked.
+pageType: reference
+---
+
+An `identity` is where your application's end users sign in: a Cognito user
+pool on `aws`, Identity Platform on `gcp`, or the Axiom issuer on
+`axiomCloud`. A workload binds it to its backend's authentication provider,
+and the backend then accepts the tokens that identity issues.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+`identity` is Experimental and is not in any released Axiom CLI yet. It has
+been verified on local cloud emulators, test fakes and a local token issuer
+only, never on a real AWS, Google Cloud or Axiom Cloud account. Live `aws`
+and `gcp` environments are still refused with `AIN112`.
+</StatusNote>
+
+## Declare an identity
+
+```acore title="Acore excerpt: infra/main.acore"
+secret googleClient(purpose: SecretPurpose.verifyToken)
+
+identity users(
+  kind: IdentityKind.userPool,
+  signIn: [SignIn.emailPassword, SignIn.google],
+  google: oidc(clientId: "1234.apps.googleusercontent.com", clientSecret: Secrets.googleClient),
+  callbackUrls: ["https://shop.example.com/auth/callback", "http://localhost:3000/auth/callback"],
+  options: Aws.Cognito.UserPool(domainPrefix: "shop-users", mfa: Aws.Cognito.Mfa.optional),
+)
+
+workload api(backend: "backend", runtime: WorkloadRuntime.container) {
+  bind(resource: "auth", to: Identities.users)
+}
+```
+
+Namespace `Identities`.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `kind` | `IdentityKind` | required | `userPool` on `aws` or `gcp`; `axiomAuth` on `axiomCloud`. Any other pairing is `AIN201`. |
+| `signIn` | `List<SignIn>` | `[SignIn.emailPassword]` | One or two of `emailPassword` and `google`. Fixed. |
+| `google` | `oidc(clientId:, clientSecret:)` | none | Required when `signIn` lists `SignIn.google`, and refused when it does not (`AIN298`). `clientSecret` is a `Secrets.<name>` reference. Fixed. |
+| `callbackUrls` | `List<String>` | `[]` | Up to 100. Each is `https://…` or `http://localhost[:port]…` (`AIN125`). |
+| `options` | `Aws.Cognito.UserPool(...)` | none | `domainPrefix: String`, the hosted sign-in domain. `mfa: Aws.Cognito.Mfa`, `off` (default), `optional` or `on`. |
+
+The default removal is `retain`: the users are your customers' data.
+Deleting an identity needs `--allow-data-loss`. A new `kind` or provider
+replaces it.
+
+Attributes, all known after apply: `id`, `issuer`, `audience` and `jwksUrl`.
+
+## Bind it to the backend
+
+`bind(resource:, to: Identities.<name>)` names an **authentication provider**
+of the backend, not a resource. The link step writes that provider's issuer,
+audience and JWKS URL into the deployment (or `axiomAuth` for the Axiom
+issuer), so the backend accepts this identity's tokens and no other.
+
+The backend fetches the signing keys from the JWKS URL:
+
+- over HTTPS only, with no redirects, a 3-second timeout and at most 64 KiB;
+- fresh for 5 minutes; a token with an unknown key id triggers a new fetch at
+  most every 30 seconds;
+- if a fetch fails, the last keys are used for up to 15 minutes, then every
+  request is refused with 503 until a fetch succeeds; before the first fetch
+  succeeds, requests are refused too;
+- the token's algorithm must be the provider's, and its key id is required.
+  A token with `alg: none` is always refused.
+
+## What each provider creates
+
+| Provider | Created | Issuer and audience |
+| --- | --- | --- |
+| `aws` | A Cognito user pool, a public app client with no secret, and the hosted domain when `domainPrefix` is set. OAuth flows are turned on only with `callbackUrls`. | The pool's issuer; the audience is the client id. |
+| `gcp` | Identity Platform on the environment's project, with the sign-in methods and the callback URLs' domains as authorized domains. | `https://securetoken.google.com/<project>`; the audience is the project id. |
+| `axiomCloud` | The Axiom issuer of the Cloud project. | The project's issuer. |
+
+The Axiom issuer is public HTTPS, so a workload on `aws` or `gcp` can bind an
+`axiomAuth` identity too; it needs no network rule. The Google client secret
+is read from the secret store only when the provider is configured, and is
+never recorded.
+
+## In the sandbox
+
+| Provider | Sandbox class | How tokens are issued |
+| --- | --- | --- |
+| `aws` | `emulated` | By the AWS emulator's user pool, which signs tokens and serves a JWKS. |
+| `gcp` | `substituted` | By a local issuer on loopback. The Google Cloud emulator's tokens are unsigned, and the backend must refuse unsigned tokens. |
+| `axiomCloud` | `approximate` | By the local Axiom Cloud. |
+
+The local issuer signs with EdDSA. Its issuer is
+`http://127.0.0.1:<port>/local/<identity>`, and `axiom run` starts it beside
+the backend. Only in an emulated environment does the backend accept a
+loopback `http://` JWKS URL; everywhere else the URL must be HTTPS. The
+fidelity report says what was not exercised:
+
+```text title="Fidelity note"
+Tokens are issued by a local issuer, not Identity Platform; sign-in methods were not exercised.
+```
+
+## Verified on emulators only
+
+Verified:
+
+- on the AWS emulator: create, sign-in, a token that verifies against the
+  pool's JWKS, tokens of another pool or audience refused, re-apply with no
+  change, update, ownership, retain and destroy;
+- Identity Platform configuration against a test fake, with the client secret
+  never recorded;
+- the local issuer's EdDSA keys and JWKS, and the backend's key rotation,
+  unknown key ids, fetch failures and refused algorithms.
+
+Not verified: real Cognito or Identity Platform sign-in, Google sign-in, and
+the hosted sign-in domain.
+
+## Related
+
+- [Workloads on containers](/infrastructure/workloads)
+- [Sites](/infrastructure/sites)
+- [Axiom Cloud](/infrastructure/axiom-cloud)
+- [Error codes](/reference/error-codes#containers-databases-identity-and-sites)

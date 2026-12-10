@@ -1,0 +1,163 @@
+---
+title: Rollouts and rollback
+description: How axiom infra apply starts a new workload version, waits for it to be healthy, shifts traffic and retires the old one, and how axiom infra rollback moves traffic back.
+pageType: reference
+---
+
+When a workload's image or launch configuration changes, `axiom infra apply`
+rolls it out: the new version starts beside the running one with no traffic,
+and gets traffic only after it is healthy. A version that never becomes
+healthy never serves a request. `axiom infra rollback` moves traffic back to
+the previous version without building or migrating anything.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Rollouts and `axiom infra rollback` are Experimental and are not in any
+released Axiom CLI yet. They have been verified on local cloud emulators,
+test fakes and local processes only, never on a real AWS, Google Cloud or
+Axiom Cloud account. `axiom infra rollback` works on emulated environments
+only.
+</StatusNote>
+
+## The rollout
+
+The same steps run on every provider:
+
+```mermaid title="Rollout steps"
+flowchart LR
+  I[idle] --> S[start candidate]
+  S --> H[await healthy]
+  H --> T[shift traffic]
+  T --> B[bake]
+  B --> R[retire previous]
+  R --> I
+  H -- unhealthy or timeout --> A[abandon]
+  T -- unhealthy --> A
+  B -- unhealthy --> A
+  A --> I
+```
+
+| Step | What happens |
+| --- | --- |
+| Start candidate | The new version starts with no traffic, at `instances.min`. |
+| Await healthy | The engine polls the candidate's health every 5 seconds, for up to 10 minutes. |
+| Shift traffic | All traffic moves to the candidate at once. |
+| Bake | The candidate serves all traffic while the previous version keeps running, so traffic can move back at once. |
+| Retire | The previous version stops serving and is kept as the rollback target. |
+| Abandon | Traffic goes back to the running version, the candidate is scaled to zero, and the apply fails with `AXINFRA_ROLLOUT_UNHEALTHY`, naming the reasons. |
+
+How long the bake lasts depends on the environment:
+
+| Environment | Bake |
+| --- | --- |
+| Named `development` or `dev`, not protected | None |
+| Emulated | At most 10 seconds |
+| Any other, and every protected environment | 5 minutes |
+
+A version is the image digest plus a digest of the other launch properties,
+so the same image with a new launch configuration is a new version and rolls
+out too. A change that does not touch the version, such as a new scaling
+range, is an ordinary update.
+
+### What "healthy" means
+
+| Provider | Previous and candidate | Healthy when |
+| --- | --- | --- |
+| `aws` | Two ECS services, slots `a` and `b`, each behind its own target group | At least `instances.min` targets are healthy in the candidate's target group, checked by the load balancer on `/_axiom/ready`. Traffic moves by changing the listener rule's weights. |
+| `gcp` | Two Cloud Run revisions; traffic is pinned to revisions by name, the candidate tagged `candidate` at 0% | The candidate revision's `Ready` condition is true, after its startup and readiness probes on `/_axiom/ready`. |
+| `axiomCloud` | Two releases | The release reports ready; only then is it activated. |
+
+### A failed rollout
+
+```text title="Output (excerpt): the new version never became healthy"
+  → workload.api failed (AXINFRA_ROLLOUT_UNHEALTHY: rollout abandoned, the candidate never got traffic: candidate not healthy within 10 min)
+```
+
+If the candidate stops being healthy after it got traffic, the message says
+`traffic moved back to the current version` instead.
+
+The running version keeps all its traffic. Nothing after the rollout runs:
+no routing change, no narrowing of network rules and no deletes (see
+[Apply phases](/infrastructure/plan-and-apply#apply-phases-and-progress)).
+Fix the backend and apply again.
+
+### Interrupted rollouts
+
+Each step is recorded on the workload's state row before the next call. If
+`apply` stops part way, the next `apply` resumes the same rollout: no third
+slot or revision is started. If the project now asks for a different
+version, the unfinished candidate is cancelled first.
+
+## axiom infra rollback
+
+```text title="Usage"
+axiom infra rollback [--env <NAME>] <WORKLOAD>
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `<WORKLOAD>` | The workload, as `api` or `workload.api`. |
+| `--env <NAME>` | The environment. Defaults to the single emulated environment. |
+| `--project <DIR>`, `--json` | As for [the other commands](/infrastructure/plan-and-apply#common-options). |
+
+```bash title="Terminal: infra/"
+axiom infra rollback --env sandbox api
+```
+
+```text title="Output"
+Rolled back workload.api: traffic is on sha256:4be1… (was sha256:9c07…).
+No image was built and no migration ran. `axiom infra rollback` again returns to sha256:9c07….
+```
+
+Rollback runs the same steps as a rollout, with the previous version as the
+candidate: it must be healthy before it gets traffic. With `--json`, the
+object holds `workload`, `serving`, `replaced`, and `build` and `migration`,
+both `false`.
+
+Rollback is refused with `AXINFRA_ROLLBACK_INCOMPATIBLE`, naming each
+difference, when:
+
+- the previous version's bindings, deliveries, network, provider, `runAs`,
+  runtime or scheduler differ from the current version's;
+- a resource it binds is gone or not ready;
+- there is no previous version, or a rollout is in flight;
+- the project no longer declares the workload.
+
+To go further back, or past a change like these, apply the previous version
+of the project with `axiom infra apply`. A migration never runs backwards;
+see [Databases and migrations](/infrastructure/databases#migrations).
+
+A live environment is refused with `AIN112` before any credential is read.
+
+## In the sandbox
+
+In an emulated environment the workload row runs its rollouts on two
+recorded local slots, so `apply` and `rollback` move between versions as
+they would in the cloud. The backend itself is one local process:
+
+```text title="Fidelity note"
+Rollout was not exercised in the sandbox; the backend runs as one local process.
+```
+
+## Verified on emulators only
+
+Verified:
+
+- on the AWS emulator with a real load balancer and local backend processes:
+  a broken version never received a request, a good one received traffic
+  only after its targets were healthy, and 975 requests across the run had
+  no errors;
+- on a Cloud Run test fake that probes real local processes: the same, with
+  revisions pinned by name;
+- interrupted rollouts resume without a third slot or revision, on both;
+- `axiom infra rollback` through the CLI in emulated environments on both
+  clouds, and its refusal after a change to the bindings.
+
+Not verified: real ECS task replacement and bake, whether Cloud Run creates
+a revision when a template is sent again, and minimum instances on a
+revision with no traffic.
+
+## Related
+
+- [Workloads on containers](/infrastructure/workloads)
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Error codes](/reference/error-codes#containers-databases-identity-and-sites)

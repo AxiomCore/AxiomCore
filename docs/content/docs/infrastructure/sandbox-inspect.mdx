@@ -244,7 +244,7 @@ axiom infra sandbox purge queue.orders
 
 | Argument or option | Meaning |
 | --- | --- |
-| `<QUEUE>` | The queue's logical id or bare name. |
+| `<QUEUE>` | The queue's logical id or bare name. Add `.deadLetter` (`orders.deadLetter`) to empty the queue's dead-letter queue instead. |
 | `--env <NAME>` | The environment. Defaults to the single emulated environment. |
 | `--yes` | Purge without asking. |
 
@@ -258,6 +258,8 @@ axiom infra: AXINFRA_CHANGE_APPROVAL_REQUIRED: purging queue.orders deletes ever
 
 `purge` empties visible and in-flight messages. It works on queues in the AWS
 sandbox only; any other resource is refused.
+`<queue>.deadLetter` needs a queue declared with `deadLetter`; emptying it lets
+a `deadLetters` alert return to OK (see [Logs and alerts](/infrastructure/observability)).
 
 ## Related
 

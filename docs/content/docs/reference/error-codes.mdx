@@ -309,6 +309,11 @@ codes are stable.
 | `AIN245` | Explicit name `{name}` is invalid for `{provider resource}`, collides with another environment in the same account, or is refused for this provider (Cloud KMS keys) | error | Remove `name:` or include `Environment.name` in it. |
 | `AIN281` | Data-bearing `{kind}` `{resource}` has effective `removal: destroy` in protected environment `{env}` | warning | Use `retain` or `protect` if the data matters. |
 | `AIN282` | Queue `{q}` in `{env}`: `deadLetter.retention` `{d}` must be at least the queue's `retention` `{r}` and at most 14d | error | Raise `deadLetter.retention` or lower the queue's `retention`. |
+| `AIN292` | `logRetention: {d}` is not a retention both clouds keep; the nearest are `{a}` and `{b}` (allowed: 1d, 3d, 5d, 7d, 14d, 30d, 60d, 90d, 120d, 150d, 180d, 365d, 400d, 545d, 731d, 1096d, 1827d, 2192d, 2557d, 2922d, 3288d) | error | Use one of the allowed values. See [Logs and alerts](/infrastructure/observability#workloadlogretention). |
+| `AIN293` | Metric.deadLetters needs a queue with a dead-letter queue; `{queue}` has no `deadLetter` | error | Add `deadLetter` to the queue, or alert on `queueDepth`. |
+| `AIN294` | `for` must be whole minutes from 1m to 60m (`{value}` is not) | error | Use whole minutes, at most `60m`. |
+| `AIN295` | An e-mail notification's `target` must be an e-mail address; or a webhook notification's `target` must be an `https://` URL (not `http://`) | error | Fix the target for its channel. |
+| `AIN296` | Metric.`{m}` reads `{workload}`'s request log, and `{provider}` has no log service in this release | error | Alert on a workload on `aws` or `gcp`. |
 | `AIN305` | `sqlDatabase(project: "{alias}")`: unknown alias, or alias is not kind database. At link time: engine family differs from the database contract (`{engine}` vs `{engine}`) | error | Declare `[projects.{alias}]` with `kind = "database"`, and use an engine of the database project's family. |
 
 ### Values and outputs
@@ -639,6 +644,17 @@ stable.
 | `AXINFRA_SANDBOX_IO` | A sandbox file or local HTTP call failed. Also: `{file}` exists; --out writes a new file only | Check the permissions and free space of `.axiom/infrastructure/.sandbox`. Give `--out` a path that does not exist. |
 | `AXINFRA_SEED_KIND` | `{file}`: a `{kind}` takes no seed data; seeds are for bucket, collection, queue and secret | Remove the seed file. See [Seed data](/infrastructure/seeds). |
 | `AXINFRA_SEED_INVALID` | `{file}` (at `{field}`): `{reason}`, such as not JSON, an unknown field, a missing key field, a duplicate key or `dedup`, a resource that is not in the plan or is imported, a file outside the project, a size limit, or a live environment. Never shows a seeded value | Fix the seed file as the message says. |
+
+### Logs
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_LOGS_ARGS` | `{value}` is neither a duration (30s, 15m, 2h, 1d) nor an RFC 3339 time; or `--until` is not after `--since` | Fix the option. |
+| `AXINFRA_LOGS_WORKLOAD` | `{w}` is not a workload of `{namespace}` (declared: `{names}`) | Name a declared workload. |
+| `AXINFRA_LOGS_NONE` | `{w}` has no log group in `{env}` yet | Run `axiom infra apply --env {env}`. |
+| `AXINFRA_LOGS_AXIOMCLOUD` | `{w}` runs on Axiom Cloud, whose logs this command does not read | Use `axiom deployments logs`. |
+| `AXINFRA_LOGS_UNSUPPORTED` | `{w}` keeps its logs on a provider this command does not read | Read them with the provider's own tools. |
+| `AXINFRA_LOGS_READ` | `{service}` refused the read: `{code}` (`{message}`) | Check the sandbox with `axiom infra sandbox status`. See [Logs and alerts](/infrastructure/observability#read-logs). |
 
 ### Test runs
 

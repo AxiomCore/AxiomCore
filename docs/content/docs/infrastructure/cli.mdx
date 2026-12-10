@@ -484,6 +484,18 @@ Error: AIN302: project `database` has no built artifact /work/shop/infra/../data
 [The projects lock](#the-projects-lock). With `--json`, the command prints `lock`, `sha256` and `projects` (the row
 count).
 
+## axiom infra logs
+
+Read a workload's log lines from the provider's log service, in time order:
+
+```bash title="Terminal: infra/"
+axiom infra logs --env sandbox api --since 5m --event request.completed
+```
+
+It takes workload names, `--since`, `--until`, `--follow`, `--filter`,
+`--event`, `--severity` and `--limit`. See
+[Logs and alerts](/infrastructure/observability#read-logs).
+
 ## axiom check and axiom build
 
 `axiom check <file.acore>` and `axiom build <file.acore>` on a file in an
@@ -520,4 +532,5 @@ Planning and applying run against emulated environments only; see
 - [Infrastructure overview](/infrastructure)
 - [Manifest](/infrastructure/manifest)
 - [Link and run](/infrastructure/link)
+- [Logs and alerts](/infrastructure/observability)
 - [Error codes](/reference/error-codes#infrastructure-diagnostics-ain)

@@ -1,0 +1,310 @@
+---
+title: Logs and alerts
+description: Read a workload's logs with axiom infra logs, keep them for a set time with logRetention, and be told when a workload breaks with alert and notification, in the sandbox and on AWS and Google Cloud.
+pageType: reference
+---
+
+A deployed workload writes one log line per request. `axiom infra logs` reads
+those lines back from the provider's log service. A workload's `logRetention`
+sets how long the provider keeps them. An `alert` watches one of four metrics
+and tells a `notification` channel when the metric crosses a threshold. All
+of this works the same way in the sandbox, where the emulators are the log and
+alerting services.
+
+<StatusNote status="experimental" title="Experimental, not yet released">
+`axiom infra logs`, `logRetention`, `alert` and `notification` are
+Experimental and are not in any released Axiom CLI yet. The source forms,
+command output and created resources can change between releases.
+</StatusNote>
+
+## Declare alerts and a notification
+
+```acore title="Acore excerpt: infra/main.acore"
+queue jobs(deadLetter: deadLetter(after: 5))
+
+workload api(backend: "shop", runtime: WorkloadRuntime.container, logRetention: 14d) {
+  deliver(queue: Queues.jobs, targets: ["job:sendReceipt"])
+}
+
+notification ops(channel: NotificationChannel.webhook, target: "https://hooks.example.com/axiom")
+
+alert dlq(metric: Metric.deadLetters(queue: Queues.jobs), above: 0, for: 1m, notify: [Notifications.ops])
+alert errors(metric: Metric.errorRate(workload: Workloads.api), above: 5, for: 5m, notify: [Notifications.ops])
+```
+
+`dlq` fires when any message has been dead-lettered for a minute. `errors`
+fires when more than 5% of `api`'s requests fail for five minutes. Both post
+to the `ops` webhook.
+
+### `workload(logRetention:)`
+
+How long the provider keeps the workload's logs. Default `30d`.
+
+Only the retentions both clouds keep are accepted: `1d`, `3d`, `5d`, `7d`,
+`14d`, `30d`, `60d`, `90d`, `120d`, `150d`, `180d`, `365d`, `400d`, `545d`,
+`731d`, `1096d`, `1827d`, `2192d`, `2557d`, `2922d` and `3288d`. Any other
+value is `AIN292`, which names the two nearest allowed values. `30d` is the
+default, so it never appears in the plan.
+
+### `notification`
+
+A channel that alerts post to. Namespace `Notifications`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `channel` | `NotificationChannel` | required | no | `email` or `webhook`. |
+| `target` | `String` | required | no | An e-mail address for `email`; an `https://` URL for `webhook` (`AIN295`). `http://` is refused. |
+| `labels` | map of strings | `{}` | no | As for resources. |
+
+`target` cannot be overridden per environment. Declare one notification per
+destination instead.
+
+### `alert`
+
+One threshold rule. Namespace `Alerts`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `metric` | a `Metric` constructor | required | no | One of the four below. |
+| `above` | `Int` | required | yes | Fires when the metric is strictly greater. |
+| `for` | `Duration` | required | yes | Whole minutes from `1m` to `60m` (`AIN294`). The metric must stay above the threshold this long. |
+| `notify` | list of `Notifications.<name>` | required | no | One to five notifications on the alert's provider kind. |
+| `labels` | map of strings | `{}` | no | As for resources. |
+
+`above` and `for` take literal values. Change them per environment with an
+override:
+
+```acore title="Acore excerpt: infra/main.acore"
+environment production(mode: EnvironmentMode.live, protected: true) {
+  override alert Alerts.errors(above: 2, for: 10m)
+}
+```
+
+### The four metrics
+
+| Metric | Unit | What it reads |
+| --- | --- | --- |
+| `Metric.errorRate(workload: Workloads.<w>)` | percent | The share of the workload's `request.completed` lines with `error: 1`. |
+| `Metric.latencyP95(workload: Workloads.<w>)` | milliseconds | The 95th percentile of `durationMs` on those lines. |
+| `Metric.queueDepth(queue: Queues.<q>)` | messages | Messages waiting on the queue. On Google Cloud, the deepest member of the queue's subscription set. |
+| `Metric.deadLetters(queue: Queues.<q>)` | messages | Messages waiting on the queue's dead-letter queue. The queue needs `deadLetter` (`AIN293`). |
+
+An alert's metric target and its notifications must be on one provider kind
+(`AIN202`). `errorRate` and `latencyP95` need a workload on `aws` or `gcp`
+(`AIN296`).
+
+## What each cloud creates
+
+| Declaration | AWS | Google Cloud |
+| --- | --- | --- |
+| each workload | CloudWatch Logs group `/axiom/<namespace>/<env>/<workload>` with the retention | A log bucket with the retention, a sink that routes the workload's lines into it, and an exclusion on the `_Default` sink. Exclusions that Axiom did not create are kept. |
+| `notification` | An SNS topic and one subscription (`email` or `https`) | A Monitoring notification channel (`email` or `webhook_tokenauth`) |
+| `alert` | One CloudWatch alarm, period 60 s, alarm and OK actions to the topics | One alert policy with one threshold condition |
+| `errorRate`, `latencyP95` | A metric filter on the log group, shared by every alert on the same workload and metric | Log-based metrics, shared the same way |
+| `queueDepth`, `deadLetters` | `AWS/SQS ApproximateNumberOfMessagesVisible` | `pubsub.googleapis.com/subscription/num_undelivered_messages` |
+
+The log group is planned before its workload and removed after it. In a
+protected environment its removal default is `retain`, so destroying the
+environment keeps the logs.
+
+### Confirming a notification
+
+Both clouds make the receiver confirm before anything is delivered. AWS sends
+a confirmation to the e-mail address or the webhook URL. Until it is
+confirmed, `axiom infra apply` and `axiom infra status` show the notification
+as `awaitingConfirmation`. This is not a failure: the alert exists and its
+notifications start once the receiver confirms.
+
+### What a webhook receives
+
+The payload is the provider's own, not an Axiom format. AWS posts an SNS
+envelope whose `Message` is the CloudWatch alarm as a JSON string. Google
+Cloud posts a Monitoring incident. These samples were captured from the
+sandbox:
+
+Both are dead-letter alarms, abridged. `axiom infra sandbox show notifications --json`
+shows the AWS `Message` decoded.
+
+```json title="AWS: SNS envelope (abridged)"
+{
+  "Type": "Notification",
+  "TopicArn": "arn:aws:sns:us-east-1:000000000000:obs-infra-ops-sandbox-fpdfwk",
+  "Subject": "ALARM: \"obs-infra-dlq-sandbox-xnw433\"",
+  "Message": "{\"AlarmName\": \"obs-infra-dlq-sandbox-xnw433\", \"AlarmDescription\": \"Axiom alert: deadLetters of arn:aws:sqs:us-east-1:000000000000:obs-infra-jobs-sandbox-zq5wse above 0 for 1 min\", \"NewStateValue\": \"ALARM\", \"NewStateReason\": \"Threshold Crossed: 1 datapoint(s) breaching the threshold.\", \"OldStateValue\": \"OK\", \"StateChangeTime\": \"2026-12-10T10:57:10.000+0000\", \"Trigger\": {\"MetricName\": \"ApproximateNumberOfMessagesVisible\", \"Namespace\": \"AWS/SQS\", \"Dimensions\": [{\"name\": \"QueueName\", \"value\": \"obs-infra-jobs-sandbox-zq5wse-dlq\"}], \"Period\": 60, \"EvaluationPeriods\": 1, \"ComparisonOperator\": \"GreaterThanThreshold\", \"Threshold\": 0.0}}",
+  "Timestamp": "2026-12-10T10:57:10.126Z"
+}
+```
+
+```json title="Google Cloud: Monitoring incident (abridged)"
+{
+  "version": "1.2",
+  "incident": {
+    "incident_id": "4240462488765896635",
+    "policy_name": "obs-infra-dlq-sandbox-ev5inc",
+    "condition_name": "deadLetters above 0",
+    "state": "open",
+    "started_at": 1796901477,
+    "ended_at": null,
+    "observed_value": "1",
+    "threshold_value": "0.0",
+    "metric": {
+      "type": "pubsub.googleapis.com/subscription/num_undelivered_messages"
+    },
+    "summary": "pubsub.googleapis.com/subscription/num_undelivered_messages for pubsub_subscription {} is above or below the threshold with a value of 1.",
+    "documentation": {
+      "content": "Axiom alert: deadLetters of projects/axiom-sandbox/topics/obs-infra-jobs-sandbox-k52iu6 above 0 for 1 min.\n\naxiom-metric=deadLetters axiom-target=projects/axiom-sandbox/topics/obs-infra-jobs-sandbox-k52iu6",
+      "mime_type": "text/markdown"
+    }
+  }
+}
+```
+
+An alarm returning to normal sends the same payload with `NewStateValue: "OK"`
+on AWS and `state: "closed"` (with `ended_at` set) on Google Cloud.
+
+## Read logs
+
+```bash title="Terminal: infra/"
+axiom infra logs --env sandbox api --since 5m
+```
+
+```text title="Output"
+2026-12-10T10:55:37.350Z api INFO request.completed ping 200 2 e2e11-ping-1
+2026-12-10T10:55:38.841Z api INFO request.completed ping 200 2 e2e11-ping-2
+```
+
+Each line shows the time, workload, severity, event, endpoint, status,
+duration in milliseconds and request id. Lines from several workloads are
+merged in time order. A line that is not JSON is shown as it was written.
+
+| Option | Meaning |
+| --- | --- |
+| `<WORKLOAD>…` | Workloads to show (`api` or `workload.api`). Defaults to every workload. |
+| `--env <NAME>` | The environment. Defaults to the only emulated environment. |
+| `--since <WHEN>` | Start of the window: a duration before now (`30s`, `15m`, `2h`, `1d`) or an RFC 3339 time. Defaults to `15m`. |
+| `--until <WHEN>` | End of the window, in the same forms. Defaults to now. Not with `--follow`. |
+| `--follow` | Keep printing new lines, polling every 2 seconds. Each line is printed once. Ctrl-C stops and exits 0. |
+| `--filter <TEXT>` | Only lines containing the text. The match is done by the CLI, so it is the same on both clouds. |
+| `--event <NAME>` | Only JSON lines with this `event`, such as `request.completed`. |
+| `--severity <LEVEL>` | Only lines at or above `debug`, `info`, `notice`, `warning`, `error` or `critical`. A line without a severity counts as `info`. |
+| `--limit <N>` | The latest lines shown at most, 1 to 10000. Defaults to 200. |
+| `--json` | One JSON document with every line, raw text and parsed fields. |
+
+Logs are always read with your credential, never a workload's. In the
+sandbox that is the sandbox's deployer key. Live environments are not read
+yet: they wait for the live credential chain. A workload that runs on Axiom
+Cloud is refused with `AXINFRA_LOGS_AXIOMCLOUD`; use `axiom deployments logs`
+for it.
+
+### The `request.completed` line
+
+The server writes one JSON line on stderr for every request it serves, except
+health probes and CORS preflight:
+
+```json title="request.completed"
+{"code":null,"component":"axiom-server","durationMicros":15041,"durationMs":15,"endpoint":"explode","error":1,"event":"request.completed","requestId":"e2e11-boom-00","severity":"ERROR","status":500,"trace":{"parentSpanId":null,"spanId":"1d9ad720253c4d89","traceId":"18d421cbf8904c0c8bbff08ce5095466"},"workload":"api"}
+```
+
+`error` is `1` when the status is 500 or above, or when the request timed out
+or was aborted. `severity` is `INFO`, `WARNING` for a 4xx status and `ERROR`
+when `error` is `1`. `workload` comes from `AXIOM_WORKLOAD`, which the link
+step sets. `requestId` is the platform's request id, else the trace id.
+`errorRate` and `latencyP95` are computed from these lines.
+
+The line is not sent to the hosted log stream of Axiom Cloud.
+
+## In the sandbox
+
+The sandbox runs the same log and alert code as a live environment, against
+the emulators:
+
+- **Log forwarding.** `axiom run` writes every line the backend prints to
+  stderr to the terminal, to `.axiom/infrastructure/.sandbox/<env>/logs/workload-<name>.log`
+  (rotated at 10 MiB, three old files kept), and to the emulator's log
+  service in batches of up to 256 lines or one second. `axiom infra logs`
+  reads them from the emulator. If the emulator is down or slow, lines are
+  dropped from forwarding only: the backend keeps running, the file keeps
+  every line and `axiom doctor` shows the dropped count. A deleted log file is
+  created again by the next line.
+- **No real notifications.** A sandbox never posts to a declared target. Each
+  notification is subscribed to a local sink that the CLI runs on a loopback
+  port, which records every delivery. The fidelity report says so.
+- **Alarm timing is the emulator's.** On AWS a dead-letter alarm with
+  `for: 1m` fires in about one to three minutes. On Google Cloud the emulator
+  evaluates policies every 30 seconds.
+- **Retention is stored, not enforced.** The AWS emulator keeps the
+  retention but never expires lines. The Google Cloud emulator has no log
+  buckets, sinks or exclusions, so those parts of the log group are recorded
+  in state only.
+- **Google Cloud queue metrics come from a pump.** The Google Cloud emulator
+  publishes no Pub/Sub metrics. The sandbox's sink process writes
+  `num_undelivered_messages` every 30 seconds for the subscriptions that
+  queue alerts read, so the alert policy is the same as live. A subscription
+  that has its own dead-letter policy is not counted, because counting it
+  would use up delivery attempts. A `deadLetters` alert works; a `queueDepth`
+  alert on a queue with `deadLetter` does not fire in the sandbox.
+- **Empty a dead-letter queue to close the alarm.** On AWS,
+  `axiom infra sandbox purge jobs.deadLetter --env sandbox --yes` empties the
+  dead-letter queue of `queue.jobs`; the `deadLetters` alert returns to OK
+  within a few minutes and the sink records the OK delivery. Google Cloud has
+  no sandbox purge.
+- **No percentile alarms.** Neither emulator evaluates `latencyP95`. The
+  alert is created and never fires in the sandbox.
+
+### See the notifications
+
+```bash title="Terminal: infra/"
+axiom infra sandbox show notifications --env sandbox
+```
+
+```text title="Output"
+RECEIVED              NOTIFICATION      KIND          WOULD HAVE NOTIFIED                 ALERT / STATE
+2026-12-10T10:55:36Z  ops               confirmation  webhook https://example.invalid/hook  subscription confirmed
+2026-12-10T10:55:40Z  ops               notification  webhook https://example.invalid/hook  obs-infra-errors-sandbox-gx5wkq OK
+2026-12-10T10:55:40Z  ops               notification  webhook https://example.invalid/hook  obs-infra-dlq-sandbox-xnw433 OK
+2026-12-10T10:57:10Z  ops               notification  webhook https://example.invalid/hook  obs-infra-dlq-sandbox-xnw433 ALARM
+2026-12-10T11:03:00Z  ops               notification  webhook https://example.invalid/hook  obs-infra-errors-sandbox-gx5wkq ALARM
+Notifications were delivered to the local sink, not to `https://example.invalid/hook`.
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--follow` | Keep printing new deliveries until Ctrl-C. |
+| `--json` | Every delivery as JSON, with the provider's payload. |
+| `--limit <N>` | The latest deliveries shown. |
+
+The deliveries are kept in `.axiom/infrastructure/.sandbox/<env>/notifications.jsonl`.
+The sink keeps its port across `sandbox down` and `up`, and `down` and
+`destroy` stop it.
+
+## Native metrics and dashboards
+
+Axiom models four metrics. Provider dashboards, other metrics, traces and
+metric math are not modelled. Reach them in either of these ways:
+
+- Create them with Terraform next to the project and bring their names in
+  with [Terraform import](/infrastructure/terraform). CloudWatch alarms,
+  Monitoring alert policies and log-based metrics are not promoted to `alert`.
+- Use the provider's console or CLI on the resources Axiom created. They carry
+  Axiom's ownership tags or labels, so they are easy to find.
+
+## Errors
+
+| Code | When |
+| --- | --- |
+| `AIN292` | `logRetention` is not one of the allowed values. |
+| `AIN293` | `Metric.deadLetters` names a queue without `deadLetter`. |
+| `AIN294` | `for` is not whole minutes from `1m` to `60m`. |
+| `AIN295` | A notification's `target` does not fit its channel, or uses `http://`. |
+| `AIN296` | `errorRate` or `latencyP95` on a workload whose provider has no log service. |
+| `AXINFRA_LOGS_WORKLOAD` | `axiom infra logs` names a workload the project does not declare. |
+| `AXINFRA_LOGS_NONE` | The workload has no log group in the environment yet. Run `axiom infra apply`. |
+| `AXINFRA_LOGS_AXIOMCLOUD` | The workload runs on Axiom Cloud. Use `axiom deployments logs`. |
+| `AXINFRA_LOGS_READ` | The log service refused the read. |
+
+## Related
+
+- [Sandbox](/infrastructure/sandbox)
+- [Background jobs on cloud queues](/infrastructure/messaging)
+- [Infrastructure CLI](/infrastructure/cli)
+- [Error codes](/reference/error-codes)

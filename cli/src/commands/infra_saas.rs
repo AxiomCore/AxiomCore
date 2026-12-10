@@ -536,7 +536,7 @@ mod tests {
         // refused by the credential check, before any endpoint is chosen.
         for (environment, key, code) in [("production", CANARY, "VendorLiveModeRequired"), ("sandbox", "sk_live_SYNTHETIC_UNIT_CANARY", "VendorTestModeRequired")] {
             let v = move |k: &str| (k == "K").then(|| key.to_owned());
-            let e = bindings_for(p.root(), plan, &env(environment), &v).err().expect("refused");
+            let e = bindings_for(p.root(), plan, &env(environment), &v).expect_err("refused");
             assert_eq!(e.code, CREDENTIALS, "{environment}");
             assert!(e.message.contains(code) && e.message.starts_with("credential for provider stripe "), "{}", e.message);
             assert!(!e.message.contains("SYNTHETIC"), "{}", e.message);

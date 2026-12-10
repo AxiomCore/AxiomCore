@@ -38,6 +38,8 @@ pub mod infra_local;
 pub mod infra_dns;
 pub mod infra_rollback;
 pub mod infra_engine;
+// IF10 (DC10-15): the axiomCloud provider binding.
+pub mod infra_axiom;
 pub mod infra_sandbox;
 pub mod infra_seed;
 pub mod engine_manifest;

@@ -43,6 +43,9 @@ infra-sandbox = { path = "../../axiom-infra/crates/infra-sandbox" }
 infra-aws = { path = "../../axiom-infra/crates/infra-aws" }
 infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
 infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
+# IF10 (DC10-15): the axiomCloud driver, bound to the user's session.
+infra-axiomcloud = { path = "../../axiom-infra/crates/infra-axiomcloud" }
+async-trait = "0.1"
 
 # UI Core
 ratatui = "0.26"

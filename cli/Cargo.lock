@@ -276,6 +276,7 @@ dependencies = [
  "acore",
  "acore-diff",
  "anyhow",
+ "async-trait",
  "axiom-build",
  "axiom-cloud",
  "axiom-database",
@@ -309,6 +310,7 @@ dependencies = [
  "hmac 0.12.1",
  "indicatif",
  "infra-aws",
+ "infra-axiomcloud",
  "infra-engine",
  "infra-gcp",
  "infra-model",
@@ -2744,6 +2746,20 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
+]
+
+[[package]]
+name = "infra-axiomcloud"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "infra-model",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

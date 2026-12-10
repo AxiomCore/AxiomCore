@@ -28,6 +28,8 @@ use infra_engine::{
     apply, decide, drift, plan, ApplyRequest, ApprovalDecision, ApprovalInput, EnvContext, LocalStateStore, PlanRequest, Planned,
     ProviderBinding, RunKind, StateStore, Target, WorkloadAuthority, WorkloadDerived, DriftFinding,
 };
+use infra_engine::derived::image::ImageInput;
+use infra_engine::{WaitPolicy, WaitReason};
 use infra_model::change::{ChangeSet, RiskClass};
 use infra_model::codec::{Document, Timestamp};
 use infra_model::driver::Probe;
@@ -246,11 +248,13 @@ impl AllowFlags {
 /// One engine command.
 pub enum EngineCommand<'a> {
     Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool },
-    Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags },
+    Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags, wait: bool },
     Drift { env: Option<&'a str> },
     Destroy { env: Option<&'a str>, allow: AllowFlags },
     Outputs { env: Option<&'a str> },
     Status { env: Option<&'a str> },
+    /// `axiom infra dns` (manual DNS mode records, IF9 DC9-14).
+    Dns { env: Option<&'a str> },
 }
 
 impl EngineCommand<'_> {
@@ -262,6 +266,7 @@ impl EngineCommand<'_> {
             Self::Destroy { .. } => "destroy",
             Self::Outputs { .. } => "outputs",
             Self::Status { .. } => "status",
+            Self::Dns { .. } => "dns",
         }
     }
 }
@@ -280,9 +285,9 @@ async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
             let env = project.environment(env)?;
             cmd_plan(&project, &env, out, refresh).await
         }
-        EngineCommand::Apply { env, plan, allow } => {
+        EngineCommand::Apply { env, plan, allow, wait } => {
             let env = project.environment(env)?;
-            cmd_apply(&project, &env, plan, &allow, false).await
+            cmd_apply_with(&project, &env, plan, &allow, false, wait).await
         }
         EngineCommand::Destroy { env, allow } => {
             let env = project.environment(env)?;
@@ -297,6 +302,10 @@ async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
             cmd_outputs(&project, &env)
         }
         EngineCommand::Status { env } => cmd_status(&project, env).await,
+        EngineCommand::Dns { env } => {
+            let env = project.environment(env)?;
+            super::infra_dns::cmd_dns(&project, &env)
+        }
     }
 }
 
@@ -462,6 +471,9 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
     let penv = p.emulated(env)?;
     let plan = p.plan();
     check_classes(plan)?;
+    // Image builds (IF9 DC9-16/17): the package contexts of this environment
+    // and fallback A only outside protected environments.
+    let contexts = Arc::new(PackageContexts::new(p, env));
     let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
     let mut run = None;
     let local = Arc::new(infra_local::LocalDriver::new(p.root()));
@@ -483,7 +495,7 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 let r = run.as_ref().expect("set above");
                 let identity = aws_identity(&r.deployer)?;
                 let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, ..Default::default() };
-                let driver = Arc::new(infra_aws::AwsDriver::new(identity, config));
+                let driver = Arc::new(infra_aws::AwsDriver::new(identity, config).with_image_build(aws_image_build(penv.protected, &contexts)));
                 let driver = Arc::new(infra_local::Routed::new(driver, local.clone()));
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(r.record.endpoint.clone()), &r.record.region, &r.record.account_id)?;
                 t.providers.insert(prov.id.clone(), b);
@@ -493,7 +505,7 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 t.providers.insert(prov.id.clone(), b);
             }
             ProviderKind::Gcp => {
-                let mut b = gcp_binding(plan, penv, &prov.id)?;
+                let mut b = gcp_binding(plan, penv, &prov.id, &contexts)?;
                 b.driver = Arc::new(infra_local::Routed::new(b.driver, local.clone()));
                 t.providers.insert(prov.id.clone(), b);
             }
@@ -512,7 +524,12 @@ fn aws_identity(key: &AccessKey) -> std::result::Result<Arc<infra_signers::aws::
 }
 
 #[cfg(feature = "infra-gcp")]
-fn gcp_binding(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider: &str) -> std::result::Result<ProviderBinding, Fail> {
+fn gcp_binding(
+    plan: &Plan,
+    penv: &infra_model::plan::PlanEnvironment,
+    provider: &str,
+    contexts: &Arc<PackageContexts>,
+) -> std::result::Result<ProviderBinding, Fail> {
     use infra_signers::google::{scopes, GoogleIdentity, GoogleSigner};
     let endpoint = std::env::var(GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()).ok_or_else(|| {
         Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("no GCP emulator for `{}`; set {GCP_ENDPOINT_ENV} to its loopback URL", penv.name))
@@ -526,12 +543,18 @@ fn gcp_binding(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider:
         budget: std::time::Duration::from_secs(120),
         max_polls: 200,
     };
+    config.image_build = gcp_image_build(penv.protected, contexts);
     let driver = Arc::new(infra_gcp::GcpDriver::new(config).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.to_string()))?);
     Ok(ProviderBinding::from_plan(plan, penv, provider, driver, Some(endpoint), DEFAULT_EMULATED_GCP_REGION, &project)?)
 }
 
 #[cfg(not(feature = "infra-gcp"))]
-fn gcp_binding(_plan: &Plan, _penv: &infra_model::plan::PlanEnvironment, provider: &str) -> std::result::Result<ProviderBinding, Fail> {
+fn gcp_binding(
+    _plan: &Plan,
+    _penv: &infra_model::plan::PlanEnvironment,
+    provider: &str,
+    _contexts: &Arc<PackageContexts>,
+) -> std::result::Result<ProviderBinding, Fail> {
     let _ = (GCP_ENDPOINT_ENV, GCP_PROJECT_ENV, DEFAULT_EMULATED_GCP_PROJECT, DEFAULT_EMULATED_GCP_REGION);
     Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("provider `{provider}` (gcp) has no driver in this build")))
 }
@@ -564,7 +587,7 @@ fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
         .iter()
         .map(|a| serde_json::to_value(a).unwrap_or(Value::Null))
         .collect();
-    json!({
+    let mut j = json!({
         "environment": c.environment,
         "changeSha256": sha,
         "planSha256": c.plan_sha256.to_hex(),
@@ -576,7 +599,13 @@ fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
         "authority": authority,
         "approval": c.approval.required.as_str(),
         "notes": notes,
-    })
+    });
+    // IF9 DC9-7: the change set's reachability section, in its own shape
+    // (part 40 §2.6). Omitted when the change set has none.
+    if let Some(r) = &c.reachability {
+        j["reachability"] = serde_json::to_value(r).unwrap_or(Value::Null);
+    }
+    j
 }
 
 fn change_human(c: &ChangeSet, sha: &str) -> String {
@@ -628,6 +657,7 @@ pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[
     req.imports = imports.to_vec();
     req.authority = inputs.authority;
     req.derived = inputs.derived;
+    req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
 
@@ -636,8 +666,15 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
     let imports = p.imports(env)?;
     let planned = compute(p, env, &target, &imports, false, refresh).await?;
     let sha = planned.change_sha256.to_hex();
-    let mut j = change_json(&planned.change_set, &sha, &planned.notes);
+    let builds = image_warnings(p, env, &planned.change_set)?;
+    let mut notes = planned.notes.clone();
+    notes.extend(builds.iter().cloned());
+    let mut j = change_json(&planned.change_set, &sha, &notes);
     let mut human = change_human(&planned.change_set, &sha);
+    human.push_str(&reach_human(&planned.change_set, &planned.notes));
+    for w in &builds {
+        human.push_str(&format!("Warning: {w}\n"));
+    }
     if let Some(path) = out {
         let bytes = planned.change_set.to_canonical_bytes()?;
         write_private(path, &bytes)?;
@@ -648,6 +685,12 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
 }
 
 pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
+    cmd_apply_with(p, env, change_file, flags, destroy, false).await
+}
+
+/// `apply` with `--wait` (IF9 DC9-13): rows left waiting are polled in this
+/// run until they finish or the provider's ceiling passes.
+pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool, wait: bool) -> Res {
     let (target, run) = target(p, env).await?;
     // Part 70 §3.3: an apply holds the sandbox lock, so `up`, `reset`,
     // `down` and `destroy` wait for it (and it waits for them).
@@ -669,6 +712,10 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     };
     let sha = change.change_sha256()?.to_hex();
     let cx = EnvContext::new(plan_doc, env, None)?;
+    // A protected environment refuses fallback A before anything is applied.
+    let builds = if destroy { Vec::new() } else { image_warnings(p, env, &change)? };
+    let mut notes = notes;
+    notes.extend(builds.iter().cloned());
     let mut base = change_json(&change, &sha, &notes);
     let allowed = flags.allowed();
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none();
@@ -721,6 +768,8 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     // The derived inputs the change set was planned with (schedules); a
     // destroy derives nothing.
     req.derived = if destroy { None } else { p.link_inputs(env).await?.derived };
+    req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
+    req.wait = wait.then(WaitPolicy::default);
     let summary = match apply(&req, &target).await {
         Ok(s) => s,
         Err(e) => {
@@ -744,6 +793,13 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
                 Outcome::Failed { error } => ("failed", json!({"code": error.code, "message": error.message})),
                 Outcome::Skipped { blocked_by } => ("skipped", json!({"blockedBy": blocked_by})),
                 Outcome::NeedsReplan { reason } => ("needsReplan", json!({"reason": reason})),
+                Outcome::Waiting { reason: WaitReason::AwaitingValidation { records } } => {
+                    ("waiting", json!({"awaitingValidation": true, "records": record_lines(records)}))
+                }
+                Outcome::Waiting { reason: WaitReason::InProgress { operation, message } } => {
+                    ("waiting", json!({"operation": operation, "message": message}))
+                }
+                Outcome::Blocked { blocked_by } => ("blocked", json!({"blockedBy": blocked_by})),
             };
             json!({"resource": r.resource, "action": r.action.as_str(), "outcome": outcome, "detail": detail})
         })
@@ -756,17 +812,43 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     base["serial"] = json!(summary.serial.0.to_string());
     base["retained"] = json!(retained);
     base["scheduled"] = json!(scheduled);
+    let waiting: Vec<String> = summary.waiting().iter().map(|r| r.resource.clone()).collect();
+    if summary.is_waiting() {
+        base["status"] = json!("waiting");
+        base["waiting"] = json!(waiting);
+    }
     let mut human = change_human(&change, &sha);
+    human.push_str(&reach_human(&change, &[]));
+    for w in &builds {
+        human.push_str(&format!("Warning: {w}\n"));
+    }
     for r in &summary.results {
         let outcome = match &r.outcome {
             Outcome::Failed { error } => format!("failed ({}: {})", error.code, error.message),
             Outcome::Skipped { blocked_by } => format!("skipped (blocked by {})", blocked_by.join(", ")),
+            Outcome::Waiting { reason: WaitReason::AwaitingValidation { records } } => {
+                let lines = record_lines(records);
+                if lines.is_empty() {
+                    "waiting (certificate awaiting DNS validation)".to_owned()
+                } else {
+                    format!("waiting (certificate awaiting DNS validation; records: {})", lines.join("; "))
+                }
+            }
+            Outcome::Waiting { reason: WaitReason::InProgress { message, .. } } => format!("waiting (still in progress: {message})"),
+            Outcome::Blocked { blocked_by } => format!("blocked (waiting for {})", blocked_by.join(", ")),
             other => format!("{other:?}").to_lowercase(),
         };
         human.push_str(&format!("  → {} {outcome}\n", r.resource));
     }
     if !retained.is_empty() {
         human.push_str(&format!("Retained (left in the cloud, rows removed): {}\n", retained.join(", ")));
+    }
+    if summary.is_waiting() {
+        human.push_str(&format!(
+            "Waiting: {} row(s) are not finished yet ({}); every other row was applied. Run `axiom infra apply --wait` to finish them; `axiom infra dns` lists records to publish.\n",
+            waiting.len(),
+            waiting.join(", ")
+        ));
     }
     if let Some(e) = summary.error() {
         if let Some(r) = &run {
@@ -1063,6 +1145,229 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
 }
 
 // ---------------------------------------------------------------------------
+// IF9: reachability section, image builds
+
+/// The plan's reachability section (part 40 §2.6), after the resource
+/// changes: one line per change-set `reachability[]` entry, then the
+/// engine's reachability notes (edges unchanged, "Not reachable from
+/// anywhere", required-not-managed edges). Empty without a network.
+pub(super) fn reach_human(c: &ChangeSet, notes: &[String]) -> String {
+    reach_section(&c.environment, c.reachability.as_deref(), notes)
+}
+
+fn reach_section(environment: &str, entries: Option<&[infra_model::change::Reachability]>, notes: &[String]) -> String {
+    let mut s = String::new();
+    if let Some(entries) = entries.filter(|e| !e.is_empty()) {
+        s.push_str(&format!("Reachability changes for `{environment}`:\n"));
+        for e in entries {
+            s.push_str(&reach_line(e));
+            s.push('\n');
+        }
+    }
+    for n in notes.iter().filter(|n| n.starts_with("Reachability for ") || n.starts_with("Not reachable from anywhere") || n.contains("required, not managed")) {
+        s.push_str(n);
+        s.push('\n');
+    }
+    s
+}
+
+fn reach_endpoint(x: &infra_model::change::ReachEndpoint) -> String {
+    let short = x.id.split_once('.').map(|(_, n)| n).unwrap_or(&x.id);
+    match x.kind.as_str() {
+        "internet" => "internet".to_owned(),
+        "workload" => short.to_owned(),
+        kind => format!("{short} ({kind})"),
+    }
+}
+
+fn reach_line(e: &infra_model::change::Reachability) -> String {
+    use infra_model::change::{AuthorityChangeKind, ReachLayer};
+    let add = e.change == AuthorityChangeKind::Add;
+    let ports: Vec<String> = e.ports.iter().map(|p| if p.from == p.to { p.from.to_string() } else { format!("{}-{}", p.from, p.to) }).collect();
+    let mut line = format!(
+        "  {} {:<36} {:<18}",
+        if add { "+" } else { "-" },
+        format!("{} -> {}", reach_endpoint(&e.from), reach_endpoint(&e.to)),
+        format!("{}/{}", e.protocol, ports.join(","))
+    );
+    for l in &e.layers {
+        match l.layer {
+            ReachLayer::Network => {
+                if let Some(n) = &l.native {
+                    line.push_str(&format!(" {n}"));
+                }
+            }
+            ReachLayer::Identity => {
+                let what = l.native.as_deref().or(l.authority_ref.as_deref()).unwrap_or("?");
+                line.push_str(&format!("  identity: {what} (see authority)"));
+            }
+        }
+    }
+    if e.risk == Some(RiskClass::Exposure) {
+        line.push_str("  EXPOSURE");
+        if add {
+            line.push_str("  needs --allow-exposure");
+        }
+    }
+    line.trim_end().to_owned()
+}
+
+/// `validation.<n>` records as zone-file lines.
+fn record_lines(records: &[infra_model::Property]) -> Vec<String> {
+    records
+        .iter()
+        .map(|p| match &p.value {
+            infra_model::value::TypedValue::String(s) => s.clone(),
+            other => format!("{}={other:?}", p.name),
+        })
+        .collect()
+}
+
+/// The package context archives of an environment: the `axiom server
+/// package` output each `container` workload's image is built from, at
+/// `.axiom/infrastructure/<env>/images/<workload>.tar.gz`. A context's hash
+/// is the SHA-256 of the archive bytes (lowercase hex). With no `images`
+/// folder there is no package step: image rows keep the context recorded in
+/// state (`PlanRequest::images = None`, ENG9-IMG).
+pub(super) struct PackageContexts {
+    dir: PathBuf,
+}
+
+impl PackageContexts {
+    pub(super) fn new(p: &Project, env: &str) -> Self {
+        Self { dir: p.env_dir(env).join("images") }
+    }
+
+    #[cfg(test)]
+    fn at(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn archive(&self, workload: &str) -> PathBuf {
+        let name = workload.strip_prefix("workload.").unwrap_or(workload);
+        self.dir.join(format!("{name}.tar.gz"))
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    /// The archive of `workload` when its hash is `sha256`.
+    fn read(&self, workload: &str, sha256: &str) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.archive(workload)).ok()?;
+        (Self::sha_hex(&bytes) == sha256).then_some(bytes)
+    }
+
+    /// The `PlanRequest::images` inputs: one per container workload with an
+    /// archive; `None` without the folder.
+    pub(super) fn inputs(&self, plan: &Plan) -> std::result::Result<Option<Vec<ImageInput>>, Fail> {
+        if !self.dir.is_dir() {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for w in plan.workloads.iter().filter(|w| w.runtime == infra_model::enums::WorkloadRuntime::Container) {
+            let path = self.archive(&w.id);
+            match std::fs::read(&path) {
+                Ok(bytes) => out.push(ImageInput { workload: w.id.clone(), context_sha256: Self::sha_hex(&bytes) }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Fail::new("AXINFRA_CLI", format!("read {}: {e}", path.display()))),
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+impl infra_aws::kinds::image::ContextSource for PackageContexts {
+    fn context(&self, workload: &str, sha256: &str) -> Option<Vec<u8>> {
+        self.read(workload, sha256)
+    }
+}
+
+#[cfg(feature = "infra-gcp")]
+impl infra_gcp::ImageContexts for PackageContexts {
+    fn context(&self, workload: &str, context_sha256: &str) -> Option<Vec<u8>> {
+        self.read(workload, context_sha256)
+    }
+}
+
+/// The AWS driver's image build settings (REG-AWS): fallback A only outside
+/// protected environments; contexts from the package folder.
+fn aws_image_build(protected: bool, contexts: &Arc<PackageContexts>) -> infra_aws::kinds::image::ImageBuild {
+    infra_aws::kinds::image::ImageBuild {
+        allow_full_compile: !protected,
+        contexts: Some(contexts.clone() as Arc<dyn infra_aws::kinds::image::ContextSource>),
+        ..Default::default()
+    }
+}
+
+/// The GCP driver's image build settings (REG-GCP).
+#[cfg(feature = "infra-gcp")]
+fn gcp_image_build(protected: bool, contexts: &Arc<PackageContexts>) -> infra_gcp::ImageBuild {
+    infra_gcp::ImageBuild { allow_full_compile: !protected, contexts: Some(contexts.clone() as Arc<dyn infra_gcp::ImageContexts>), ..Default::default() }
+}
+
+/// The build path of `provider`'s image builds, from the driver settings
+/// (`ImageBuild::path()` on AWS, `build_path()` on GCP).
+fn build_path_for(provider: ProviderKind, protected: bool, contexts: &Arc<PackageContexts>) -> std::result::Result<Option<axiom_lib::backend::runtime_images::BuildPath>, Fail> {
+    match provider {
+        ProviderKind::Aws => aws_image_build(protected, contexts).path().map(Some).map_err(|e| Fail::new(e.provider_code, e.message)),
+        #[cfg(feature = "infra-gcp")]
+        ProviderKind::Gcp => gcp_image_build(protected, contexts).build_path().map(Some).map_err(|e| Fail::new(e.code, e.message)),
+        #[cfg(not(feature = "infra-gcp"))]
+        ProviderKind::Gcp => axiom_lib::backend::runtime_images::build_path(axiom_lib::backend::CONTAINER_RUNTIME_VERSION, "container-amd64", !protected)
+            .map(Some)
+            .map_err(|e| Fail::new(e.code, e.message)),
+        _ => Ok(None),
+    }
+}
+
+/// Fallback A (DC9-16/17): every image the change set builds (created or
+/// replaced `image.*` rows) on a provider with no published
+/// `axiom-server-host` base gets the long-build warning; in a protected
+/// environment the build is refused with `AXINFRA_BUILD_UNAVAILABLE` before
+/// anything is applied.
+pub(super) fn image_warnings(p: &Project, env: &str, change: &ChangeSet) -> std::result::Result<Vec<String>, Fail> {
+    use infra_model::change::ActionKind;
+    let builds: Vec<&str> = change
+        .actions
+        .iter()
+        .filter(|a| a.resource.starts_with(infra_engine::derived::image::IMAGE_PREFIX) && matches!(a.action, ActionKind::Create | ActionKind::Replace))
+        .map(|a| a.resource.as_str())
+        .collect();
+    if builds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plan = p.plan();
+    let protected = plan.environments.iter().find(|e| e.name == env).is_some_and(|e| e.protected);
+    let providers: BTreeSet<ProviderKind> = plan
+        .resources
+        .iter()
+        .filter(|r| r.kind == infra_model::ResourceKind::Registry)
+        .filter_map(|r| plan.provider(&r.provider).map(|x| x.kind))
+        .collect();
+    image_warnings_for(&builds, &providers, protected, &Arc::new(PackageContexts::new(p, env)))
+}
+
+fn image_warnings_for(
+    builds: &[&str],
+    providers: &BTreeSet<ProviderKind>,
+    protected: bool,
+    contexts: &Arc<PackageContexts>,
+) -> std::result::Result<Vec<String>, Fail> {
+    use axiom_lib::backend::runtime_images::BuildPath;
+    let mut out = Vec::new();
+    for provider in providers {
+        match build_path_for(*provider, protected, contexts) {
+            Ok(Some(BuildPath::FullCompile { warning, .. })) => out.push(format!("{} ({provider}): {warning}", builds.join(", "))),
+            Ok(_) => {}
+            Err(f) => return Err(Fail::new(f.code, format!("{}: {}", builds.join(", "), f.message))),
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // drift, outputs, status
 
 async fn cmd_drift(p: &Project, env: &str) -> Res {
@@ -1075,7 +1380,9 @@ async fn cmd_drift(p: &Project, env: &str) -> Res {
     // Derived rows (schedules, delivery record stores) are compared like
     // declared ones.
     let derived = p.link_inputs(env).await?.derived;
-    let cx = cx.with_derived(derived.as_deref(), &state)?;
+    // IF9: the derived network rows and wiring (ENG9-NET), and the image
+    // rows kept from state, exactly as plan and apply build the context.
+    let cx = cx.with_networks(&target)?.with_derived(derived.as_deref(), &state)?.with_images(&target, None, &state)?;
     let report = drift(&cx, &state, &target, 1).await?;
     let entries: Vec<Value> = report
         .entries
@@ -1313,6 +1620,109 @@ fn strip_instance_keys(address: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Plan text golden (IF9 CLI9): the reachability section of the
+    /// shop-net staging change set (the engine's C9-8 fixture, copied).
+    #[test]
+    fn plan_text_reachability_golden() {
+        let entries: Vec<infra_model::change::Reachability> =
+            serde_json::from_str(include_str!("../../tests/fixtures/infra_plan/shop-net-staging.reachability.json")).unwrap();
+        let notes = vec![
+            "Reachability for staging: 0 edge(s) unchanged, 4 change(s)".to_owned(),
+            "Not reachable from anywhere: sqlDatabase.main (no public address)".to_owned(),
+            "an unrelated note".to_owned(),
+        ];
+        let got = reach_section("staging", Some(&entries), &notes);
+        assert_eq!(got, include_str!("../../tests/fixtures/infra_plan/shop-net-staging.plan.txt"));
+        // No network, no section (plans of existing environments keep their text).
+        assert_eq!(reach_section("staging", None, &[]), "");
+        assert_eq!(reach_section("staging", Some(&[]), &["an unrelated note".to_owned()]), "");
+    }
+
+    /// C9-18 (CLI part): with no published `axiom-server-host` base, an image
+    /// build takes fallback A with the long-build warning; a protected
+    /// environment refuses it with `AXINFRA_BUILD_UNAVAILABLE`.
+    #[test]
+    fn image_builds_warn_on_fallback_a_and_protected_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let contexts = Arc::new(PackageContexts::at(dir.path().join("images")));
+        let providers: BTreeSet<ProviderKind> = [ProviderKind::Aws, ProviderKind::Gcp].into_iter().collect();
+        let warnings = image_warnings_for(&["image.api"], &providers, false, &contexts).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("image.api (aws): "), "{warnings:?}");
+        assert!(warnings[1].starts_with("image.api (gcp): "), "{warnings:?}");
+        for w in &warnings {
+            assert!(w.to_lowercase().contains("compile"), "the warning names the long build: {w}");
+        }
+        let refused = image_warnings_for(&["image.api"], &providers, true, &contexts).unwrap_err();
+        assert_eq!(refused.code, "AXINFRA_BUILD_UNAVAILABLE");
+        assert!(refused.message.starts_with("image.api: "), "{}", refused.message);
+        // The driver settings carry the same rule.
+        assert!(!aws_image_build(true, &contexts).allow_full_compile);
+        assert!(aws_image_build(false, &contexts).allow_full_compile);
+        assert!(aws_image_build(false, &contexts).contexts.is_some());
+    }
+
+    /// The package contexts folder: hashes are the archive's SHA-256; a
+    /// context is handed to a driver only for the hash it asks for.
+    #[test]
+    fn package_contexts_hash_and_serve_archives() {
+        use infra_aws::kinds::image::ContextSource;
+        let dir = tempfile::tempdir().unwrap();
+        let src = "project(id: \"fixture.img\", version: \"0.1.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n";
+        project(dir.path(), src);
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        let ctx = PackageContexts::new(&p, "sandbox");
+        assert_eq!(ctx.inputs(p.plan()).ok().flatten(), None, "no images folder: no package step");
+        std::fs::create_dir_all(&ctx.dir).unwrap();
+        assert_eq!(ctx.inputs(p.plan()).ok().flatten(), Some(vec![]));
+        std::fs::write(ctx.dir.join("api.tar.gz"), b"context bytes").unwrap();
+        let sha = PackageContexts::sha_hex(b"context bytes");
+        assert_eq!(ctx.context("workload.api", &sha).as_deref(), Some(&b"context bytes"[..]));
+        assert_eq!(ctx.context("workload.api", &"0".repeat(64)), None, "another hash is not served");
+        assert_eq!(ctx.context("workload.web", &sha), None);
+    }
+
+    /// C9-19 (CLI part): the drivers the CLI binds refuse an emulated call to
+    /// a non-loopback endpoint for every service IF9 adds, before any request.
+    #[test]
+    fn emulated_bindings_never_leave_loopback() {
+        use infra_model::driver::Ctx;
+        use infra_model::identity::Ownership;
+        let ctx = |provider: ProviderKind, endpoint: Option<&str>| Ctx {
+            provider,
+            mode: PlanMode::Emulated,
+            account: "000000000000".into(),
+            region: "us-east-1".into(),
+            endpoint: endpoint.map(str::to_owned),
+            ownership: Ownership { project: "p".into(), environment: "sandbox".into(), logical_id: "network.$managed".into(), instance_id: "i".into() },
+            deadline_ms: 1_000,
+        };
+        let contexts = Arc::new(PackageContexts::at(std::path::PathBuf::from("/nonexistent")));
+        let key = AccessKey { access_key_id: "AKIDEXAMPLE".into(), secret_access_key: "secret".into() };
+        let aws = infra_aws::AwsDriver::new(aws_identity(&key).unwrap(), infra_aws::AwsDriverConfig::default()).with_image_build(aws_image_build(false, &contexts));
+        for bad in [None, Some("http://10.0.0.5:4566"), Some("https://ec2.us-east-1.amazonaws.com"), Some("http://user@127.0.0.1:4566")] {
+            let err = aws.api(&ctx(ProviderKind::Aws, bad)).err().expect("refused");
+            assert_eq!(err.category, infra_model::driver::ErrorCategory::Validation, "{bad:?}");
+            assert!(err.provider_code.starts_with("EmulatedEndpoint"), "{bad:?}: {}", err.provider_code);
+        }
+        assert!(aws.api(&ctx(ProviderKind::Aws, Some("http://127.0.0.1:4566"))).is_ok());
+        #[cfg(feature = "infra-gcp")]
+        {
+            use infra_signers::google::{scopes, GoogleIdentity, GoogleSigner};
+            let mut config = infra_gcp::GcpConfig::new(GoogleSigner::new(GoogleIdentity::emulator(), [scopes::CLOUD_PLATFORM]));
+            config.image_build = gcp_image_build(false, &contexts);
+            let gcp = infra_gcp::GcpDriver::new(config).unwrap();
+            for bad in [None, Some("http://192.168.1.20:4588"), Some("https://compute.googleapis.com")] {
+                let err = gcp.endpoints(&ctx(ProviderKind::Gcp, bad)).err().expect("refused");
+                assert!(err.provider_code.starts_with("EmulatedEndpoint"), "{bad:?}: {}", err.provider_code);
+            }
+            let ok = gcp.endpoints(&ctx(ProviderKind::Gcp, Some("http://127.0.0.1:4588"))).unwrap();
+            for s in [infra_gcp::Service::Compute, infra_gcp::Service::Dns, infra_gcp::Service::CertificateManager, infra_gcp::Service::ArtifactRegistry, infra_gcp::Service::CloudBuild, infra_gcp::Service::ServiceNetworking] {
+                assert_eq!(ok.base(s), "http://127.0.0.1:4588", "{s:?} stays on the emulator");
+            }
+        }
+    }
+
     const TF_SOURCE: &str = "amends \"axiom-terraform:tf\"\nproject(id: \"fixture.tsbx\", version: \"0.1.0\")\n\
         provider cloud(kind: ProviderKind.aws, default: true)\nterraform(evidence: TerraformEvidence.source)\n\
         bucket uploads(from: Terraform.aws_s3_bucket.uploads)\nbucket archive(from: Terraform.aws_s3_bucket.counted[0])\n\
@@ -1400,7 +1810,7 @@ mod tests {
         project(dir.path(), SOURCE);
         for command in [
             EngineCommand::Plan { env: Some("production"), out: None, refresh: false },
-            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() },
+            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default(), wait: false },
             EngineCommand::Drift { env: Some("production") },
             EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
             EngineCommand::Outputs { env: Some("production") },
@@ -1495,7 +1905,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             db_project(&root, source);
-            let done = dispatch(&root, EngineCommand::Apply { env: Some(env), plan: None, allow: AllowFlags::default() }).await.unwrap_or_else(fail);
+            let done = dispatch(&root, EngineCommand::Apply { env: Some(env), plan: None, allow: AllowFlags::default(), wait: false }).await.unwrap_or_else(fail);
             assert_eq!(done.json["complete"], true, "{}", done.json);
             assert_eq!(done.json["probes"][0]["probe"], "passed", "{}", done.json);
             assert_eq!(servers_under(&root).len(), 1, "one postmaster: {:?}", servers_under(&root));

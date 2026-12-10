@@ -154,6 +154,12 @@ pub enum InfraAction {
         plan: Option<PathBuf>,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
+        /// Keep polling rows that are waiting (a certificate awaiting DNS
+        /// validation, a provider operation still running) until they finish
+        /// or the provider's limit passes, then apply the rows blocked on them.
+        /// Without it, apply exits 0 with a "waiting" summary.
+        #[arg(long)]
+        wait: bool,
     },
     /// Compare the cloud with state (Experimental).
     ///
@@ -177,6 +183,16 @@ pub enum InfraAction {
     },
     /// Print an environment's outputs, as the last complete apply wrote them (Experimental).
     Outputs {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Print the DNS records an environment needs published by hand (Experimental).
+    ///
+    /// Lists each hostname record and certificate validation record the
+    /// last apply reported, with whether it was seen to resolve. Reads local
+    /// state only; no credentials, no cloud.
+    Dns {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
@@ -239,6 +255,7 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         | InfraAction::Drift { .. }
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
+        | InfraAction::Dns { .. }
         | InfraAction::Status { .. } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_engine::run(&start, engine_command(&args.action), args.json).await
@@ -322,6 +339,7 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Drift { .. }
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
+        | InfraAction::Dns { .. }
         | InfraAction::Status { .. }
         | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
     }
@@ -332,10 +350,11 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
     use super::infra_engine::EngineCommand;
     match action {
         InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
-        InfraAction::Apply { env, plan, allow } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow },
+        InfraAction::Apply { env, plan, allow, wait } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait },
         InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
         InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
         InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },
+        InfraAction::Dns { env } => EngineCommand::Dns { env: env.as_deref() },
         InfraAction::Status { env } => EngineCommand::Status { env: env.as_deref() },
         InfraAction::Check
         | InfraAction::Build { .. }
@@ -989,6 +1008,7 @@ fn origin_label(origin: &Origin) -> Option<String> {
         Origin::Composite { instance } => Some(format!("from {instance}")),
         Origin::Terraform { address } => Some(format!("from terraform {address}")),
         Origin::Import { alias } => Some(format!("from import {alias}")),
+        Origin::External { .. } => Some("external".to_owned()),
     }
 }
 

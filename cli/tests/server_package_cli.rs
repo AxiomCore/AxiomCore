@@ -122,3 +122,42 @@ fn container_packaging_needs_no_runtime_source() {
     let native = ["server", "package", "backend.axiom", "backend.server.json", "--deployment", "deployment.json", "--target", "native-server", "--output-input", "n"];
     assert!(refused(&cli(d, &native)).contains("AXPACKAGE_CONTAINER_ONLY"));
 }
+
+/// IF9 C9-18 (CLI part): `--base` builds on the `axiom-server-host` base the runtime image
+/// manifest pins. A digest-pinned base gives a context with no Rust build stage and no
+/// `source/`; with no published base (`published: false`), `--base auto` is fallback A,
+/// which names the long full compile and needs --runtime-source.
+#[test]
+fn package_base_uses_the_runtime_image_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::create_dir(d.join("home")).unwrap();
+    std::fs::write(d.join("main.acore"), SOURCE).unwrap();
+    std::fs::write(d.join("AxiomDeps.toml"), DEPS).unwrap();
+    ok(&cli(d, &["build", "main.acore", "--out", "backend.axiom"]));
+    ok(&cli(d, &["server", "deployment", "backend.axiom", "backend.server.json", "--output", "deployment.json"]));
+    let base = ["server", "package", "backend.axiom", "backend.server.json", "--deployment", "deployment.json", "--target", "container-arm64"];
+    let package = |extra: &[&str]| cli(d, &[&base[..], extra].concat());
+
+    // No published base yet: fallback A, refused without a runtime source, nothing written.
+    let error = refused(&package(&["--base", "auto", "--output", "auto"]));
+    assert!(error.contains("AXPACKAGE_BASE_UNPUBLISHED") && error.contains("--runtime-source"), "{error}");
+    assert!(error.to_lowercase().contains("compile"), "the warning names the long build: {error}");
+    assert!(!d.join("auto").exists());
+
+    // An explicit digest-pinned base: option B.
+    let image = format!("ghcr.io/axiomcore/axiom-server-host@sha256:{DIGEST}");
+    let out: serde_json::Value = serde_json::from_str(&ok(&package(&["--base", &image, "--output", "based"]))).unwrap();
+    assert_eq!((out["base"]["image"].as_str(), out["buildPath"].as_str()), (Some(image.as_str()), Some("publishedBase")));
+    let context = files(&d.join("based"));
+    assert!(!context.iter().any(|n| n.starts_with("source")), "no source/: {context:?}");
+    let dockerfile = std::fs::read_to_string(d.join("based/Dockerfile")).unwrap();
+    assert!(dockerfile.lines().any(|l| l == format!("FROM --platform=linux/arm64 {image} AS build")), "{dockerfile}");
+    assert!(!dockerfile.contains("cargo") && !dockerfile.contains("rust:") && !dockerfile.contains("COPY source"), "no Rust stage: {dockerfile}");
+
+    // A tag is refused; --base is for container targets and excludes --builder-image.
+    assert!(refused(&package(&["--base", "ghcr.io/axiomcore/axiom-server-host:0.1.0", "--output", "t"])).contains("AXPACKAGE_BUILDER_REFERENCE"));
+    assert!(refused(&package(&["--base", "auto", "--builder-image", &image, "--output", "t"])).contains("cannot be used with"));
+    let native = ["server", "package", "backend.axiom", "backend.server.json", "--deployment", "deployment.json", "--target", "native-server", "--base", "auto", "--output", "n"];
+    assert!(refused(&cli(d, &native)).contains("AXPACKAGE_CONTAINER_ONLY"));
+}

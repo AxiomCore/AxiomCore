@@ -65,9 +65,69 @@ fn select_from(text: &str, target: &str, explicit: Option<&str>) -> Result<Selec
     }
 }
 
+/// What `axiom server package --base` builds from (IF9 DC9-17, C9-18): the
+/// `axiom-server-host` base image the runtime image manifest
+/// (`axiom_lib::backend::runtime_images`) pins for the target, or fallback A.
+#[derive(Debug)]
+pub(super) enum BaseSelection {
+    /// Option B: the context starts `FROM` this digest-pinned base; no Rust
+    /// stage and no `source/`.
+    Published { image: BuilderImage, pinned_by: &'static str },
+    /// Fallback A: no published base for this runtime and target. The
+    /// context is the full-compile one (needs `--runtime-source`), and the
+    /// build takes the long timeout; `warning` says so.
+    FullCompile { warning: String },
+}
+
+/// `--base auto` takes the manifest's base; `--base <registry>/<repo>@sha256:<digest>`
+/// names one explicitly, which must be a mirror of the manifest's base (same digest)
+/// when the manifest pins one.
+pub(super) fn select_base(target: &str, base: &str) -> Result<BaseSelection> {
+    use axiom_lib::backend::runtime_images::{build_path, BuildPath};
+    use axiom_lib::backend::CONTAINER_RUNTIME_VERSION;
+    ensure!(matches!(target, "container-amd64" | "container-arm64"), "AXPACKAGE_CONTAINER_ONLY: --base applies to container targets only");
+    let path = build_path(CONTAINER_RUNTIME_VERSION, target, true).map_err(|u| anyhow::anyhow!("{}: {}", u.code, u.message))?;
+    match (base, path) {
+        ("auto", BuildPath::PublishedBase { reference, .. }) => Ok(BaseSelection::Published { image: BuilderImage::parse(&reference)?, pinned_by: "runtime-image-manifest" }),
+        ("auto", BuildPath::FullCompile { warning, .. }) => Ok(BaseSelection::FullCompile { warning }),
+        (explicit, BuildPath::PublishedBase { reference, .. }) => {
+            let image = BuilderImage::parse(explicit)?;
+            ensure!(
+                image.reference().rsplit_once('@').map(|(_, d)| d) == reference.rsplit_once('@').map(|(_, d)| d),
+                "AXPACKAGE_BASE_MISMATCH: --base must be a mirror of the base this CLI pins for {target} ({reference}): the same digest"
+            );
+            Ok(BaseSelection::Published { image, pinned_by: "mirror-of-runtime-image-manifest" })
+        }
+        // No published base in the manifest: an explicit digest is operator-supplied.
+        (explicit, BuildPath::FullCompile { .. }) => Ok(BaseSelection::Published { image: BuilderImage::parse(explicit)?, pinned_by: "operator-supplied" }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C9-18 (CLI part): the manifest has no published base yet
+    /// (`published: false`), so `--base auto` is fallback A with the warning;
+    /// an explicit digest is operator-supplied and gives option B.
+    #[test]
+    fn base_selection_follows_the_runtime_image_manifest() {
+        for target in ["container-amd64", "container-arm64"] {
+            match select_base(target, "auto").unwrap() {
+                BaseSelection::FullCompile { warning } => assert!(warning.to_lowercase().contains("compile"), "{warning}"),
+                other => panic!("no base is published yet: {other:?}"),
+            }
+            let explicit = format!("ghcr.io/axiomcore/axiom-server-host@{DIGEST}");
+            match select_base(target, &explicit).unwrap() {
+                BaseSelection::Published { image, pinned_by } => {
+                    assert_eq!((image.reference(), pinned_by), (explicit.as_str(), "operator-supplied"));
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(select_base(target, "ghcr.io/axiomcore/axiom-server-host:latest").is_err(), "tags are refused");
+        }
+        assert!(select_base("native-server", "auto").unwrap_err().to_string().starts_with("AXPACKAGE_CONTAINER_ONLY"));
+    }
     const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     fn text(amd64: Option<&str>, version: &str) -> String {
         serde_json::json!({"format":"axiom-builder-pin/v1","repository":"ghcr.io/axiomcore/axiom-server-host","runtimeVersion":version,"images":{"container-amd64":amd64,"container-arm64":null},"cosignPublicKey":null}).to_string()

@@ -595,7 +595,7 @@ pub fn handle(action: &ServerAction) -> Result<()> {
                     return tokio::task::block_in_place(|| {
                         tokio::runtime::Handle::current().block_on(async {
                         let task_worker=worker.clone();let interval=*poll_ms;
-                        let mut task=tokio::task::spawn_blocking(move ||->Result<()> {loop {task_worker.tick_schedules()?;match task_worker.run_one() {Ok(Some(record))=>println!("{}",serde_json::to_string(&record)?),Ok(None)=>std::thread::sleep(std::time::Duration::from_millis(interval)),Err(e) if e.code=="draining"=>break,Err(e) if matches!(e.code,"delivery_unavailable"|"delivery_lease_lost")=>{eprintln!("delivery provider: {}",e.code);std::thread::sleep(std::time::Duration::from_millis(interval));},Err(e)=>return Err(e.into())}}Ok(())});
+                        let mut task=tokio::task::spawn_blocking(move ||->Result<()> {loop {if let Err(e)=task_worker.tick_schedules() {match delivery_retry_line(e.code) {Some(line)=>{eprintln!("{line}");std::thread::sleep(std::time::Duration::from_millis(interval));continue;},None=>return Err(e.into())}}match task_worker.run_one() {Ok(Some(record))=>println!("{}",serde_json::to_string(&record)?),Ok(None)=>std::thread::sleep(std::time::Duration::from_millis(interval)),Err(e) if e.code=="draining"=>break,Err(e)=>match delivery_retry_line(e.code) {Some(line)=>{eprintln!("{line}");std::thread::sleep(std::time::Duration::from_millis(interval));},None=>return Err(e.into())}}}Ok(())});
                         #[cfg(unix)] let signal=async {let mut term=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}Ok::<(),std::io::Error>(())};
                         #[cfg(not(unix))] let signal=tokio::signal::ctrl_c();
                         tokio::select! {result=&mut task=>result??,_=signal=>{worker.begin_drain();task.await??;}}
@@ -1086,6 +1086,20 @@ fn refuse_infrastructure_import(plan: &ServerPlan) -> anyhow::Result<()> {
     )
 }
 
+/// What the long-running delivery worker prints for an error it retries after
+/// the poll interval, or `None` when the error ends the worker. Retried: a
+/// provider outage, a lost lease, and a provider permission denial
+/// (`forbidden`): IAM grants take a while to propagate after a deploy and
+/// operators fix grants without a restart, so a stopped worker would silently
+/// halt delivery. The line names only the error class, never a credential.
+fn delivery_retry_line(code: &str) -> Option<String> {
+    match code {
+        "forbidden" => Some(format!("warning: delivery provider: {code} (the workload identity lacks a permission; retrying)")),
+        "delivery_unavailable" | "delivery_lease_lost" => Some(format!("delivery provider: {code}")),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod deployment_authentication_tests {
     use super::*;
@@ -1114,5 +1128,22 @@ mod deployment_authentication_tests {
         let allow = OAuthClients::Allow;
         assert_eq!(deployment_authentication(None, true, Some((P, E)), false, allow).unwrap(), Some(AuthenticationProvider::AxiomAuth { issuer: issuer.clone(), audience: format!("{issuer}/api"), oauth_clients: allow }));
         assert!(deployment_authentication(Some(("https://login.example", "api")), true, None, false, allow).is_err());
+    }
+}
+
+#[cfg(test)]
+mod delivery_worker_retry_tests {
+    use super::delivery_retry_line;
+
+    #[test]
+    fn worker_retries_on_forbidden_with_a_warning() {
+        let line = delivery_retry_line("forbidden").expect("forbidden is retried, not fatal");
+        assert!(line.starts_with("warning: delivery provider: forbidden"), "{line}");
+        // Outages and lost leases keep their retry and their line.
+        assert_eq!(delivery_retry_line("delivery_unavailable").as_deref(), Some("delivery provider: delivery_unavailable"));
+        assert_eq!(delivery_retry_line("delivery_lease_lost").as_deref(), Some("delivery provider: delivery_lease_lost"));
+        // Anything else still ends the worker.
+        assert_eq!(delivery_retry_line("invalid_delivery_configuration"), None);
+        assert_eq!(delivery_retry_line("internal_error"), None);
     }
 }

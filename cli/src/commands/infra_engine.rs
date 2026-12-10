@@ -282,35 +282,99 @@ impl EngineCommand<'_> {
 
 /// Run one engine command for the project that owns `start`.
 pub async fn run(start: &Path, command: EngineCommand<'_>, as_json: bool) -> Result<()> {
+    run_with(start, command, &EngineOpts::default(), as_json).await
+}
+
+/// [`run`] with the instance and cost options (IF14).
+pub async fn run_with(start: &Path, command: EngineCommand<'_>, opts: &EngineOpts, as_json: bool) -> Result<()> {
     let name = command.name();
-    let result = dispatch(start, command).await;
+    let result = dispatch_with(start, command, opts).await;
     emit(name, as_json, result)
 }
 
+#[cfg(test)]
 pub(super) async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
+    dispatch_with(start, command, &EngineOpts::default()).await
+}
+
+/// The options of an engine command beyond the environment (IF14).
+#[derive(Clone, Debug)]
+pub struct EngineOpts {
+    /// `--instance`: an environment instance of an instance template.
+    pub instance: Option<String>,
+    /// `apply --expires <duration>`.
+    pub expires: Option<String>,
+    /// Price the change set (`--no-cost` turns it off).
+    pub cost: bool,
+}
+
+impl Default for EngineOpts {
+    fn default() -> Self {
+        Self { instance: None, expires: None, cost: true }
+    }
+}
+
+/// The selected environment instance and options of one command, checked
+/// before any sandbox, credential or store is read (AIN228).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sel {
+    pub(super) instance: Option<String>,
+    /// The environment key (`<env>` or `<env>~<instance>`).
+    pub(super) key: String,
+    /// `--expires`, in milliseconds.
+    pub(super) expires_ms: Option<u64>,
+    pub(super) cost: bool,
+}
+
+impl Sel {
+    /// The plain environment, without a cost estimate (shared callers such
+    /// as `axiom run`).
+    pub(super) fn plain(env: &str) -> Self {
+        Self { instance: None, key: env.to_owned(), expires_ms: None, cost: false }
+    }
+    pub(super) fn inst(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
+}
+
+/// AIN228 (template without `--instance`, or `--instance` on a plain
+/// environment) and the instance name rule, as a CLI failure.
+pub(super) fn selection_fail(e: infra_model::plan::InstanceSelectionError) -> Fail {
+    match e.code() {
+        Some(code) => Fail::new(code, e.to_string()),
+        None => Fail::new(infra_engine::codes::INSTANCE_REQUIRED, e.to_string()),
+    }
+}
+
+pub(super) async fn dispatch_with(start: &Path, command: EngineCommand<'_>, opts: &EngineOpts) -> Res {
     let project = Project::load(start)?;
     match command {
         EngineCommand::Plan { env, out, refresh } => {
             let env = project.environment(env)?;
-            cmd_plan(&project, &env, out, refresh).await
+            let sel = project.select(&env, opts)?;
+            cmd_plan(&project, &env, &sel, out, refresh).await
         }
         EngineCommand::Apply { env, plan, allow } => {
             let env = project.environment(env)?;
-            cmd_apply(&project, &env, plan, &allow, false).await
+            let sel = project.select(&env, opts)?;
+            cmd_apply_sel(&project, &env, &sel, plan, &allow, false).await
         }
         EngineCommand::Destroy { env, allow } => {
             let env = project.environment(env)?;
-            cmd_apply(&project, &env, None, &allow, true).await
+            let sel = project.select(&env, opts)?;
+            cmd_apply_sel(&project, &env, &sel, None, &allow, true).await
         }
         EngineCommand::Drift { env } => {
             let env = project.environment(env)?;
-            cmd_drift(&project, &env).await
+            let sel = project.select(&env, opts)?;
+            cmd_drift(&project, &env, &sel).await
         }
         EngineCommand::Outputs { env } => {
             let env = project.environment(env)?;
-            cmd_outputs(&project, &env)
+            let sel = project.select(&env, opts)?;
+            cmd_outputs(&project, &env, &sel)
         }
-        EngineCommand::Status { env } => cmd_status(&project, env).await,
+        EngineCommand::Status { env } => cmd_status(&project, env, opts.instance.as_deref()).await,
     }
 }
 
@@ -388,7 +452,15 @@ impl Project {
     pub(super) fn state(&self, cx: &EnvContext<'_>, store: &dyn StateStore) -> std::result::Result<State, Fail> {
         match store.read(&cx.env_key)? {
             Some(s) => Ok(s),
-            None => Ok(cx.fresh_state(infra_model::codec::Uuid::new_v4()?, None)?),
+            None => {
+                // A new instance's baseline carries the default expiry; apply
+                // sets the real one under the writer lock (DC14-5).
+                let expires = match (&cx.env.instances, &cx.instance) {
+                    (Some(t), Some(_)) => Some(infra_engine::instance::add_ms(&now()?, t.max_age_ms)?),
+                    _ => None,
+                };
+                Ok(cx.fresh_state(infra_model::codec::Uuid::new_v4()?, expires)?)
+            }
         }
     }
 
@@ -396,8 +468,21 @@ impl Project {
         Supervisor::new(super::infra_sandbox::sandbox_paths(self.root(), env), self.root(), env, SandboxMode::Local, CLI_VERSION)
     }
 
-    fn env_dir(&self, env: &str) -> PathBuf {
-        infra_link::environment_dir(self.root(), env, None)
+    /// `<project>/.axiom/infrastructure/<env>[/<instance>]`.
+    pub(super) fn instance_dir(&self, env: &str, instance: Option<&str>) -> PathBuf {
+        infra_link::environment_dir(self.root(), env, instance)
+    }
+
+    /// The instance and options of a command on `env`: AIN228 and the name
+    /// rule, `--expires` parsed. Reads nothing.
+    pub(super) fn select(&self, env: &str, opts: &EngineOpts) -> std::result::Result<Sel, Fail> {
+        let penv = self.declared(env)?;
+        let key = penv.select_instance(opts.instance.as_deref()).map_err(selection_fail)?;
+        let expires_ms = match &opts.expires {
+            Some(text) => Some(super::infra_instance::parse_duration_ms(text).map_err(|m| Fail::new("AXINFRA_CLI", format!("--expires: {m}")))?),
+            None => None,
+        };
+        Ok(Sel { instance: opts.instance.clone(), key, expires_ms, cost: opts.cost })
     }
 
     /// Producer outputs for every project this environment imports from
@@ -664,6 +749,9 @@ impl StateStore for WithOperation<'_> {
     }
     fn break_lock(&self, environment_key: &str, lock_id: &str) -> infra_engine::EngineResult<Option<LockInfo>> {
         self.inner.break_lock(environment_key, lock_id)
+    }
+    fn list_environments(&self, environment: &str) -> infra_engine::EngineResult<Vec<infra_engine::EnvSummary>> {
+        self.inner.list_environments(environment)
     }
 }
 
@@ -1066,7 +1154,7 @@ async fn cloud_session(p: &Project, inputs: &LiveInputs) -> std::result::Result<
 /// provider may not push the project's custom roles past 300; checked with
 /// one `iam.roles.list` per provider before anything is applied.
 #[cfg(feature = "infra-gcp")]
-async fn check_gcp_role_budget(p: &Project, env: &str, bound: &Bound, authority: Option<&[WorkloadAuthority]>) -> std::result::Result<(), Fail> {
+async fn check_gcp_role_budget(p: &Project, env: &str, instance: Option<&str>, bound: &Bound, authority: Option<&[WorkloadAuthority]>) -> std::result::Result<(), Fail> {
     let Some(live) = &bound.live else { return Ok(()) };
     let Some(authority) = authority else { return Ok(()) };
     if live.gcp.is_empty() {
@@ -1074,7 +1162,7 @@ async fn check_gcp_role_budget(p: &Project, env: &str, bound: &Bound, authority:
     }
     let grants = infra_engine::identities::requested_grants(authority);
     let serving = infra_engine::identities::serving_providers(&bound.target);
-    let cx = EnvContext::new(p.plan(), env, None)?.with_identities(&grants, &serving)?;
+    let cx = EnvContext::new(p.plan(), env, instance)?.with_identities(&grants, &serving)?;
     for (provider, driver) in &live.gcp {
         let props: Vec<&infra_model::driver::Properties> = cx
             .resources
@@ -1096,7 +1184,7 @@ async fn check_gcp_role_budget(p: &Project, env: &str, bound: &Bound, authority:
 }
 
 #[cfg(not(feature = "infra-gcp"))]
-async fn check_gcp_role_budget(_p: &Project, _env: &str, _bound: &Bound, _authority: Option<&[WorkloadAuthority]>) -> std::result::Result<(), Fail> {
+async fn check_gcp_role_budget(_p: &Project, _env: &str, _instance: Option<&str>, _bound: &Bound, _authority: Option<&[WorkloadAuthority]>) -> std::result::Result<(), Fail> {
     Ok(())
 }
 
@@ -1182,7 +1270,7 @@ pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
 pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
     let store = p.store()?;
     let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
-    compute_with(p, env, target, &store, imports, destroy, refresh, &inputs).await
+    compute_with(p, env, target, &store, imports, destroy, refresh, &inputs, &Sel::plain(env)).await
 }
 
 /// [`compute`] against any store, with the link inputs already gathered.
@@ -1196,11 +1284,27 @@ pub(super) async fn compute_with(
     destroy: bool,
     refresh: bool,
     inputs: &LinkInputs,
+    sel: &Sel,
 ) -> std::result::Result<Planned, Fail> {
     let plan_doc = p.plan();
-    let cx = EnvContext::new(plan_doc, env, None)?;
+    let cx = EnvContext::new(plan_doc, env, sel.inst())?;
     let state = p.state(&cx, store)?;
     let mut req = PlanRequest::new(plan_doc, env, &state, now()?);
+    req.instance = sel.inst();
+    // DC14-8: a new instance is checked against the template's cap before
+    // any driver call; a store that cannot list leaves it to apply.
+    let listing = match sel.inst() {
+        Some(_) if !destroy => match store.list_environments(env) {
+            Ok(l) => Some(l),
+            Err(e) if e.code == infra_engine::codes::STATE_UNSUPPORTED => None,
+            Err(e) => return Err(e.into()),
+        },
+        _ => None,
+    };
+    req.instances = listing.as_deref();
+    // DC14-11: the pinned price lists compiled into this build; no network.
+    let lists = if sel.cost { Some(infra_engine::cost::builtin_price_lists()?) } else { None };
+    req.cost = lists.as_deref();
     req.store = store.kind();
     req.destroy = destroy;
     req.refresh = refresh;
@@ -1221,29 +1325,79 @@ pub(super) fn live_json(bound: &Bound) -> Value {
     }
 }
 
-async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> Res {
+async fn cmd_plan(p: &Project, env: &str, sel: &Sel, out: Option<&Path>, refresh: bool) -> Res {
     let bound = engine_target(p, env).await?;
     let imports = p.imports(env)?;
     let inputs = p.link_inputs(env).await?;
-    check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
-    let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, &inputs).await?;
+    check_gcp_role_budget(p, env, sel.inst(), &bound, inputs.authority.as_deref()).await?;
+    let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, &inputs, sel).await?;
     let sha = planned.change_sha256.to_hex();
     let mut j = change_json(&planned.change_set, &sha, &planned.notes);
     if bound.live.is_some() {
         j["live"] = live_json(&bound);
     }
     let mut human = change_human(&planned.change_set, &sha);
+    if let Some(report) = &planned.cost {
+        j["cost"] = cost_json(report);
+        human.push_str(&cost_human(report));
+    }
     if let Some(path) = out {
         let bytes = planned.change_set.to_canonical_bytes()?;
         write_private(path, &bytes)?;
         j["out"] = json!(path);
         human.push_str(&format!("Wrote {}\n", path.display()));
+        // DC14-11: cost.json beside the change set; its SHA-256 is the
+        // change set's costSha256.
+        if let Some(report) = &planned.cost {
+            let cost_path = infra_engine::cost::path_beside(path);
+            write_private(&cost_path, &report.to_canonical_bytes().map_err(|e| Fail::new("AXINFRA_CLI", format!("encode cost.json: {e}")))?)?;
+            j["costOut"] = json!(cost_path);
+            human.push_str(&format!("Wrote {}\n", cost_path.display()));
+        }
     }
     Ok(Done::ok(j, human))
 }
 
+/// The cost report as JSON (`axiom-infrastructure-cost/v1`), plus the lines
+/// whose prices are not final yet.
+pub(super) fn cost_json(report: &infra_model::cost::CostReport) -> Value {
+    let mut v = serde_json::to_value(report).unwrap_or(Value::Null);
+    let pending: Vec<&str> = not_final(report);
+    if !pending.is_empty() {
+        v["notFinal"] = json!({"resources": pending, "note": NOT_FINAL_NOTE});
+    }
+    v
+}
+
+/// Axiom Cloud prices are a policy row (0.000000, included in the plan),
+/// still waiting for the owner's decision.
+const NOT_FINAL_NOTE: &str = "Axiom Cloud prices are not final; these lines show the current included-in-plan price of 0.000000";
+
+fn not_final(report: &infra_model::cost::CostReport) -> Vec<&str> {
+    report.resources.iter().filter(|l| l.provider == Some(infra_model::ProviderKind::AxiomCloud)).map(|l| l.resource.as_str()).collect()
+}
+
+/// The cost table for the human output (the report's own totals).
+pub(super) fn cost_human(report: &infra_model::cost::CostReport) -> String {
+    let mut s = infra_engine::cost::table(report);
+    let pending = not_final(report);
+    if !pending.is_empty() {
+        s.push_str(&format!("  Not final: {} ({NOT_FINAL_NOTE})\n", pending.join(", ")));
+    }
+    let excluded: BTreeSet<&str> = report.resources.iter().flat_map(|l| l.excluded.iter().map(String::as_str)).collect();
+    if !excluded.is_empty() {
+        s.push_str(&format!("  Excludes usage-based charges: {}\n", excluded.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    s
+}
+
 pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
-    let class = EnvironmentClass::of(p.declared(env)?, None);
+    cmd_apply_sel(p, env, &Sel::plain(env), change_file, flags, destroy).await
+}
+
+/// [`cmd_apply`] of an environment or one of its instances (IF14).
+pub(super) async fn cmd_apply_sel(p: &Project, env: &str, sel: &Sel, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
+    let class = EnvironmentClass::of(p.declared(env)?, sel.inst());
     // DC8-14: a protected environment applies only a saved change set, whose
     // bytes are what was approved. Refused before any credential is read.
     if class == EnvironmentClass::Protected && (change_file.is_none() || destroy) {
@@ -1266,20 +1420,30 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     };
     let plan_doc = p.plan();
     let imports = p.imports(env)?;
-    let cx = EnvContext::new(plan_doc, env, None)?;
+    let cx = EnvContext::new(plan_doc, env, sel.inst())?;
     let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let (change, notes) = match change_file {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| Fail::new("AXINFRA_CLI", format!("read {}: {e}", path.display())))?;
             let change = ChangeSet::from_canonical_bytes(&bytes)?;
+            if change.instance.as_deref() != sel.inst() {
+                return Err(Fail::new(
+                    infra_engine::codes::CHANGE_STALE,
+                    format!(
+                        "the change set is for {}, not {}",
+                        infra_model::identity::environment_key(&change.environment, change.instance.as_deref()),
+                        sel.key
+                    ),
+                ));
+            }
             // The change set's base serial has been seen: a remote store
             // refuses an older object from now on (rollback, S-G3).
             store.note_serial(&cx.env_key, change.state.serial);
             (change, Vec::new())
         }
         None => {
-            check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
-            let planned = compute_with(p, env, target, store.as_dyn(), &imports, destroy, false, &inputs).await?;
+            check_gcp_role_budget(p, env, sel.inst(), &bound, inputs.authority.as_deref()).await?;
+            let planned = compute_with(p, env, target, store.as_dyn(), &imports, destroy, false, &inputs, sel).await?;
             (planned.change_set, planned.notes)
         }
     };
@@ -1346,6 +1510,18 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     // The derived inputs the change set was planned with (schedules); a
     // destroy derives nothing.
     req.derived = if destroy { None } else { inputs.derived.clone() };
+    // IF14 instances: one clock for the expiry and the approval record; a
+    // destroy ends with the list pass (DC14-5, DC14-7).
+    if sel.instance.is_some() {
+        let now = now()?;
+        req.expires_at = match sel.expires_ms {
+            Some(ms) if !destroy => Some(infra_engine::instance::add_ms(&now, ms)?),
+            _ => None,
+        };
+        req.now = Some(now);
+        req.destroy = destroy;
+        base["instance"] = json!({"name": sel.instance, "key": sel.key});
+    }
     if live.is_some() {
         base["live"] = live_json(&bound);
     }
@@ -1398,6 +1574,11 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     if !retained.is_empty() {
         human.push_str(&format!("Retained (left in the cloud, rows removed): {}\n", retained.join(", ")));
     }
+    if let Some(c) = &summary.cleanup {
+        let (j, h) = cleanup_json(c);
+        base["cleanup"] = j;
+        human.push_str(&h);
+    }
     if let Some(e) = summary.error() {
         if let Some(r) = run {
             let _ = r.sup.set_status(SandboxStatus::Ready, None);
@@ -1436,7 +1617,24 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     // Outputs of the environment, for consumers, the link step and frontend
     // builds; with the attributes read from external and Terraform-owned
     // rows (EXTENG).
-    match write_outputs_with(p, env, target, store.as_dyn(), &imports, destroy, &summary.reads) {
+    if sel.instance.is_some() {
+        // The instance's lifetime, as stored (absent once destroyed).
+        match store.as_dyn().read(&cx.env_key) {
+            Ok(Some(s)) => {
+                base["instance"]["expiresAt"] = json!(s.expires_at);
+                base["instance"]["createdAt"] = json!(s.created_at);
+                if let Some(exp) = &s.expires_at {
+                    human.push_str(&format!("Instance {} expires at {}\n", cx.env_key, exp.as_str()));
+                }
+            }
+            Ok(None) => {
+                base["instance"]["stateRemoved"] = json!(true);
+                human.push_str(&format!("Instance {} destroyed; its state is removed\n", cx.env_key));
+            }
+            Err(_) => {}
+        }
+    }
+    match write_outputs_with(p, env, sel.inst(), target, store.as_dyn(), &imports, destroy, &summary.reads) {
         Ok(Some(path)) => {
             base["outputsPath"] = json!(path);
             human.push_str(&format!("Outputs: {}\n", path.display()));
@@ -1451,15 +1649,16 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     }
     if let Some(r) = run {
         let _ = r.sup.set_status(SandboxStatus::Applied, Some(&change.plan_sha256.to_hex()));
-        match fidelity_report(p, env, target, r).await {
+        match fidelity_report(p, env, sel.inst(), target, r).await {
             Ok((j, h)) => {
                 base["fidelity"] = j;
                 human.push_str(&h);
             }
             Err(f) => base["fidelityError"] = json!(f.message),
         }
-        // Seeds of resources this apply created (IF5 DC5-16).
-        if !destroy {
+        // Seeds of resources this apply created (IF5 DC5-16). Instances
+        // are not seeded (seeds are per environment).
+        if !destroy && sel.instance.is_none() {
             let seeded = super::infra_seed::load(p, env, r.record.endpoint(), &r.record.region, &r.deployer, &super::infra_seed::Scope::New).await;
             match seeded {
                 Ok(Some((j, h))) => {
@@ -1651,25 +1850,27 @@ pub(crate) async fn delivery_env(
 /// that left no rows). Returns the path written.
 pub(super) fn write_outputs(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool) -> std::result::Result<Option<PathBuf>, Fail> {
     let store = p.store()?;
-    write_outputs_with(p, env, target, &store, imports, destroy, &BTreeMap::new())
+    write_outputs_with(p, env, None, target, &store, imports, destroy, &BTreeMap::new())
 }
 
 /// [`write_outputs`] from any store, with the attributes an apply read from
 /// rows it keeps no state for (`ApplySummary::reads`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_outputs_with(
     p: &Project,
     env: &str,
+    instance: Option<&str>,
     target: &Target,
     store: &dyn StateStore,
     imports: &[ImportedOutputs],
     destroy: bool,
     reads: &BTreeMap<String, infra_model::driver::Attributes>,
 ) -> std::result::Result<Option<PathBuf>, Fail> {
-    let cx = EnvContext::new(p.plan(), env, None)?;
-    let path = p.env_dir(env).join("outputs.json");
+    let cx = EnvContext::new(p.plan(), env, instance)?;
+    let path = p.instance_dir(env, instance).join("outputs.json");
     let state = store.read(&cx.env_key)?;
     let empty = state.as_ref().is_none_or(|s| s.resources.is_empty());
-    let approved = p.env_dir(env).join(infra_link::APPROVED_FILE);
+    let approved = p.instance_dir(env, instance).join(infra_link::APPROVED_FILE);
     if destroy && empty {
         for f in [&path, &approved] {
             match std::fs::remove_file(f) {
@@ -1726,9 +1927,9 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<()
 }
 
 /// Probe every ready row and write the fidelity report beside the sandbox.
-pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run: &Running) -> std::result::Result<(Value, String), Fail> {
+pub(super) async fn fidelity_report(p: &Project, env: &str, instance: Option<&str>, target: &Target, run: &Running) -> std::result::Result<(Value, String), Fail> {
     let plan_doc = p.plan();
-    let cx = EnvContext::new(plan_doc, env, None)?;
+    let cx = EnvContext::new(plan_doc, env, instance)?;
     let store = p.store()?;
     let Some(state) = store.read(&cx.env_key)? else { return Ok((Value::Null, String::new())) };
     let mut resources = Vec::new();
@@ -1783,10 +1984,10 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
 // ---------------------------------------------------------------------------
 // drift, outputs, status
 
-async fn cmd_drift(p: &Project, env: &str) -> Res {
+async fn cmd_drift(p: &Project, env: &str, sel: &Sel) -> Res {
     let bound = engine_target(p, env).await?;
     let target = &bound.target;
-    let cx = EnvContext::new(p.plan(), env, None)?;
+    let cx = EnvContext::new(p.plan(), env, sel.inst())?;
     let Some(state) = bound.store.as_dyn().read(&cx.env_key)? else {
         return Ok(Done::ok(json!({"environment": env, "entries": [], "rows": 0, "note": "no state yet"}), format!("No state for `{env}`; nothing to compare")));
     };
@@ -1842,12 +2043,13 @@ fn finding_text(f: &DriftFinding) -> String {
     }
 }
 
-fn cmd_outputs(p: &Project, env: &str) -> Res {
+fn cmd_outputs(p: &Project, env: &str, sel: &Sel) -> Res {
     // Live environments too: the outputs file of the last apply (DC8-1).
     p.declared(env)?;
-    let dir = p.env_dir(env);
+    let dir = p.instance_dir(env, sel.inst());
     let Some(outputs) = infra_link::read_outputs(&dir).map_err(Fail::cli)? else {
-        return Err(Fail::new("AXINFRA_OUTPUTS_MISSING", format!("`{env}` has no outputs yet; run `axiom infra apply --env {env}`")));
+        let flag = sel.inst().map(|i| format!(" --instance {i}")).unwrap_or_default();
+        return Err(Fail::new("AXINFRA_OUTPUTS_MISSING", format!("`{}` has no outputs yet; run `axiom infra apply --env {env}{flag}`", sel.key)));
     };
     let doc = serde_json::to_value(&outputs).unwrap_or(Value::Null);
     let mut human = format!("Outputs of `{env}` (state serial {}):\n", outputs.state.serial.0);
@@ -1876,11 +2078,17 @@ fn scalar(v: &infra_model::value::TypedValue) -> String {
 /// `status`: per environment, its mode, the local state, whether the plan
 /// changed since the last apply, the sandbox and the outputs file. Reads no
 /// credentials and calls no cloud.
-async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
+async fn cmd_status(p: &Project, named: Option<&str>, instance: Option<&str>) -> Res {
     let plan_doc = p.plan();
-    let names: Vec<String> = match named {
-        Some(_) => vec![p.environment(named)?],
-        None => plan_doc.environments.iter().map(|e| e.name.clone()).collect(),
+    let names: Vec<String> = match (named, instance) {
+        (_, Some(i)) => {
+            // `--instance` names one instance of one template (AIN228).
+            let env = p.environment(named)?;
+            p.declared(&env)?.select_instance(Some(i)).map_err(selection_fail)?;
+            vec![env]
+        }
+        (Some(_), None) => vec![p.environment(named)?],
+        (None, None) => plan_doc.environments.iter().map(|e| e.name.clone()).collect(),
     };
     let plan_sha = Document::sha256(plan_doc)?;
     // Read-only: no state folder is created for a project never applied.
@@ -1890,12 +2098,13 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
     for name in &names {
         let e = plan_doc.environment(name).ok_or_else(|| Fail::new("AIN310", format!("environment `{name}` is not declared")))?;
         let mode = if e.mode == PlanMode::Emulated { "emulated" } else { "live" };
+        let inst = instance.filter(|_| e.instances.is_some());
         if e.mode != PlanMode::Emulated {
             // Reads no credential: the configured store and the outputs of
             // the last apply. `plan --env` reads the state itself.
             let (kind, row) = p.state_config(name);
             let location = row.and_then(|r| r.bucket.as_ref().map(|b| format!("{b}/{}", r.prefix.clone().unwrap_or_default())));
-            let outputs = p.env_dir(name).join("outputs.json");
+            let outputs = p.instance_dir(name, inst).join("outputs.json");
             let protected = e.protected;
             rows.push(json!({"environment": name, "mode": mode, "protected": protected, "state": Value::Null,
                              "store": {"kind": kind.as_str(), "location": location}, "outputs": outputs.is_file().then_some(&outputs)}));
@@ -1907,7 +2116,23 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
             human.push_str(&format!("  {name:<12} live{}  {store_text}; {outputs_text}; run `axiom infra plan --env {name}` to read its state\n", if protected { ", protected" } else { "" }));
             continue;
         }
-        let cx = EnvContext::new(plan_doc, name, None)?;
+        // An instance template without `--instance`: its instances (IF14).
+        if let (Some(t), None) = (&e.instances, inst) {
+            let now = now()?;
+            let listed = match &store {
+                Some(store) => infra_engine::instance::list(store, name, &now, false)?,
+                None => Vec::new(),
+            };
+            let expired = listed.iter().filter(|s| s.expired).count();
+            rows.push(json!({"environment": name, "mode": mode, "template": template_json(t),
+                             "instances": listed.iter().map(instance_json).collect::<Vec<_>>()}));
+            human.push_str(&format!("  {name:<12} {mode}  instance template, {} instance(s), {expired} expired\n", listed.len()));
+            for i in &listed {
+                human.push_str(&format!("    {}\n", instance_line(i)));
+            }
+            continue;
+        }
+        let cx = EnvContext::new(plan_doc, name, inst)?;
         let state = match &store {
             Some(store) => store.read(&cx.env_key)?,
             None => None,
@@ -1931,9 +2156,15 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
                     .collect()
             })
             .unwrap_or_default();
-        let outputs = p.env_dir(name).join("outputs.json");
+        let outputs = p.instance_dir(name, inst).join("outputs.json");
+        let instance_info = inst.map(|i| {
+            let expired = state.as_ref().and_then(|s| s.expires_at.as_ref()).zip(now().ok()).is_some_and(|(e, n)| e <= &n);
+            json!({"name": i, "key": cx.env_key, "expiresAt": state.as_ref().and_then(|s| s.expires_at.clone()),
+                   "createdAt": state.as_ref().and_then(|s| s.created_at.clone()), "expired": expired})
+        });
         rows.push(json!({
             "environment": name,
+            "instance": instance_info,
             "mode": mode,
             "state": state.as_ref().map(|s| json!({"serial": s.serial.0.to_string(), "rows": s.resources.len(), "byStatus": counts,
                                                     "lastPlanSha256": s.last_plan_sha256.map(|d| d.to_hex()),
@@ -1962,9 +2193,65 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
             "; the plan changed since the last apply"
         };
         let sandbox_text = if sandbox.iter().any(|s| s["running"] == json!(true)) { "sandbox running" } else { "sandbox not running" };
-        human.push_str(&format!("  {name:<12} emulated  {state_text}{plan_text}; {sandbox_text}\n"));
+        let label = match inst {
+            Some(_) => cx.env_key.clone(),
+            None => name.clone(),
+        };
+        let expiry_text = match state.as_ref().and_then(|s| s.expires_at.as_ref()) {
+            Some(e) => format!("; expires {}", e.as_str()),
+            None => String::new(),
+        };
+        human.push_str(&format!("  {label:<12} emulated  {state_text}{plan_text}{expiry_text}; {sandbox_text}\n"));
     }
     Ok(Done::ok(json!({"namespace": plan_doc.namespace, "planSha256": plan_sha.to_hex(), "environments": rows}), human))
+}
+
+/// An instance template's limits for JSON output.
+pub(super) fn template_json(t: &infra_model::plan::InstanceTemplate) -> Value {
+    json!({"maxAgeHours": t.max_age_ms / 3_600_000, "max": t.max})
+}
+
+/// One row of an instance listing.
+pub(super) fn instance_json(i: &infra_engine::instance::InstanceStatus) -> Value {
+    serde_json::to_value(i).unwrap_or(Value::Null)
+}
+
+/// One instance in words.
+pub(super) fn instance_line(i: &infra_engine::instance::InstanceStatus) -> String {
+    let s = &i.summary;
+    let expires = s.expires_at.as_ref().map(|t| t.as_str().to_owned()).unwrap_or_else(|| "?".into());
+    format!("{:<28} serial {:<4} expires {expires}{}", s.key, s.serial.0, if i.expired { " (expired)" } else { "" })
+}
+
+/// The destroy list pass of an instance (DC14-7) as JSON and text: what was
+/// listed, the orphans deleted, deletions scheduled, and anything left.
+pub(super) fn cleanup_json(c: &infra_engine::instance::CleanupReport) -> (Value, String) {
+    let found = |f: &infra_engine::instance::Found| {
+        json!({"provider": f.provider, "kind": f.identity.kind.as_str(), "physicalName": f.identity.physical_name})
+    };
+    let j = json!({
+        "listed": c.listed.iter().map(|(p, k)| json!({"provider": p, "kind": k})).collect::<Vec<_>>(),
+        "deleted": c.deleted.iter().map(found).collect::<Vec<_>>(),
+        "scheduled": c.scheduled.iter().map(|(f, until)| { let mut v = found(f); v["until"] = json!(until); v }).collect::<Vec<_>>(),
+        "leftover": c.leftover.iter().map(found).collect::<Vec<_>>(),
+        "error": c.error.as_ref().map(|e| json!({"code": e.code, "message": e.message})),
+        "clean": c.is_clean(),
+        "stateRemoved": c.state_removed,
+    });
+    let mut h = format!("List pass: {} listing(s)", c.listed.len());
+    if !c.deleted.is_empty() {
+        h.push_str(&format!(", deleted {} resource(s) with no state row ({})", c.deleted.len(), c.deleted.iter().map(|f| f.identity.physical_name.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    if !c.scheduled.is_empty() {
+        h.push_str(&format!(", {} deletion(s) scheduled", c.scheduled.len()));
+    }
+    if c.is_clean() {
+        h.push_str("; 0 resources left");
+    } else {
+        h.push_str(&format!("; LEFT: {}", c.leftover.iter().map(|f| format!("{} {}", f.identity.kind.as_str(), f.identity.physical_name)).collect::<Vec<_>>().join(", ")));
+    }
+    h.push('\n');
+    (j, h)
 }
 
 // ---------------------------------------------------------------------------

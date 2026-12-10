@@ -614,7 +614,7 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         "deployerKey": if minted { "minted" } else { "none" },
     });
     if let Ok((target, Some(run))) = eng::target(p, env).await {
-        if let Ok((fidelity, text)) = eng::fidelity_report(p, env, &target, &run).await {
+        if let Ok((fidelity, text)) = eng::fidelity_report(p, env, None, &target, &run).await {
             if !fidelity.is_null() {
                 j["fidelity"] = fidelity;
                 human.push(text.trim_end().to_owned());
@@ -931,7 +931,27 @@ async fn follow_logs(start: &Path, env: Option<&str>, lines: usize) -> std::resu
 /// Move the environment's state document aside (the sandbox no longer
 /// holds what it describes). Returns where it went.
 fn retire_state(p: &Project, env: &str) -> std::result::Result<Option<PathBuf>, Fail> {
-    let cx = EnvContext::new(p.plan(), env, None)?;
+    // An instance template's sandbox holds every instance: each instance's
+    // document is retired (IF14).
+    if p.plan().environment(env).is_some_and(|e| e.instances.is_some()) {
+        let dir = p.root().join(".axiom/infrastructure/state");
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let mut last = None;
+        for s in infra_engine::StateStore::list_environments(&p.store()?, env)? {
+            if let Some(i) = s.instance.as_deref() {
+                last = retire_key(p, env, Some(i))?.or(last);
+            }
+        }
+        return Ok(last);
+    }
+    retire_key(p, env, None)
+}
+
+/// [`retire_state`] of one environment key.
+fn retire_key(p: &Project, env: &str, instance: Option<&str>) -> std::result::Result<Option<PathBuf>, Fail> {
+    let cx = EnvContext::new(p.plan(), env, instance)?;
     let dir = p.root().join(".axiom/infrastructure/state");
     if !dir.is_dir() {
         return Ok(None);
@@ -944,7 +964,7 @@ fn retire_state(p: &Project, env: &str) -> std::result::Result<Option<PathBuf>, 
     let aside = path.with_extension(format!("json.retired-{}", infra_sandbox::util::unix_now()));
     std::fs::rename(&path, &aside).map_err(|e| Fail::new("AXINFRA_STATE_IO", format!("move {} aside: {e}", path.display())))?;
     // The outputs described resources that are gone too.
-    let _ = std::fs::remove_file(infra_link::environment_dir(p.root(), env, None).join("outputs.json"));
+    let _ = std::fs::remove_file(infra_link::environment_dir(p.root(), env, instance).join("outputs.json"));
     Ok(Some(aside))
 }
 

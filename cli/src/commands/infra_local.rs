@@ -566,6 +566,20 @@ impl Driver for Routed {
         Self: 'async_trait,
     {
         match scope.kind {
+            // IF14 (DC14-7): an instance's destroy lists every kind the
+            // binding serves. A kind the sandbox's emulator cannot serve
+            // (GCP collections on floci-gcp, L9) is refused at plan time
+            // (`check_classes`), so no instance resource of it can exist
+            // there: its listing is empty rather than an error.
+            Some(k) if ctx.mode == Mode::Emulated => {
+                let inner = self.pick_kind(k).list(ctx, scope, cursor);
+                Box::pin(async move {
+                    match inner.await {
+                        Err(e) if e.category == ErrorCategory::Unsupported => Ok(ListPage { items: Vec::new(), cursor: None }),
+                        other => other,
+                    }
+                })
+            }
             Some(k) => self.pick_kind(k).list(ctx, scope, cursor),
             None => self.cloud.list(ctx, scope, cursor),
         }

@@ -142,6 +142,12 @@ pub enum InfraAction {
         /// Re-read every resource from the cloud before comparing.
         #[arg(long)]
         refresh: bool,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
+        /// Skip the cost estimate (no cost.json, no costSha256).
+        #[arg(long)]
+        no_cost: bool,
     },
     /// Create, update and delete resources so the environment matches the project (Experimental).
     ///
@@ -155,6 +161,16 @@ pub enum InfraAction {
         /// A change set written by `plan --out`.
         #[arg(long, value_name = "FILE")]
         plan: Option<PathBuf>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
+        /// How long a new instance lives (`12h`, `3d`; default and ceiling the
+        /// template's maxAge). On a later apply, moves the expiry within that ceiling.
+        #[arg(long, value_name = "DURATION", requires = "instance")]
+        expires: Option<String>,
+        /// Skip the cost estimate.
+        #[arg(long)]
+        no_cost: bool,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
     },
@@ -166,15 +182,24 @@ pub enum InfraAction {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
     /// Delete every resource of an environment (Experimental).
     ///
     /// Resources with `removal: RemovalPolicy.retain` are left in the cloud
-    /// and reported.
+    /// and reported. An environment instance is destroyed completely
+    /// (retain does not apply), then every provider is listed for anything
+    /// the instance still owns; its state is removed only when nothing is
+    /// left (otherwise AXINFRA_INSTANCE_LEFTOVER, exit 1).
     Destroy {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
     },
@@ -183,6 +208,9 @@ pub enum InfraAction {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
     /// Show each environment's state, sandbox and outputs (Experimental).
     ///
@@ -191,6 +219,9 @@ pub enum InfraAction {
         /// Only this environment.
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
     /// Approve a saved change set of a protected environment by its hash (Experimental).
     ///
@@ -252,6 +283,16 @@ pub enum InfraAction {
         #[command(subcommand)]
         action: super::infra_sandbox::SandboxAction,
     },
+    /// List, extend and sweep the instances of an instance template (Experimental).
+    ///
+    /// An instance is created by `apply --env <template> --instance <name>
+    /// [--expires <duration>]` and destroyed by `destroy --instance <name>`.
+    /// After its expiry only `destroy`, `instance extend`, `status` and
+    /// `instance list` work on it.
+    Instance {
+        #[command(subcommand)]
+        action: super::infra_instance::InstanceAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -295,7 +336,12 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         | InfraAction::Outputs { .. }
         | InfraAction::Status { .. } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
-            super::infra_engine::run(&start, engine_command(&args.action), args.json).await
+            let (command, opts) = engine_command(&args.action);
+            super::infra_engine::run_with(&start, command, &opts, args.json).await
+        }
+        InfraAction::Instance { action } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_instance::run(&start, action, args.json).await
         }
         InfraAction::Sandbox { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -401,20 +447,28 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Approve { .. }
         | InfraAction::Adopt { .. }
         | InfraAction::State { .. }
-        | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
+        | InfraAction::Sandbox { .. }
+        | InfraAction::Instance { .. } => bail!("internal: the engine commands run through `handle`"),
     }
 }
 
 /// The engine command of an engine `InfraAction`.
-fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_> {
-    use super::infra_engine::EngineCommand;
+fn engine_command(action: &InfraAction) -> (super::infra_engine::EngineCommand<'_>, super::infra_engine::EngineOpts) {
+    use super::infra_engine::{EngineCommand, EngineOpts};
+    let opts = |instance: &Option<String>| EngineOpts { instance: instance.clone(), ..EngineOpts::default() };
     match action {
-        InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
-        InfraAction::Apply { env, plan, allow } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow },
-        InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
-        InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
-        InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },
-        InfraAction::Status { env } => EngineCommand::Status { env: env.as_deref() },
+        InfraAction::Plan { env, out, refresh, instance, no_cost } => (
+            EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
+            EngineOpts { cost: !*no_cost, ..opts(instance) },
+        ),
+        InfraAction::Apply { env, plan, allow, instance, expires, no_cost } => (
+            EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow },
+            EngineOpts { expires: expires.clone(), cost: !*no_cost, ..opts(instance) },
+        ),
+        InfraAction::Drift { env, instance } => (EngineCommand::Drift { env: env.as_deref() }, opts(instance)),
+        InfraAction::Destroy { env, allow, instance } => (EngineCommand::Destroy { env: env.as_deref(), allow: *allow }, opts(instance)),
+        InfraAction::Outputs { env, instance } => (EngineCommand::Outputs { env: env.as_deref() }, opts(instance)),
+        InfraAction::Status { env, instance } => (EngineCommand::Status { env: env.as_deref() }, opts(instance)),
         InfraAction::Check
         | InfraAction::Build { .. }
         | InfraAction::Fmt { .. }
@@ -426,7 +480,8 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Approve { .. }
         | InfraAction::Adopt { .. }
         | InfraAction::State { .. }
-        | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),
+        | InfraAction::Sandbox { .. }
+        | InfraAction::Instance { .. } => unreachable!("not an engine command"),
     }
 }
 

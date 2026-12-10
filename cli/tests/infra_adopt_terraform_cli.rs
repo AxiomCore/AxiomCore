@@ -292,7 +292,8 @@ async fn c16_4_to_6_adopt_through_the_cli() {
     for id in ["bucket.assets", "queue.jobs"] {
         assert_eq!(to(&v, id), "O", "{v}");
         let row = w.row(id).unwrap();
-        assert_eq!((row["writer"].as_str(), row["removal"].as_str()), (Some("axiom"), Some("protect")), "{row}");
+        // `writer` is omitted when it is `axiom` (the default).
+        assert_eq!((row["writer"].as_str().unwrap_or("axiom"), row["removal"].as_str()), ("axiom", Some("protect")), "{row}");
         assert!(row["adoption"].is_null(), "{row}");
     }
     assert!(outcome(&v, "queue.jobs")["next"].as_str().unwrap().contains("never writes"), "{v}");

@@ -261,7 +261,13 @@ fn sandbox_cut(dir: &Path) {
             continue;
         }
         let mut s = std::fs::read_to_string(&p).unwrap();
-        for head in ["resource \"google_cloud_tasks_queue_iam_member\"", "resource \"google_cloud_tasks_queue\"", "resource \"google_kms_crypto_key_iam_member\""] {
+        // INT16: scheduler jobs too (their `http_target` is unserved on floci-gcp, DOGFIX R-2).
+        for head in [
+            "resource \"google_cloud_tasks_queue_iam_member\"",
+            "resource \"google_cloud_tasks_queue\"",
+            "resource \"google_kms_crypto_key_iam_member\"",
+            "resource \"google_cloud_scheduler_job\"",
+        ] {
             s = drop_blocks(&s, head);
         }
         s = s.replace("google_cloud_tasks_queue.resources.name", "var.queue_name");
@@ -322,7 +328,7 @@ fn c16_1_project_resources_cut_on_floci_gcp() {
     let o = axiom(&full, &["--json", "plan", "--env", "sandbox"], &env);
     assert_eq!(json(&o)["error"]["code"], "AXINFRA_SANDBOX_CLASS", "{}", text(&o));
     let msg = json(&o)["error"]["message"].as_str().unwrap().to_owned();
-    assert!(msg.contains("google_cloud_tasks_queue") && msg.contains("google_kms_crypto_key_iam_member") && msg.contains("ownership: reference"), "{msg}");
+    assert!(msg.contains("google_cloud_tasks_queue") && msg.contains("google_kms_crypto_key_iam_member") && msg.contains("google_cloud_scheduler_job") && msg.contains("ownership: reference"), "{msg}");
     eprintln!("C16-1 x(emulator): {msg}");
 
     // The cut applies through `sandbox up` and `apply`.

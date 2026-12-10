@@ -137,7 +137,7 @@ pub(super) fn package(p: &Project, link: &FunctionLink) -> std::result::Result<S
 pub(super) fn for_host(link: &FunctionLink) -> FunctionLink {
     let host = if std::env::consts::ARCH == "aarch64" { "function-aws-arm64" } else { "function-aws-amd64" };
     let target = if link.target.starts_with("function-aws-") { host } else { link.target };
-    FunctionLink { workload: link.workload.clone(), provider: link.provider, target, timeout_ms: link.timeout_ms, inputs: link.inputs.clone() }
+    FunctionLink { workload: link.workload.clone(), provider: link.provider, target, timeout_ms: link.timeout_ms, inputs: link.inputs.clone(), delivery_backoff: link.delivery_backoff.clone() }
 }
 
 /// The Lambda architecture of a function target (`arm64`, `x86_64`).

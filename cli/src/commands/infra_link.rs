@@ -1126,6 +1126,46 @@ pub struct FunctionLink {
     /// The built backend and the function target's deployment, in staging
     /// (`Some` only when packaging was asked for).
     pub inputs: Option<FunctionInputs>,
+    /// Each delivered queue's route backoff in ms, `(backoff, maxBackoff)`,
+    /// keyed by queue id (`queue.<q>`): on GCP, the push subscription's
+    /// `retryPolicy` (DC12-10). Empty without delivery v2.
+    pub delivery_backoff: BTreeMap<String, (u64, u64)>,
+}
+
+/// The route backoff of each queue a workload's delivery targets are routed
+/// to (DC12-10). A subscription has one retry policy, so a queue carrying
+/// several targets gets the smallest `backoff` and the largest `maxBackoff`
+/// among them: no target retries sooner than Pub/Sub allows, and none is
+/// held back by a shorter ceiling than it declared.
+pub fn queue_backoff<'a>(
+    routes: &BTreeMap<String, String>,
+    retry: impl Fn(&str) -> Option<&'a axiom_lib::backend::DeliveryRetry>,
+) -> BTreeMap<String, (u64, u64)> {
+    let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (target, queue) in routes {
+        let Some(r) = retry(target) else { continue };
+        out.entry(queue.clone())
+            .and_modify(|(min, max)| {
+                *min = (*min).min(r.backoff_ms);
+                *max = (*max).max(r.max_backoff_ms);
+            })
+            .or_insert((r.backoff_ms, r.max_backoff_ms));
+    }
+    out
+}
+
+/// [`queue_backoff`] for a declared workload of `infra` in `environment`,
+/// from its backend plan's delivery retry policies.
+fn workload_backoff(infra: &InfraProject, environment: &str, w: &axiom_lib::infrastructure::plan::PlanWorkload, plan: &ServerPlan) -> BTreeMap<String, (u64, u64)> {
+    let Some(env) = infra.plan.environment(environment) else { return BTreeMap::new() };
+    let Ok(Some(v2)) = link::deployment::plan_v2(&infra.plan, env, w, plan) else { return BTreeMap::new() };
+    let d = &plan.delivery;
+    queue_backoff(&v2.routes, |t| match t.split_once(':') {
+        Some(("job", n)) => d.jobs.get(n).map(|j| &j.retry),
+        Some(("consumer", n)) => d.consumers.get(n).map(|c| &c.retry),
+        Some(("webhook", n)) => d.webhooks.get(n).map(|h| &h.retry),
+        _ => None,
+    })
 }
 
 /// The release inputs of a function package (staged files), and what its
@@ -1238,6 +1278,7 @@ pub async fn plan_mode_links(infra: &InfraProject, environment: &str, instance: 
             target: id,
             timeout_ms: host_function::function_timeout_ms(&backend.plan, provider),
             inputs: None,
+            delivery_backoff: workload_backoff(infra, environment, w, &backend.plan),
         };
         if package {
             job.plan_mode = false;
@@ -1335,5 +1376,36 @@ mod development_host_tests {
         let e = super::check_providers(&deployment).unwrap_err().to_string();
         assert!(e.contains("AIN362") && e.contains("`hot` needs the nope adapter"), "{e}");
         assert!(!e.contains("awsS3") && !e.contains("awsSqs") && !e.contains("gcpPubSubTopic"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod queue_backoff_tests {
+    use super::queue_backoff;
+    use axiom_lib::backend::DeliveryRetry;
+    use std::collections::BTreeMap;
+
+    /// FN-BACKOFF (DC12-10): each queue gets its routes' backoff; one queue
+    /// carrying several targets takes the smallest `backoff` and the largest
+    /// `maxBackoff`; a queue with no retry policy gets nothing (the driver's
+    /// default).
+    #[test]
+    fn route_backoff_per_queue() {
+        let retries = BTreeMap::from([
+            ("job:a".to_owned(), DeliveryRetry { max_attempts: 3, backoff_ms: 5_000, max_backoff_ms: 60_000 }),
+            ("consumer:b".to_owned(), DeliveryRetry { max_attempts: 3, backoff_ms: 2_000, max_backoff_ms: 30_000 }),
+            ("job:c".to_owned(), DeliveryRetry::default()),
+        ]);
+        let routes = BTreeMap::from([
+            ("job:a".to_owned(), "queue.jobs".to_owned()),
+            ("consumer:b".to_owned(), "queue.jobs".to_owned()),
+            ("job:c".to_owned(), "queue.other".to_owned()),
+            ("webhook:unknown".to_owned(), "queue.hooks".to_owned()),
+        ]);
+        let got = queue_backoff(&routes, |t| retries.get(t));
+        assert_eq!(got.get("queue.jobs"), Some(&(2_000, 60_000)));
+        assert_eq!(got.get("queue.other"), Some(&(1_000, 60_000)));
+        assert_eq!(got.get("queue.hooks"), None);
+        assert!(queue_backoff(&BTreeMap::new(), |t| retries.get(t)).is_empty());
     }
 }

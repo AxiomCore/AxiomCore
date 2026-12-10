@@ -327,6 +327,9 @@ pub async fn serve(listener: tokio::net::TcpListener, root: &Path) -> std::io::R
 /// The hidden `axiom infra sandbox notify-sink --dir <sandbox> --port <port>`.
 pub async fn run_process(root: &Path, port: u16) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    // The GCP metric pump (DC11-14) lives beside the sink: it idles until
+    // the GCP sandbox target writes `metric-pump.json` (INT11).
+    tokio::spawn(super::infra_metric_pump::run_from_config(root.to_path_buf()));
     serve(listener, root).await?;
     Ok(())
 }

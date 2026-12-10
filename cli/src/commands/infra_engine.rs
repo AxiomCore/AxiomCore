@@ -500,7 +500,22 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 t.providers.insert(prov.id.clone(), b);
             }
             ProviderKind::Gcp => {
-                let mut b = gcp_binding(plan, penv, &prov.id)?;
+                // DC11-12 on GCP too: notifications go to the sandbox's
+                // local sink; DC11-14: queue alerts get the metric pump,
+                // which runs in the sink process (INT11 wiring).
+                let root = p.supervisor(env).paths.root.clone();
+                let notify_sink = if super::infra_notify_sink::plan_needs_sink(plan, &prov.id) {
+                    Some(super::infra_notify_sink::ensure(&root).await?)
+                } else {
+                    None
+                };
+                let mut b = gcp_binding(plan, penv, &prov.id, notify_sink)?;
+                if super::infra_metric_pump::plan_needs_pump(plan, &prov.id) {
+                    if let Some(endpoint) = b.endpoint.clone() {
+                        let cfg = super::infra_metric_pump::PumpConfig { endpoint, project: b.account.clone() };
+                        super::infra_metric_pump::write_config(&root, &cfg).map_err(|e| Fail::new("AXINFRA_STATE_IO", e))?;
+                    }
+                }
                 b.driver = Arc::new(infra_local::Routed::new(b.driver, local.clone()));
                 t.providers.insert(prov.id.clone(), b);
             }
@@ -519,7 +534,7 @@ fn aws_identity(key: &AccessKey) -> std::result::Result<Arc<infra_signers::aws::
 }
 
 #[cfg(feature = "infra-gcp")]
-fn gcp_binding(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider: &str) -> std::result::Result<ProviderBinding, Fail> {
+fn gcp_binding(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider: &str, notify_sink: Option<String>) -> std::result::Result<ProviderBinding, Fail> {
     use infra_signers::google::{scopes, GoogleIdentity, GoogleSigner};
     let endpoint = std::env::var(GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()).ok_or_else(|| {
         Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("no GCP emulator for `{}`; set {GCP_ENDPOINT_ENV} to its loopback URL", penv.name))
@@ -527,6 +542,7 @@ fn gcp_binding(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider:
     let project = std::env::var(GCP_PROJECT_ENV).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| DEFAULT_EMULATED_GCP_PROJECT.to_owned());
     let signer = GoogleSigner::new(GoogleIdentity::emulator(), [scopes::CLOUD_PLATFORM]);
     let mut config = infra_gcp::GcpConfig::new(signer);
+    config.notify_sink = notify_sink;
     config.poll = infra_gcp::PollPolicy {
         initial: std::time::Duration::from_millis(200),
         max: std::time::Duration::from_secs(2),
@@ -538,7 +554,7 @@ fn gcp_binding(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider:
 }
 
 #[cfg(not(feature = "infra-gcp"))]
-fn gcp_binding(_plan: &Plan, _penv: &infra_model::plan::PlanEnvironment, provider: &str) -> std::result::Result<ProviderBinding, Fail> {
+fn gcp_binding(_plan: &Plan, _penv: &infra_model::plan::PlanEnvironment, provider: &str, _notify_sink: Option<String>) -> std::result::Result<ProviderBinding, Fail> {
     let _ = (GCP_ENDPOINT_ENV, GCP_PROJECT_ENV, DEFAULT_EMULATED_GCP_PROJECT, DEFAULT_EMULATED_GCP_REGION);
     Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("provider `{provider}` (gcp) has no driver in this build")))
 }

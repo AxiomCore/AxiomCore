@@ -253,6 +253,12 @@ impl RotatingFile {
         if self.size > 0 && self.size + len > self.limit {
             self.rotate();
         }
+        // The file was deleted (or moved) under us: start a new one at the
+        // path instead of appending to the unlinked inode (INT11).
+        if self.file.is_some() && !self.path.exists() {
+            self.file = None;
+            self.size = 0;
+        }
         if self.file.is_none() {
             if let Some(dir) = self.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -909,6 +915,20 @@ mod tests {
         }
         let current = std::fs::read_to_string(&p).unwrap();
         assert!(current.ends_with(&format!("line 39 {}\n", "x".repeat(20))), "{current}");
+    }
+
+    #[test]
+    fn a_deleted_file_is_reopened_at_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("logs/workload-api.log");
+        let mut f = RotatingFile::with_limit(p.clone(), 10_000);
+        f.write_line("one");
+        std::fs::remove_file(&p).unwrap();
+        f.write_line("two");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two\n");
+        std::fs::remove_dir_all(dir.path().join("logs")).unwrap();
+        f.write_line("three");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "three\n");
     }
 
     /// `sandbox logs` lists the current workload files, not rotated ones or

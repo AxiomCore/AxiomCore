@@ -944,6 +944,9 @@ pub(crate) async fn delivery_env(
             },
             V::BucketName { bucket } => attr(bucket, "name").or_else(|| row(bucket).map(|r| r.physical_name.clone())),
             V::SchedulerServiceAccount { scheduler } => attr(scheduler, "serviceAccount"),
+            // IF12 push to a function (DC12-10): CLIFN reads the workload's service URL and
+            // push service account; until then they are absent (AIN311).
+            V::PushAudience { .. } | V::PushServiceAccount { .. } => None,
         };
         match found {
             Some(v) => out.push((name.clone(), v)),

@@ -102,6 +102,8 @@ zip = "0.6"
 tempfile = "3.8"
 dotenvy = "0.15"
 zeroize = "1.8"
+# IF17 F17-1: the generated secret value digest key (OS randomness; already in Cargo.lock).
+getrandom = "0.2"
 # Local auth emulation (`axiom auth emulate`): synthetic password hashes and form bodies.
 pbkdf2 = { version = "0.11", default-features = false }
 hmac = "0.12"

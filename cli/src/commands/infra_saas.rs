@@ -237,16 +237,37 @@ pub fn resolve_secret_value(
 /// Reads a process variable (tests pass their own).
 pub type Vars = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// The secret that holds the key of the secret value digests, when
+/// `AxiomSecrets.toml` binds it for an environment (F17-1).
+pub const DIGEST_KEY_SECRET: &str = "axiomInfraDigestKey";
+
+/// The dotenv file that holds the generated digest key when
+/// `AxiomSecrets.toml` binds none, relative to the project (F17-1).
+pub const DIGEST_KEY_FILE: &str = ".axiom/secrets/infra-digest.env";
+
+/// The key of [`DIGEST_KEY_FILE`].
+pub const DIGEST_KEY_VAR: &str = "AXIOM_INFRA_DIGEST_KEY";
+
 /// The engine's [`infra_engine::secret_value::SecretValueResolver`] for one
 /// environment: a write-only native property that takes a secret's value
 /// (`value: Secrets.deployKey` on a `GitHub::RepositorySecret`) reads it from
 /// the project's `AxiomSecrets.toml`, the same source and rules as provider
-/// credentials ([`resolve_secret_value`]). The engine keeps only a digest;
-/// the value goes to the driver alone.
+/// credentials ([`resolve_secret_value`]). The engine keeps only a keyed
+/// digest; the value goes to the driver alone.
+///
+/// **Digest key (F17-1).** The state stores (local, S3/GCS, Axiom Cloud)
+/// hold no sealed key (`sealed` is unused), so the key of the digests lives
+/// in the project's own secret source and never in state: secret
+/// [`DIGEST_KEY_SECRET`] when `AxiomSecrets.toml` binds it for the
+/// environment (`environment` or `dotenv`, how a team or CI that shares
+/// remote state shares the key), else the dotenv file [`DIGEST_KEY_FILE`],
+/// generated on first use (32 random bytes, hex, mode 0600). A machine with
+/// another key sees every stored digest as changed and re-seals once.
 pub struct ProjectSecretValues {
     root: std::path::PathBuf,
     env: String,
     vars: Vars,
+    key: std::sync::Mutex<Option<infra_engine::secret_value::DigestKey>>,
 }
 
 impl ProjectSecretValues {
@@ -256,11 +277,63 @@ impl ProjectSecretValues {
     }
     /// As [`Self::new`], reading variables through `vars` (tests).
     pub fn with_vars(root: &Path, env: &str, vars: Vars) -> Self {
-        Self { root: root.to_owned(), env: env.to_owned(), vars }
+        Self { root: root.to_owned(), env: env.to_owned(), vars, key: std::sync::Mutex::new(None) }
     }
     /// The engine binding.
     pub fn bound(self) -> infra_engine::secret_value::SecretValues {
         infra_engine::secret_value::SecretValues::new(Arc::new(self))
+    }
+
+    /// The digest key: the bound secret, else the project's generated file.
+    /// Errors name the source, never key material.
+    fn load_key(&self) -> Result<infra_engine::secret_value::DigestKey, String> {
+        use infra_engine::secret_value::DigestKey;
+        let bound = bindings(&self.root, &self.env)?.is_some_and(|b| b.secrets.contains_key(DIGEST_KEY_SECRET));
+        if bound {
+            let vars = self.vars.clone();
+            let v = resolve_secret_value(&self.root, &self.env, DIGEST_KEY_SECRET, "secret value digest key", &move |k| vars(k))
+                .map_err(|f| format!("{} ({})", f.message, f.code))?;
+            return DigestKey::new(v.as_bytes()).map_err(|why| format!("secret `{DIGEST_KEY_SECRET}`: {why}"));
+        }
+        let path = self.root.join(DIGEST_KEY_FILE);
+        if !path.exists() {
+            generate_digest_key(&path)?;
+        }
+        let text = zeroize::Zeroizing::new(std::fs::read_to_string(&path).map_err(|_| format!("{DIGEST_KEY_FILE} cannot be read"))?);
+        let mut values = super::deployments::env::parse_dotenv(&text).map_err(|e| format!("{DIGEST_KEY_FILE}: {e}"))?;
+        let v = zeroize::Zeroizing::new(values.remove(DIGEST_KEY_VAR).ok_or_else(|| format!("{DIGEST_KEY_FILE} does not set {DIGEST_KEY_VAR}"))?);
+        for (_, mut other) in values {
+            zeroize::Zeroize::zeroize(&mut other);
+        }
+        DigestKey::new(v.as_bytes()).map_err(|why| format!("{DIGEST_KEY_FILE}: {why}"))
+    }
+}
+
+/// Write a new digest key file at `path`: 32 bytes from the OS, hex, owner
+/// read/write only. A file another process created first wins.
+fn generate_digest_key(path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let fail = |what: &str| format!("{DIGEST_KEY_FILE} cannot be {what}");
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(raw.as_mut()).map_err(|_| "no OS randomness for the secret value digest key".to_owned())?;
+    let line = zeroize::Zeroizing::new(format!(
+        "# Key of the secret value digests in infrastructure state (axiom). Keep it private; never commit it.\n{DIGEST_KEY_VAR}={}\n",
+        hex::encode(raw.as_ref())
+    ));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|_| fail("created"))?;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    match o.open(path) {
+        Ok(mut f) => f.write_all(line.as_bytes()).and_then(|_| f.sync_all()).map_err(|_| fail("written")),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(fail("created")),
     }
 }
 
@@ -270,6 +343,15 @@ impl infra_engine::secret_value::SecretValueResolver for ProjectSecretValues {
         let vars = self.vars.clone();
         resolve_secret_value(&self.root, &self.env, secret, "secret value", &move |k| vars(k))
             .map_err(|f| format!("{} ({})", f.message, f.code))
+    }
+    async fn digest_key(&self) -> Result<infra_engine::secret_value::DigestKey, String> {
+        let mut cached = self.key.lock().expect("digest key mutex");
+        if let Some(k) = cached.as_ref() {
+            return Ok(k.clone());
+        }
+        let k = self.load_key()?;
+        *cached = Some(k.clone());
+        Ok(k)
     }
 }
 
@@ -728,7 +810,20 @@ mod tests {
         assert!(server.mutating_calls().is_empty());
         assert_eq!(sealed().as_deref(), Some(V2));
 
-        // Canary: no project file but the dotenv source holds a value.
+        // F17-1: the digest key was generated on first use, owner-only,
+        // and the stored digest is keyed.
+        let key_path = root.join(DIGEST_KEY_FILE);
+        let key_text = std::fs::read_to_string(&key_path).unwrap();
+        let key = super::super::deployments::env::parse_dotenv(&key_text).unwrap().remove(DIGEST_KEY_VAR).unwrap();
+        assert_eq!(key.len(), 64, "32 random bytes, hex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Canary: no project file but the dotenv source holds a value, and
+        // none but the key file holds the key.
         let mut stack = vec![root.to_path_buf()];
         let mut scanned = 0;
         while let Some(d) = stack.pop() {
@@ -736,15 +831,55 @@ mod tests {
                 let p = e.path();
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.file_name().is_some_and(|n| n != "deploy.env") {
+                } else if p.file_name().is_some_and(|n| n != "deploy.env") && p != key_path {
                     seen.push_str(&String::from_utf8_lossy(&std::fs::read(&p).unwrap()));
                     scanned += 1;
                 }
             }
         }
-        assert!(scanned >= 4 && seen.contains("sha256:"), "state was scanned ({scanned} files)");
-        for canary in [V1, V2, "SYNTHETIC_SAASSECRET_DEPLOY", TOKEN] {
+        assert!(scanned >= 4 && seen.contains(infra_engine::secret_value::DIGEST_PREFIX), "state was scanned ({scanned} files)");
+        for canary in [V1, V2, "SYNTHETIC_SAASSECRET_DEPLOY", TOKEN, key.as_str()] {
             assert!(!seen.contains(canary), "leaked {canary}");
         }
+    }
+
+    /// F17-1: the digest key comes from `AxiomSecrets.toml` when it binds
+    /// `axiomInfraDigestKey` (no file is generated, and two resolvers with
+    /// the same bound key agree); otherwise from the generated file, which
+    /// is reused, not regenerated. A short key is refused without showing it.
+    #[tokio::test]
+    async fn digest_key_from_the_project_secret_source() {
+        use infra_engine::secret_value::SecretValueResolver;
+        const BOUND: &str = "SYNTHETIC_F17_BOUND_DIGEST_KEY_0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            SECRETS_FILE,
+            "format = \"axiom-secret-bindings/v1\"\n\n\
+             [environments.production.secrets.axiomInfraDigestKey]\nsource = \"environment\"\nkey = \"F17_DIGEST_KEY\"\n\n\
+             [environments.short.secrets.axiomInfraDigestKey]\nsource = \"environment\"\nkey = \"F17_SHORT_KEY\"\n",
+        );
+        let vars: Vars = Arc::new(|k: &str| match k {
+            "F17_DIGEST_KEY" => Some(BOUND.to_owned()),
+            "F17_SHORT_KEY" => Some("SYNTHETIC_F17_SHORT".to_owned()),
+            _ => None,
+        });
+        let d = |k: &infra_engine::secret_value::DigestKey| infra_engine::secret_value::digest(k, "ns", "production", "native.k", "value", "SYNTHETIC_V");
+        let a = ProjectSecretValues::with_vars(root, "production", vars.clone()).digest_key().await.unwrap();
+        let b = ProjectSecretValues::with_vars(root, "production", vars.clone()).digest_key().await.unwrap();
+        assert_eq!(d(&a), d(&b));
+        assert!(!root.join(DIGEST_KEY_FILE).exists(), "a bound key generates no file");
+        assert!(!format!("{a:?}").contains("SYNTHETIC"));
+        let e = ProjectSecretValues::with_vars(root, "short", vars.clone()).digest_key().await.unwrap_err();
+        assert!(e.contains("shorter than") && !e.contains("SYNTHETIC"), "{e}");
+        // Unbound environment: the generated file, stable across resolvers.
+        let g1 = ProjectSecretValues::with_vars(root, "staging", vars.clone()).digest_key().await.unwrap();
+        assert!(root.join(DIGEST_KEY_FILE).exists());
+        let file = std::fs::read(root.join(DIGEST_KEY_FILE)).unwrap();
+        let g2 = ProjectSecretValues::with_vars(root, "staging", vars.clone()).digest_key().await.unwrap();
+        assert_eq!(d(&g1), d(&g2));
+        assert_eq!(file, std::fs::read(root.join(DIGEST_KEY_FILE)).unwrap(), "not regenerated");
+        assert_ne!(d(&g1), d(&a), "the generated key is not the bound one");
     }
 }

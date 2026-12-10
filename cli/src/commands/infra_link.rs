@@ -1146,6 +1146,13 @@ pub struct FunctionInputs {
     /// Configuration variables the deployment reads that the developer
     /// supplies (the JWT public key of a signed issuer).
     pub configuration: BTreeSet<String>,
+    /// The `function` secrets profile (L12-FN-1): provider secret
+    /// references the runtime resolves at init, never values.
+    pub secrets: Option<axiom_lib::infrastructure::link::function_secrets::FunctionSecretsProfile>,
+    /// Adapter settings the bindings read (`INFRA_<R>_<KEY>`) and the
+    /// output attribute that fills each (`bucket.uploads`, `name`): the
+    /// function reads them from its environment (FN-FIX).
+    pub settings: BTreeMap<String, (String, String)>,
 }
 
 /// [`plan_mode_records`] plus the function workloads' links. The staging
@@ -1258,6 +1265,20 @@ pub async fn plan_mode_links(infra: &InfraProject, environment: &str, instance: 
                 delivery_values: linked.output.delivery_values.clone(),
                 environment: linked.output.environment.clone(),
                 configuration,
+                secrets: linked.output.function_secrets.clone(),
+                settings: linked
+                    .output
+                    .record
+                    .configuration
+                    .iter()
+                    .filter_map(|c| match &c.source {
+                        ConfigurationSource::Attribute(a) => Some((
+                            c.reference.strip_prefix("env:").unwrap_or(&c.reference).to_owned(),
+                            (a.resource.clone(), a.attribute.clone()),
+                        )),
+                        _ => None,
+                    })
+                    .collect(),
             });
         }
         functions.push(link);

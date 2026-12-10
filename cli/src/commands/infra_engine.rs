@@ -510,7 +510,49 @@ fn function_environment(
             env.insert(name.clone(), T::String(v));
         }
     }
+    // Adapter settings from outputs, filled by the engine at apply (FN-FIX).
+    for (name, (resource, attribute)) in &inputs.settings {
+        env.entry(name.clone()).or_insert_with(|| T::reference(resource, attribute));
+    }
+    // L12-FN-1: the `function` secrets profile, references only.
+    if let Some(profile) = &inputs.secrets {
+        env.insert(axiom_lib::infrastructure::link::function_secrets::FUNCTION_SECRETS_ENV.into(), function_secrets_value(profile));
+    }
     Ok(env)
+}
+
+/// The `AXIOM_FUNCTION_SECRETS` value (FN-FIX, L12-FN-1): the profile as
+/// JSON text in which every secret's `secret` and `version` are engine
+/// references to its row's `id` and `version`. The engine fills them at
+/// apply from the row it last observed (plan re-reads a pinned secret's
+/// version, so a value written in the provider's secret manager is pinned
+/// on the next apply), never from a value the link step saw once. Never a
+/// secret value: the engine resolves ids and versions only.
+fn function_secrets_value(profile: &axiom_lib::infrastructure::link::function_secrets::FunctionSecretsProfile) -> infra_model::value::TypedValue {
+    use axiom_lib::infrastructure::link::function_secrets::FunctionSecretSource;
+    use infra_model::value::TypedValue as T;
+    let q = |s: &str| serde_json::Value::String(s.to_owned()).to_string();
+    let mut parts = Vec::new();
+    let configuration = serde_json::to_string(&profile.configuration).expect("names serialise");
+    let mut text = format!("{{\"configuration\":{configuration},\"format\":{},\"secrets\":[", q(&profile.format));
+    for (i, s) in profile.secrets.iter().enumerate() {
+        if i > 0 {
+            text.push(',');
+        }
+        let source = match &s.source {
+            FunctionSecretSource::Output { provider: ProviderKind::Gcp, .. } | FunctionSecretSource::GcpSecretManager { .. } => "gcp-secret-manager",
+            _ => "aws-secrets-manager",
+        };
+        text.push_str(&format!("{{\"name\":{},\"resource\":{},\"secret\":\"", q(&s.name), q(&s.resource)));
+        parts.push(T::String(std::mem::take(&mut text)));
+        parts.push(T::reference(&s.resource, "id"));
+        parts.push(T::String(format!("\",\"source\":\"{source}\",\"version\":\"")));
+        parts.push(T::reference(&s.resource, "version"));
+        text.push_str("\"}");
+    }
+    text.push_str("]}");
+    parts.push(T::String(text));
+    T::Interpolate(parts)
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,5 +1740,68 @@ mod tests {
                 assert_eq!(left, 0, "removal destroy removes the data folder");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod function_secrets_tests {
+    use axiom_lib::infrastructure::link::function_secrets::{FunctionSecret, FunctionSecretSource, FunctionSecretsProfile, FUNCTION_SECRETS_FORMAT};
+    use infra_model::value::TypedValue as T;
+
+    use super::*;
+
+    /// FN-FIX (L12-FN-1): an unpinned credential renders as engine
+    /// references to the secret row's `id` and `version`; once the engine
+    /// fills them the text is the runtime's profile, with no value in it.
+    #[test]
+    fn unpinned_credentials_render_as_id_and_version_references() {
+        let profile = FunctionSecretsProfile {
+            format: FUNCTION_SECRETS_FORMAT.into(),
+            secrets: vec![FunctionSecret {
+                name: "INFRA_DELIVERY_QUEUE_JOBS_AUTH".into(),
+                resource: "secret.$delivery.api".into(),
+                source: FunctionSecretSource::Output { resource: "secret.$delivery.api".into(), provider: ProviderKind::Aws },
+            }],
+            configuration: vec!["INFRA_JOBS_URL".into()],
+        };
+        let T::Interpolate(parts) = function_secrets_value(&profile) else { panic!("an unpinned profile interpolates") };
+        let mut refs = Vec::new();
+        let text: String = parts
+            .iter()
+            .map(|p| match p {
+                T::String(s) => s.clone(),
+                T::Ref(r) => {
+                    refs.push(format!("{}.{}", r.resource, r.attribute));
+                    if r.attribute == "id" { "arn:aws:secretsmanager:us-east-1:000000000000:secret:x-AbCdEf".into() } else { "v-1".into() }
+                }
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect();
+        assert_eq!(refs, ["secret.$delivery.api.id", "secret.$delivery.api.version"]);
+        let v: serde_json::Value = serde_json::from_str(&text).expect("the filled profile is JSON");
+        assert_eq!(v["format"], FUNCTION_SECRETS_FORMAT);
+        assert_eq!(v["configuration"], serde_json::json!(["INFRA_JOBS_URL"]));
+        assert_eq!(v["secrets"][0]["source"], "aws-secrets-manager");
+        assert_eq!(v["secrets"][0]["version"], "v-1");
+        assert_eq!(v["secrets"][0]["name"], "INFRA_DELIVERY_QUEUE_JOBS_AUTH");
+    }
+
+    /// A source the link step saw pinned still renders as references: a
+    /// later version written in Secret Manager is pinned by the engine.
+    #[test]
+    fn pinned_sources_still_render_as_references() {
+        let profile = FunctionSecretsProfile {
+            format: FUNCTION_SECRETS_FORMAT.into(),
+            secrets: vec![FunctionSecret {
+                name: "A".into(),
+                resource: "secret.a".into(),
+                source: FunctionSecretSource::GcpSecretManager { secret: "projects/shop-test/secrets/a".into(), version: "3".into() },
+            }],
+            configuration: vec![],
+        };
+        let T::Interpolate(parts) = function_secrets_value(&profile) else { panic!("the profile interpolates") };
+        let text: String = parts.iter().map(|p| match p { T::String(s) => s.clone(), T::Ref(r) => format!("<{}.{}>", r.resource, r.attribute), _ => unreachable!() }).collect();
+        assert!(text.contains("\"secret\":\"<secret.a.id>\",\"source\":\"gcp-secret-manager\",\"version\":\"<secret.a.version>\""), "{text}");
+        assert!(!text.contains("\"3\""));
     }
 }

@@ -8,7 +8,7 @@ version = "0.1.4"
 dependencies = [
  "anyhow",
  "axiom-lib",
- "axiom-terraform",
+ "axiom-terraform 0.0.1",
  "axiom-ui",
  "base64 0.22.1",
  "dashmap 6.1.0",
@@ -287,7 +287,7 @@ dependencies = [
  "axiom-lib",
  "axiom-mock",
  "axiom-server",
- "axiom-terraform",
+ "axiom-terraform 0.0.1",
  "axiom-test-runner",
  "axiom-ui",
  "axum",
@@ -592,6 +592,18 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "axiom-terraform"
+version = "0.0.1-engine"
+dependencies = [
+ "base64 0.22.1",
+ "hcl-edit",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2821,7 +2833,7 @@ dependencies = [
 name = "infra-terraform"
 version = "0.0.1"
 dependencies = [
- "axiom-terraform",
+ "axiom-terraform 0.0.1-engine",
  "hcl-edit",
  "infra-engine",
  "infra-model",

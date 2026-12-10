@@ -131,7 +131,7 @@ fn amends_project_lists_promotable_instances_and_compiles() {
     let o = ws.axiom(&["init", "apps/infra", "--module", "axiom-terraform", "--from", "terraform/main"]);
     assert!(o.status.success(), "{}", text(&o));
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.contains("9 resources, 8 promotable; 9 commented-out `from:` lines, 1 note"), "{out}");
+    assert!(out.contains("9 resources, 9 promotable; 10 commented-out `from:` lines, 1 note"), "{out}");
 
     let entries: Vec<String> =
         std::fs::read_dir(ws.base.join("apps/infra")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();

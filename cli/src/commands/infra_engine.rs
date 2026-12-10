@@ -1181,11 +1181,26 @@ fn scalar(v: &infra_model::value::TypedValue) -> String {
 /// changed since the last apply, the sandbox and the outputs file. Reads no
 /// credentials and calls no cloud.
 /// Ids of `notification` rows whose `status` attribute is
-/// `awaitingConfirmation` (an in-progress state, not a failure).
-pub(super) fn awaiting_confirmation(rows: &[infra_model::state::StateRow]) -> Vec<String> {
+/// `awaitingConfirmation` (an in-progress state, not a failure), less those
+/// the sandbox's sink has confirmed since: the attribute is recorded at
+/// apply time, often before the sink confirms, so `sink` (the sink's
+/// records) is the fresher answer.
+pub(super) fn awaiting_confirmation(rows: &[infra_model::state::StateRow], sink: &[super::infra_notify_sink::Record]) -> Vec<String> {
+    use infra_model::value::TypedValue;
+    let attr = |r: &infra_model::state::StateRow, name: &str| {
+        r.attributes.iter().find(|a| a.name == name).and_then(|a| match &a.value {
+            TypedValue::String(s) => Some(s.clone()),
+            _ => None,
+        })
+    };
     rows.iter()
         .filter(|r| r.kind == ResourceKind::Notification)
-        .filter(|r| r.attributes.iter().any(|a| a.name == "status" && matches!(&a.value, infra_model::value::TypedValue::String(s) if s == "awaitingConfirmation")))
+        .filter(|r| attr(r, "status").as_deref() == Some("awaitingConfirmation"))
+        .filter(|r| {
+            let name = r.id.strip_prefix("notification.").unwrap_or(&r.id);
+            let topic = r.native_ids.get("arn").cloned().or_else(|| attr(r, "id"));
+            !super::infra_notify_sink::sink_confirmed(sink, name, topic.as_deref())
+        })
         .map(|r| r.id.clone())
         .collect()
 }
@@ -1222,7 +1237,9 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
         }
         let interrupted = state.as_ref().is_some_and(|s| s.resources.iter().any(|r| r.status.is_intermediate()));
         // A notification whose receiver has not confirmed yet (IF11, AWS-D56).
-        let awaiting: Vec<String> = state.as_ref().map(|s| awaiting_confirmation(&s.resources)).unwrap_or_default();
+        // The sink's confirmations are read fresh (local file, no cloud call).
+        let sink_records = super::infra_notify_sink::read_records(&super::infra_sandbox::sandbox_paths(p.root(), name).root);
+        let awaiting: Vec<String> = state.as_ref().map(|s| awaiting_confirmation(&s.resources, &sink_records)).unwrap_or_default();
         let applied = state.as_ref().and_then(|s| s.last_plan_sha256);
         let current = applied == Some(plan_sha);
         let sup = p.supervisor(name);

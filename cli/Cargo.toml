@@ -110,6 +110,8 @@ url = "2.5"
 [dev-dependencies]
 # IF17: the loopback vendor fakes for tests/infra_saas_cli.rs.
 infra-saas = { path = "../../axiom-infra/crates/infra-saas", features = ["fake"] }
+# IF17 SAAS-SECRET: the engine harness (fake cloud driver for secret rows).
+infra-engine = { path = "../../axiom-infra/crates/infra-engine", features = ["testing"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.

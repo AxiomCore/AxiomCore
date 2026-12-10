@@ -178,6 +178,24 @@ pub fn resolve_secret(
     label: &str,
     vars: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Credential, Fail> {
+    let value = resolve_secret_value(root, env, secret, label, vars)?;
+    let c = Credential::new(value.as_str());
+    if c.is_empty() {
+        return Err(Fail::new(CREDENTIALS, format!("{label}: secret `{secret}` is empty")));
+    }
+    Ok(c)
+}
+
+/// The value of `secret` for `env` from `AxiomSecrets.toml` under `root`
+/// (sources `environment` and `dotenv`), in a zeroed buffer. Errors name
+/// `label` and the secret, never a value.
+pub fn resolve_secret_value(
+    root: &Path,
+    env: &str,
+    secret: &str,
+    label: &str,
+    vars: &dyn Fn(&str) -> Option<String>,
+) -> Result<zeroize::Zeroizing<String>, Fail> {
     use axiom_lib::secrets::SecretSource;
     let fail = |why: String| Fail::new(CREDENTIALS, format!("{label}: {why}"));
     let b = bindings(root, env).map_err(fail)?.ok_or_else(|| {
@@ -203,15 +221,56 @@ pub fn resolve_secret(
         other => {
             let kind = serde_json::to_value(other).ok().and_then(|v| v.get("source").and_then(|s| s.as_str()).map(str::to_owned)).unwrap_or_default();
             return Err(fail(format!(
-                "secret `{secret}` uses source `{kind}`, which the CLI does not read for provider credentials yet; use `environment` or `dotenv`"
+                "secret `{secret}` uses source `{kind}`, which the CLI does not read for infrastructure values yet; use `environment` or `dotenv`"
             )));
         }
     };
-    let c = Credential::new(value.as_str());
-    if c.is_empty() {
+    if value.is_empty() {
         return Err(fail(format!("secret `{secret}` is empty")));
     }
-    Ok(c)
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Secret values (IF17 ruling L17-G1)
+
+/// Reads a process variable (tests pass their own).
+pub type Vars = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The engine's [`infra_engine::secret_value::SecretValueResolver`] for one
+/// environment: a write-only native property that takes a secret's value
+/// (`value: Secrets.deployKey` on a `GitHub::RepositorySecret`) reads it from
+/// the project's `AxiomSecrets.toml`, the same source and rules as provider
+/// credentials ([`resolve_secret_value`]). The engine keeps only a digest;
+/// the value goes to the driver alone.
+pub struct ProjectSecretValues {
+    root: std::path::PathBuf,
+    env: String,
+    vars: Vars,
+}
+
+impl ProjectSecretValues {
+    /// Values of `env`'s secrets under `root`, with process variables.
+    pub fn new(root: &Path, env: &str) -> Self {
+        Self::with_vars(root, env, Arc::new(|k: &str| std::env::var(k).ok()))
+    }
+    /// As [`Self::new`], reading variables through `vars` (tests).
+    pub fn with_vars(root: &Path, env: &str, vars: Vars) -> Self {
+        Self { root: root.to_owned(), env: env.to_owned(), vars }
+    }
+    /// The engine binding.
+    pub fn bound(self) -> infra_engine::secret_value::SecretValues {
+        infra_engine::secret_value::SecretValues::new(Arc::new(self))
+    }
+}
+
+#[async_trait]
+impl infra_engine::secret_value::SecretValueResolver for ProjectSecretValues {
+    async fn value(&self, secret: &str) -> Result<zeroize::Zeroizing<String>, String> {
+        let vars = self.vars.clone();
+        resolve_secret_value(&self.root, &self.env, secret, "secret value", &move |k| vars(k))
+            .map_err(|f| format!("{} ({})", f.message, f.code))
+    }
 }
 
 /// SP-3: the credential of SaaS provider `provider_id` in environment `env`.
@@ -567,5 +626,125 @@ mod tests {
         let e = resolve_secret(dir.path(), "sandbox", "k", "credential for provider github", &vars(&[])).unwrap_err();
         assert_eq!(e.code, CREDENTIALS);
         assert!(e.message.contains("has no `sandbox` environment"), "{}", e.message);
+    }
+
+    /// IF17 L17-G1 (SAAS-SECRET), the CLI path end to end: acore compiles
+    /// `value: Secrets.deployKey`; the CLI resolves the GitHub credential and
+    /// the deploy key from `AxiomSecrets.toml` (environment variable and
+    /// dotenv file), binds the GitHub driver (fake endpoint, test build), and
+    /// the engine plans and applies a live environment with state in the
+    /// project. The fake decrypts the sealed body to the dotenv value; no
+    /// project file holds it; a changed value is an update; without the
+    /// resolver apply is refused. (The `axiom infra` commands drive only
+    /// emulated environments on this base, AIN112 for live, and GitHub is
+    /// `unsupported` there, SP-8, so the command layer itself cannot reach
+    /// this row yet.)
+    #[cfg(feature = "infra-saas-fake")]
+    #[tokio::test]
+    async fn github_secret_value_through_the_cli_path() {
+        use infra_engine::secret_value::SECRET_VALUE_UNAVAILABLE;
+        use infra_engine::testing::Harness;
+        use infra_model::change::ActionKind;
+        use infra_saas::fake::github::GithubFake;
+        use infra_saas::fake::FakeServer;
+
+        const TOKEN: &str = "ghp_SYNTHETIC_SAASSECRET_TOKEN_CANARY";
+        const V1: &str = "SYNTHETIC_SAASSECRET_DEPLOY_KEY_ONE";
+        const V2: &str = "SYNTHETIC_SAASSECRET_DEPLOY_KEY_TWO";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "AxiomDeps.toml", "type = \"infrastructure\"\ntargets = [\"server\"]\n");
+        write(
+            root,
+            "main.acore",
+            "project(id: \"secret.infra\", version: \"1.0.0\")\n\n\
+             provider cloud(kind: ProviderKind.aws, default: true)\nprovider code(kind: ProviderKind.github)\n\n\
+             environment production(mode: EnvironmentMode.live) {\n  provider cloud(account: Parameters.account, region: \"eu-west-1\")\n  provider code(credential: Secrets.githubToken)\n}\n\n\
+             parameter account(type: String, default: \"123456789012\")\n\n\
+             secret githubToken(purpose: SecretPurpose.authenticateHttp)\nsecret deployKey(purpose: SecretPurpose.signRequest)\n\n\
+             native deploy(on: Providers.code, type: \"GitHub::RepositorySecret\", liveOnly: true, properties: {repository: \"example/shop\", name: \"DEPLOY_KEY\", value: Secrets.deployKey})\n",
+        );
+        write(
+            root,
+            SECRETS_FILE,
+            "format = \"axiom-secret-bindings/v1\"\n\n\
+             [environments.production.secrets.githubToken]\nsource = \"environment\"\nkey = \"SAASSECRET_GH_TOKEN\"\n\n\
+             [environments.production.secrets.deployKey]\nsource = \"dotenv\"\nfile = \"deploy.env\"\nkey = \"DEPLOY_KEY\"\n",
+        );
+        write(root, "deploy.env", &format!("DEPLOY_KEY=\"{V1}\"\n"));
+
+        let fake = GithubFake::new();
+        fake.add_repo("example/shop");
+        let server = FakeServer::start(fake.clone()).await.unwrap();
+        server.require_bearer(TOKEN);
+        let url = server.url().to_owned();
+        let vars: Vars = Arc::new(move |k: &str| match k {
+            "SAASSECRET_GH_TOKEN" => Some(TOKEN.to_owned()),
+            "AXIOM_INFRA_SAAS_FAKE_GITHUB" => Some(url.clone()),
+            _ => None,
+        });
+
+        // The CLI's compile: acore lowers the value to a reference only.
+        let infra = super::super::infra_link::load_infra(root, false).unwrap();
+        let plan = infra.plan.clone();
+        let row = plan.resources.iter().find(|r| r.id == "native.deploy").unwrap();
+        assert!(matches!(&row.properties.iter().find(|p| p.name == "value").unwrap().value, TypedValue::Ref(r) if r.resource == "secret.deployKey"));
+        let env = plan.environment("production").unwrap().clone();
+
+        // The CLI's bindings and resolver; the secret rows sit on the
+        // harness's fake cloud driver (`provider.cloud`).
+        let mut h = Harness::new("saas-secret-cli");
+        h.store = infra_engine::LocalStateStore::new(root.join(".axiom/infrastructure/state")).unwrap();
+        let v = vars.clone();
+        for (id, b) in bindings_for(root, &plan, &env, &move |k| v(k)).unwrap_or_else(|f| panic!("{}: {}", f.code, f.message)) {
+            h.target.providers.insert(id, b);
+        }
+        h.target.secret_values = ProjectSecretValues::with_vars(root, "production", vars.clone()).bound();
+
+        let sealed = || fake.secret_value("example/shop", "DEPLOY_KEY").map(|b| String::from_utf8(b).unwrap());
+        let mut seen = String::new();
+        let (planned, _) = h.converge(&plan, "production").await;
+        seen.push_str(&String::from_utf8(infra_model::Document::to_canonical_bytes(&planned.change_set).unwrap()).unwrap());
+        assert_eq!(sealed().as_deref(), Some(V1), "the fake received the dotenv value, sealed");
+
+        let again = h.plan_with(&plan, "production", |r| r.refresh = true).await.unwrap();
+        let act = |p: &infra_engine::Planned| p.change_set.actions.iter().find(|a| a.resource == "native.deploy").map(|a| a.action);
+        assert!(act(&again).is_none_or(|a| a == ActionKind::Noop), "{:?}", again.change_set.actions);
+
+        write(root, "deploy.env", &format!("DEPLOY_KEY=\"{V2}\"\n"));
+        let (planned, _) = h.converge(&plan, "production").await;
+        seen.push_str(&format!("{:?}", planned.notes));
+        assert_eq!(act(&planned), Some(ActionKind::Update));
+        assert_eq!(sealed().as_deref(), Some(V2));
+
+        // Without the resolver: refused, nothing written.
+        write(root, "deploy.env", &format!("DEPLOY_KEY=\"{V1}\"\n"));
+        h.target.secret_values = Default::default();
+        let planned = h.plan(&plan, "production").await.unwrap();
+        server.clear_calls();
+        let e = h.apply(&plan, &planned).await.unwrap_err();
+        assert_eq!(e.code, SECRET_VALUE_UNAVAILABLE, "{e}");
+        seen.push_str(&e.to_string());
+        assert!(server.mutating_calls().is_empty());
+        assert_eq!(sealed().as_deref(), Some(V2));
+
+        // Canary: no project file but the dotenv source holds a value.
+        let mut stack = vec![root.to_path_buf()];
+        let mut scanned = 0;
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().is_some_and(|n| n != "deploy.env") {
+                    seen.push_str(&String::from_utf8_lossy(&std::fs::read(&p).unwrap()));
+                    scanned += 1;
+                }
+            }
+        }
+        assert!(scanned >= 4 && seen.contains("sha256:"), "state was scanned ({scanned} files)");
+        for canary in [V1, V2, "SYNTHETIC_SAASSECRET_DEPLOY", TOKEN] {
+            assert!(!seen.contains(canary), "leaked {canary}");
+        }
     }
 }

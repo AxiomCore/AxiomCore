@@ -477,6 +477,9 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
         t.providers.insert(id, b);
     }
     t.sinks = super::infra_saas::sink_overrides(p.root(), plan, env)?;
+    // IF17 L17-G1: write-only native properties that take a secret's value
+    // read it from the project's secret source at plan and apply.
+    t.secret_values = super::infra_saas::ProjectSecretValues::new(p.root(), env).bound();
     let mut run = None;
     let local = Arc::new(infra_local::LocalDriver::new(p.root()));
     for prov in &plan.providers {

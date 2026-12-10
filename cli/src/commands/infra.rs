@@ -189,6 +189,14 @@ pub enum InfraAction {
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
     },
+    /// Show the log lines of an environment's workloads (Experimental).
+    ///
+    /// Lines are read from the provider's log service (CloudWatch Logs, Cloud
+    /// Logging); in the sandbox, from the emulator the backend's lines are
+    /// forwarded to. They are shown in time order, merged across workloads.
+    /// Reads with the operator's credential (the sandbox key in an emulated
+    /// environment).
+    Logs(super::infra_logs::LogsArgs),
     /// Run the local sandbox of an emulated environment (Experimental).
     ///
     /// The sandbox is a local emulator, installed on first use and verified
@@ -246,6 +254,10 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         InfraAction::Sandbox { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_sandbox::run(&start, action, args.json).await
+        }
+        InfraAction::Logs(logs) => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_logs::run(&start, logs, args.json).await
         }
         _ => execute(args),
     };
@@ -323,6 +335,7 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
         | InfraAction::Status { .. }
+        | InfraAction::Logs(_)
         | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
     }
 }
@@ -345,6 +358,7 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Link { .. }
         | InfraAction::Lock
         | InfraAction::Import(_)
+        | InfraAction::Logs(_)
         | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),
     }
 }

@@ -668,6 +668,19 @@ mod infra_doctor {
             "The sandbox runs without Docker; resource kinds that need it are refused before anything starts.".into(),
             None,
         ));
+        // IF11 DC11-2, C11-10: log forwarding of each sandbox of this project.
+        for dir in project.iter().flat_map(|p| project_sandboxes(p)) {
+            if let Some((summary, dropped)) = crate::commands::infra_logs::doctor_line(&dir) {
+                let env = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                out.push(check(
+                    "infra_log_forwarding",
+                    if dropped > 0 { DoctorStatus::Warn } else { DoctorStatus::Pass },
+                    format!("`{env}` {summary}"),
+                    format!("Every line is also kept in {}", dir.join("logs").display()),
+                    (dropped > 0).then(|| "Dropped lines did not reach the emulator's log service (it was down or slow); they are still in the workload log files. Check the sandbox with `axiom infra sandbox status`.".into()),
+                ));
+            }
+        }
 
         // Project files.
         out.push(match &project {

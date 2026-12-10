@@ -99,6 +99,10 @@ pbkdf2 = { version = "0.11", default-features = false }
 hmac = "0.12"
 url = "2.5"
 
+[target.'cfg(unix)'.dependencies]
+# IF11 DC11-2: the sandbox log forwarder captures the server's stderr (pipe, dup2).
+libc = "0.2"
+
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.
 libc = "0.2"

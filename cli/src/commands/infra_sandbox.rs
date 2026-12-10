@@ -852,9 +852,11 @@ fn shell_quote(v: &str) -> String {
     }
 }
 
-/// The log files of a sandbox, newest first per provider.
+/// The log files of a sandbox, newest first per provider, then the
+/// workloads' forwarded lines (`workload-<name>.log`, IF11 DC11-2).
 fn log_files(paths: &SandboxPaths) -> Vec<PathBuf> {
-    ["aws", "gcp"].iter().flat_map(|p| [paths.engine_log(p), paths.stdout_log(p)]).filter(|f| f.is_file()).collect()
+    let engines = ["aws", "gcp"].iter().flat_map(|p| [paths.engine_log(p), paths.stdout_log(p)]).filter(|f| f.is_file());
+    engines.chain(super::infra_logfwd::workload_logs(paths)).collect()
 }
 
 fn logs(place: &Place, lines: usize) -> Res {

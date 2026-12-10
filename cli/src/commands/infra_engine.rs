@@ -530,6 +530,13 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 b.driver = Arc::new(infra_local::Routed::new(b.driver, local.clone()));
                 t.providers.insert(prov.id.clone(), b);
             }
+            // IF10 (DC10-16): an emulated environment whose sandbox is the
+            // local Axiom Cloud: the plane's own session; workload and
+            // migration rows on the local engine.
+            ProviderKind::AxiomCloud if penv.mode == PlanMode::Emulated && super::infra_sandbox_axiom::claims(p.root(), plan, env) => {
+                let b = super::infra_sandbox_axiom::binding(p.root(), plan, penv, &prov.id, local.clone())?;
+                t.providers.insert(prov.id.clone(), b);
+            }
             // IF10 (DC10-15): Axiom Cloud with the user's session.
             ProviderKind::AxiomCloud => {
                 let b = super::infra_axiom::binding(p.root(), plan, penv, &prov.id)?;

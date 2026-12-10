@@ -375,6 +375,9 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
         SandboxAction::Status { env } => {
             let (place, _) = Place::find(start, env.as_deref())?;
             refuse_stale(&place.root, &place.env)?;
+            if super::infra_sandbox_axiom::exists(&place.root, &place.env) {
+                return super::infra_sandbox_axiom::status(&place).await;
+            }
             status(&place).await
         }
         SandboxAction::Env { env } => {
@@ -396,6 +399,9 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
         SandboxAction::Down { env } => {
             let (place, _) = Place::find(start, env.as_deref())?;
             refuse_stale(&place.root, &place.env)?;
+            if super::infra_sandbox_axiom::exists(&place.root, &place.env) {
+                return super::infra_sandbox_axiom::down(&place).await;
+            }
             down(&place).await
         }
         SandboxAction::Destroy { env } => {
@@ -629,6 +635,10 @@ async fn gcp_engine(env: &str) -> std::result::Result<Value, Fail> {
 pub(super) async fn up(p: &Project, env: &str) -> Res {
     let penv = p.emulated(env)?;
     refuse_stale(p.root(), env)?;
+    // IF10 (DC10-16): an axiomCloud-only environment's sandbox is the local Axiom Cloud.
+    if super::infra_sandbox_axiom::serves(p.plan()) {
+        return super::infra_sandbox_axiom::up(p, env).await;
+    }
     let plan = p.plan();
     // Classes first: a resource the sandbox cannot realise fails before any
     // engine is installed or started.
@@ -1070,6 +1080,8 @@ async fn down(place: &Place) -> Res {
 
 async fn destroy(place: &Place, project: Option<&Project>) -> Res {
     let env = &place.env;
+    // IF10 (DC10-16): stop and remove the local Axiom Cloud first, if this sandbox is one.
+    super::infra_sandbox_axiom::destroy_plane(place)?;
     // A stale sandbox at the earlier place is stopped and removed too.
     let mut legacy_pids: Vec<i32> = Vec::new();
     let legacy = legacy_paths(&place.root, env);

@@ -45,6 +45,8 @@ infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
 infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
 # IF10 (DC10-15): the axiomCloud driver, bound to the user's session.
 infra-axiomcloud = { path = "../../axiom-infra/crates/infra-axiomcloud" }
+# IF10 (DC10-16): the local Axiom Cloud as the sandbox of axiomCloud-only environments.
+infra-axiomcloud-local = { path = "../../axiom-infra/crates/infra-axiomcloud-local" }
 async-trait = "0.1"
 
 # UI Core

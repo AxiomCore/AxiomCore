@@ -311,6 +311,7 @@ dependencies = [
  "indicatif",
  "infra-aws",
  "infra-axiomcloud",
+ "infra-axiomcloud-local",
  "infra-engine",
  "infra-gcp",
  "infra-model",
@@ -2758,6 +2759,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "infra-axiomcloud-local"
+version = "0.0.1"
+dependencies = [
+ "infra-model",
+ "infra-sandbox",
+ "nix",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tokio",
  "zeroize",
 ]

@@ -281,6 +281,17 @@ async fn c16_4_to_6_adopt_through_the_cli() {
     // the project still compiles (the adoption record holds the blocks).
     std::fs::write(w.root.join("adopt.tf"), &review).unwrap();
     w.team_apply(&[]);
+    // A rollback now would leave both owned by neither side: refused, rows
+    // kept at A3, only Terraform state read (no plan capture).
+    let (o, v) = w.adopt(&["--rollback"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(v["error"]["code"], "AXINFRA_ADOPT_RELEASE_PENDING", "{v}");
+    for id in ["bucket.assets", "queue.jobs"] {
+        assert_eq!(refusal(&v, id).as_deref(), Some("AXINFRA_ADOPT_RELEASE_PENDING"), "{v}");
+        assert!(outcome(&v, id)["refusal"]["message"].as_str().unwrap().contains("no longer in Terraform state"), "{v}");
+        assert_eq!(w.row(id).unwrap()["adoption"]["step"], "A3");
+    }
+    assert!(v["planActions"].is_null(), "{v}");
     let (o, v) = w.adopt(&[]);
     assert!(o.status.success(), "{}", text(&o));
     assert_eq!((to(&v, "bucket.assets"), to(&v, "queue.jobs")), ("A4".into(), "A4".into()), "{v}");
@@ -327,6 +338,8 @@ async fn c16_4_to_6_adopt_through_the_cli() {
 }
 
 /// C16-6 from A2: `--rollback` deletes the read-only rows with no capture.
+/// Then from A3 while Terraform still holds both (ADOPT-FIX): a state
+/// capture is read and the rows are deleted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs OpenTofu and Floci AWS"]
 async fn c16_6_rollback_from_a2() {
@@ -340,6 +353,19 @@ async fn c16_6_rollback_from_a2() {
     assert!(o.status.success(), "{}", text(&o));
     assert!(v["planActions"].is_null(), "no capture for a rollback from A2: {v}");
     assert!(w.row("bucket.assets").is_none());
+    assert_eq!(w.identities().await, before);
+    assert_eq!(w.team_plan_exit(), 0, "Terraform still holds both, zero change");
+
+    // From A3 (review file written, not applied by the team).
+    for want in ["A1", "A2", "A3"] {
+        let (o, v) = w.adopt(&[]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(to(&v, "bucket.assets"), want, "{v}");
+    }
+    let (o, v) = w.adopt(&["--rollback"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!((to(&v, "bucket.assets"), to(&v, "queue.jobs")), ("T".into(), "T".into()), "{v}");
+    assert!(w.row("bucket.assets").is_none() && w.row("queue.jobs").is_none());
     assert_eq!(w.identities().await, before);
     assert_eq!(w.team_plan_exit(), 0, "Terraform still holds both, zero change");
     let _ = std::fs::remove_dir_all(&w.project);

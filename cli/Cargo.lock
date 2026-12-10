@@ -548,6 +548,7 @@ dependencies = [
  "axiom-server-signers",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "chrono-tz",
  "ed25519-dalek",

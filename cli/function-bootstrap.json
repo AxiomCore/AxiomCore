@@ -1,0 +1,9 @@
+{
+  "format": "axiom-function-bootstrap-pin/v1",
+  "runtimeVersion": "0.1.0",
+  "baseUrl": "https://github.com/axiomcore/axiom-runtime/releases/download/axiom-server-host-0.1.0",
+  "artifacts": {
+    "linux-amd64": null,
+    "linux-arm64": null
+  }
+}

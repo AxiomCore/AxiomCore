@@ -1,0 +1,9 @@
+{
+  "name": "axiom-cli-local-workers",
+  "version": "0.0.1",
+  "private": true,
+  "description": "axiom run (IF13 DC13-18): the pinned wrangler for wrangler dev --local on loopback; never deploy, publish or login",
+  "devDependencies": {
+    "wrangler": "4.132.0"
+  }
+}

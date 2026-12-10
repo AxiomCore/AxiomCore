@@ -35,6 +35,8 @@ pub mod infra_link;
 pub mod infra_import;
 pub mod infra_import_grants;
 pub mod infra_local;
+pub mod infra_cloudflare;
+pub mod worker_run;
 pub mod infra_engine;
 pub mod infra_credentials;
 pub mod infra_approve;

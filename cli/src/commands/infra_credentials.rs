@@ -78,6 +78,7 @@ impl LiveEnv {
 const OVERRIDE_PREFIXES: &[&str] = &["AWS_ENDPOINT_URL", "CLOUDSDK_API_ENDPOINT_OVERRIDES_"];
 const OVERRIDE_NAMES: &[&str] = &[
     super::infra_engine::GCP_ENDPOINT_ENV,
+    super::infra_cloudflare::ENDPOINT_ENV,
     "STORAGE_EMULATOR_HOST",
     "PUBSUB_EMULATOR_HOST",
     "FIRESTORE_EMULATOR_HOST",

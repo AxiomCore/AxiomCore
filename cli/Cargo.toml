@@ -45,6 +45,10 @@ infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
 infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
 # IF8 (DC8-7): remote state stores (S3, GCS) with envelope encryption.
 infra-state = { path = "../../axiom-infra/crates/infra-state" }
+# IF13 (DC13-1, design contract §4.5): the cloudflare driver; live binding
+# through the token and account guard, emulated through the local Workers
+# class. Never with `real-cloudflare` (test-only, DC13-19).
+infra-cloudflare = { path = "../../axiom-infra/crates/infra-cloudflare" }
 # The account guard builds its two requests with the signers' `http` types.
 http1 = { package = "http", version = "1.4" }
 

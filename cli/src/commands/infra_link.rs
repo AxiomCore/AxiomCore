@@ -58,6 +58,10 @@ pub enum LinkTarget {
     LocalPostgres,
     /// Hosted on Axiom.
     Hosted,
+    /// A `workload(runtime: worker)` on local workerd (IF13 DC13-12): native
+    /// Cloudflare bindings and `worker-bindings.json`. A worker workload
+    /// links with this class whatever `--target` says.
+    Worker,
 }
 
 impl From<LinkTarget> for TargetClass {
@@ -66,6 +70,7 @@ impl From<LinkTarget> for TargetClass {
             LinkTarget::Development => TargetClass::Development,
             LinkTarget::LocalPostgres => TargetClass::LocalPostgres,
             LinkTarget::Hosted => TargetClass::Hosted,
+            LinkTarget::Worker => TargetClass::Worker,
         }
     }
 }
@@ -372,6 +377,33 @@ pub fn run_workload<'a>(plan: &'a Plan, alias: &'a str) -> WorkloadSelector<'a> 
     }
 }
 
+/// Whether `selector` names a declared `workload(runtime: worker)`.
+pub fn is_worker(plan: &Plan, selector: &WorkloadSelector<'_>) -> bool {
+    use axiom_lib::infrastructure::enums::WorkloadRuntime;
+    matches!(selector, WorkloadSelector::Declared(id) if plan.workloads.iter().any(|w| w.id == *id && w.runtime == WorkloadRuntime::Worker))
+}
+
+/// The target class a workload links with: a worker workload always links
+/// as [`TargetClass::Worker`] (IF13 DC13-12); others keep `requested`.
+pub fn effective_target(plan: &Plan, selector: &WorkloadSelector<'_>, requested: TargetClass) -> TargetClass {
+    if is_worker(plan, selector) {
+        TargetClass::Worker
+    } else {
+        requested
+    }
+}
+
+/// W6 (IF13 §3.1): a worker workload in a live environment is `AIN360`
+/// until hosted certification. Refused before anything else of a live
+/// link, so the message names the target, not a missing approval.
+fn refuse_live_worker(plan: &Plan, environment: &str, workload: &str) -> Result<()> {
+    bail!(
+        "AIN360: Workload \"{workload}\": target {} is unavailable in {environment} (hosted certification pending); link an emulated environment{}",
+        axiom_lib::backend::worker_target(true).id,
+        if plan.environments.iter().any(|e| e.mode == Mode::Emulated) { "" } else { " (this project declares none)" }
+    )
+}
+
 fn workload_dir_name(selector: &WorkloadSelector<'_>) -> String {
     match selector {
         WorkloadSelector::Declared(id) => id.strip_prefix("workload.").unwrap_or(id).to_owned(),
@@ -604,6 +636,10 @@ fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>) -> Result<Linked>
     if let Some(o) = &output.outputs {
         files.push(("outputs.json", o.to_canonical_bytes()?));
     }
+    // IF13 DC13-12, §3.2: beside deployment.json, canonical JCS.
+    if let Some(w) = &output.worker_bindings {
+        files.push((link::worker_bindings::WORKER_BINDINGS_FILE, w.to_canonical_bytes()?));
+    }
     files.push(("link.json", output.record.to_canonical_bytes()?));
     Ok(Linked { dir, output, warnings, files })
 }
@@ -627,7 +663,7 @@ pub fn write_links(links: &[Linked]) -> Result<()> {
     let refs: Vec<(&Path, &Vec<u8>)> = paths.iter().map(|(p, b)| (p.as_path(), *b)).collect();
     infra::write_private_files(&refs)?;
     for l in links {
-        for name in ["delivery.json", "secrets.toml", "outputs.json"] {
+        for name in ["delivery.json", "secrets.toml", "outputs.json", link::worker_bindings::WORKER_BINDINGS_FILE] {
             let path = l.dir.join(name);
             if !l.files.iter().any(|(n, _)| *n == name) && path.is_file() {
                 std::fs::remove_file(&path).with_context(|| format!("Remove stale {}", path.display()))?;
@@ -693,15 +729,26 @@ impl DevSession {
         Ok(Self { import, infra, alias, environment })
     }
 
+    /// Whether `axiom run` serves this backend as a Worker (IF13 DC13-18).
+    pub fn is_worker(&self) -> bool {
+        is_worker(&self.infra.plan, &run_workload(&self.infra.plan, &self.alias))
+    }
+
+    /// The workload directory name (`api` for `workload.api`).
+    pub fn workload_name(&self) -> String {
+        workload_dir_name(&run_workload(&self.infra.plan, &self.alias))
+    }
+
     fn job<'a>(&'a self, backend: &'a BackendBuilt) -> LinkJob<'a> {
+        let workload = run_workload(&self.infra.plan, &self.alias);
         LinkJob {
             infra: &self.infra,
             backend,
             alias: &self.alias,
             environment: &self.environment,
             instance: None,
-            workload: run_workload(&self.infra.plan, &self.alias),
-            target: TargetClass::Development,
+            workload,
+            target: effective_target(&self.infra.plan, &workload, TargetClass::Development),
             plan_mode: false,
         }
     }
@@ -712,7 +759,7 @@ impl DevSession {
     /// `INFRA_` values without outputs (`AIN311`, DC2-6).
     pub fn check(&self, backend: &BackendBuilt) -> Result<()> {
         let linked = link_job(&self.job(backend))?;
-        if let Some(deployment) = &linked.output.deployment {
+        if let Some(deployment) = linked.output.deployment.as_ref().filter(|_| !self.is_worker()) {
             check_providers(deployment)?;
         }
         self.values(&linked).map(drop)
@@ -725,7 +772,9 @@ impl DevSession {
     /// writes them again (they may be stale or absent before).
     pub fn check_link(&self, backend: &BackendBuilt) -> Result<()> {
         let linked = link_job_with(&self.job(backend), None)?;
-        if let Some(deployment) = &linked.output.deployment {
+        // A Worker's native providers are served by workerd, not the
+        // development host (IF13 DC13-18).
+        if let Some(deployment) = linked.output.deployment.as_ref().filter(|_| !self.is_worker()) {
             check_providers(deployment)?;
         }
         Ok(())
@@ -782,6 +831,23 @@ impl DevSession {
             linked.dir.join("deployment.json").display()
         );
         Ok((linked.dir, linked.output.delivery_values))
+    }
+
+    /// The Worker link of `axiom run` (IF13 DC13-18): link with the Worker
+    /// class, write the files (`deployment.json`, `worker-bindings.json`,
+    /// `link.json`), and return the workload directory. The configuration
+    /// values a Worker reads (`env[reference]`) are returned, never set in
+    /// this process: they become `wrangler dev` variables.
+    pub fn link_worker(&self, backend: &BackendBuilt) -> Result<(PathBuf, Vec<(String, String)>)> {
+        let linked = link_job(&self.job(backend))?;
+        if linked.output.deployment.is_none() || linked.output.worker_bindings.is_none() {
+            bail!("AIN311: the Worker link of {} wrote no deployment or worker-bindings.json; apply the environment first (`axiom infra apply --env {}`)", self.alias, self.environment);
+        }
+        let values = self.values(&linked)?;
+        print_diagnostics(&linked.warnings);
+        write_links(std::slice::from_ref(&linked))?;
+        eprintln!("Linked {} for {} (worker {}): {}", self.alias, self.environment, self.workload_name(), linked.dir.display());
+        Ok((linked.dir, values))
     }
 
     /// The files a link would write now, without writing them (for `axiom
@@ -996,6 +1062,14 @@ pub async fn infra_link(
     // A live link (IF8 DC8-1) writes files from the outputs and the approved
     // authority of the last live apply; without them it refuses before the
     // build is written, so the tree is unchanged.
+    if !emulated {
+        let named = workload.map(|w| if w.starts_with("workload.") { w.to_owned() } else { format!("workload.{w}") });
+        for w in infra.plan.workloads.iter().filter(|w| named.as_deref().is_none_or(|n| n == w.id)) {
+            if is_worker(&infra.plan, &WorkloadSelector::Declared(&w.id)) {
+                refuse_live_worker(&infra.plan, &environment, &w.id)?;
+            }
+        }
+    }
     if !emulated && !dry_run {
         require_live_approval(&infra, &environment, instance)?;
     }
@@ -1064,17 +1138,18 @@ pub async fn infra_link(
     }
     let mut links = Vec::new();
     for (alias, declared) in &selected {
+        let selector = match declared {
+            Some(id) => WorkloadSelector::Declared(id),
+            None => WorkloadSelector::ImplicitDev { backend_alias: alias },
+        };
         let job = LinkJob {
             infra: &infra,
             backend: &built[alias],
             alias,
             environment: &environment,
             instance,
-            workload: match declared {
-                Some(id) => WorkloadSelector::Declared(id),
-                None => WorkloadSelector::ImplicitDev { backend_alias: alias },
-            },
-            target: target.into(),
+            workload: selector,
+            target: effective_target(&infra.plan, &selector, target.into()),
             plan_mode: dry_run && !emulated,
         };
         links.push(link_job(&job)?);
@@ -1217,7 +1292,9 @@ pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance
             environment,
             instance,
             workload: WorkloadSelector::Declared(&w.id),
-            target: TargetClass::Development,
+            // A worker workload's records come from the Worker class (W3:
+            // its authority is its binding names, no cloud grant).
+            target: effective_target(&infra.plan, &WorkloadSelector::Declared(&w.id), TargetClass::Development),
             plan_mode: true,
         };
         records.push(link_job(&job)?.output.record);

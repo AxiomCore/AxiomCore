@@ -1390,6 +1390,11 @@ pub async fn run_backend_with(
         }
         // Link errors and missing adapters refuse before the sandbox starts.
         session.check_link(&backend)?;
+        // IF13 DC13-18: a `workload(runtime: worker)` is served by
+        // `wrangler dev --local` from a verified release, not by this host.
+        if session.is_worker() {
+            return super::worker_run::run(session, &backend, &output, &plan_path, host, port).await;
+        }
         // IF4: the emulated environment is brought up and applied, so the
         // link finds its outputs (DC4-10).
         super::run::provision_environment(&session.import.infra_root, &session.environment).await?;

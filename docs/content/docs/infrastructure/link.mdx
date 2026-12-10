@@ -75,11 +75,13 @@ kind = "backend"
 | `memory` | `Size` | `512Mi` | `128Mi` to `32Gi` (`AIN125`). |
 | `instances` | `scale(min:, max:)` | | `min` 0 to 100, `max` 1 to 1000, and `min` at most `max` (`AIN125`). `min: 0` on an `aws` provider is `AIN201`. |
 | `ingress` | `Ingress` | `Ingress.internal` | `none`, `internal` or `public`. |
+| `network` | `Networks.<name>` | the only network, else the managed network | The private network the workload runs in. See [Networks and reachability](/infrastructure/network). |
+| `registry` | `Registries.<name>` | the only registry | Where the workload's image is pushed. See [Registries and image builds](/infrastructure/registry-and-images). |
 | `scheduler` | `Schedulers.<name>` | the only scheduler on the workload's provider | Which scheduler fires the backend's schedules. See [Schedules](/infrastructure/schedules#choose-a-workloads-scheduler). |
 
 `memory`, `instances` and `ingress` are checked but not used yet: nothing is
-provisioned for a workload. Other arguments (`labels`, `name`, `network`, `on`,
-`options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention`) are
+provisioned for a workload. Other arguments (`labels`, `name`, `on`,
+`options`, `removal`, `renamedFrom`, `runAs`, `logRetention`) are
 `AIN112`, and so is a `workload` inside a composite-kind body. Two workloads
 with one name are `AIN114`. A workload is never part of the public contract.
 

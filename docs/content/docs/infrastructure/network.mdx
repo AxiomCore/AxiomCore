@@ -1,0 +1,285 @@
+---
+title: Networks and reachability
+description: Place workloads and databases in a private network, see which paths the bindings open in the plan's reachability section, and know which changes count as public exposure, on AWS and Google Cloud.
+pageType: reference
+---
+
+Every workload, database and cache on `aws` or `gcp` runs inside a private
+network. You do not have to declare one: each environment gets a **managed
+network** with safe defaults. Declare a `network` when you need your own
+address space, no Internet egress, or an existing network that another team
+owns.
+
+Nothing inside the network can reach anything else until a binding says so.
+The link step turns every `bind` into a **reachability edge** (workload to
+database, workload to cache, ingress to workload, Internet to ingress), and
+the engine opens exactly those paths and nothing more. `axiom infra plan`
+prints them in its reachability section, so you can review what a change
+opens before you apply it.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Networks and reachability are Experimental and are not in any released Axiom
+CLI yet. They have been verified on local cloud emulators only, never on a
+real AWS or Google Cloud account. The emulators store network rules but do
+not enforce them, so no run has yet shown that a blocked path is really
+blocked. See [What has been verified](#what-has-been-verified).
+</StatusNote>
+
+## Declare a network
+
+```acore title="Acore excerpt: infra/main.acore"
+provider cloud(kind: ProviderKind.aws, default: true)
+
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+network main(
+  addressSpace: "10.20.0.0/16",
+  options: Aws.Vpc.Network(zones: 2, interfaceEndpoints: ["sqs"]),
+)
+
+workload api(
+  backend: "backend",
+  runtime: WorkloadRuntime.container,
+  network: Networks.main,
+) {
+  bind(resource: "db", to: SqlDatabases.main)
+}
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+environment staging(mode: EnvironmentMode.live) {
+  override network Networks.main(options: Aws.Vpc.Network(nat: AwsNat.single))
+}
+```
+
+`api` runs in `main`, and its `db` binding opens one path: from `api` to the
+database on the database port. No other workload can reach the database.
+
+### `network`
+
+Registers `Networks`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `addressSpace` | `String` | `"10.0.0.0/16"` | no | An IPv4 CIDR from `/16` to `/22` with no host bits set (`AIN125`). Every subnet is carved from it. |
+| `egress` | `Bool` | `true` | yes | `false`: no route to the Internet. |
+| `options` | `Aws.Vpc.Network` or `Gcp.Vpc.Network` | none | yes | Provider settings, below. |
+| `labels` | map of strings | `{}` | as for resources | AWS tags. Google Cloud networks and firewall rules take no labels, so a `gcp` network with `labels` is refused when it is applied. |
+
+`workload(network: Networks.<name>)` places a workload in a network. When a
+project declares exactly one `network`, every workload, database and cache on
+that provider uses it, and `network:` can be left out.
+
+### Provider options
+
+| Constructor | Argument | Default | Meaning |
+| --- | --- | --- | --- |
+| `Aws.Vpc.Network` | `zones` | `2` | Availability zones, `2` or `3`. Load balancers and database subnet groups need at least two. |
+| | `nat` | by environment, see below | `AwsNat.single`, `AwsNat.regional` or `AwsNat.none`. |
+| | `interfaceEndpoints` | `[]` | Extra private endpoints to AWS APIs, such as `"sqs"`. |
+| `Gcp.Vpc.Network` | `egressRoute` | `GcpEgress.privateRangesOnly` | `privateRangesOnly`: only private-range traffic enters the network; Internet traffic leaves Cloud Run directly. `allTraffic`: all egress goes through the network. |
+| | `cloudNat` | `false` | A Cloud Router and Cloud NAT. Plans the warning `AIN291`, because Cloud NAT can delay cold starts by 30 s or more. Not provisioned yet: `true` is refused when the network is applied. |
+
+The default `nat` on AWS depends on the environment:
+
+| Environment | Default `nat` |
+| --- | --- |
+| live, not protected | `single`: one NAT gateway in the first zone. |
+| live, `protected: true` | `regional`: a regional NAT gateway that spans the zones. |
+| any, with `egress: false` | `none`, with private endpoints for the AWS services the workloads use. |
+
+`nat: AwsNat.none` with `egress: true` gives tasks public addresses. It is
+allowed, but the plan treats it as [public exposure](#public-exposure).
+
+Using `Aws.Vpc.Network` or `Gcp.Vpc.Network` on an `external network`, or the
+subnet constructors below on a managed one, is `AIN283`.
+
+## The managed network
+
+When a project declares no `network`, each environment gets one network per
+`aws` or `gcp` provider that holds a container workload, a database or a cache.
+It appears in the plan as `network.$managed` and uses the defaults above.
+Environments with only buckets, queues or other API services get no network.
+
+On AWS, the managed network has:
+
+- a VPC with DNS support, split into public, private and data subnets in each
+  zone;
+- route tables: public subnets to an Internet gateway, private subnets to the
+  NAT gateway, data subnets with no route out;
+- gateway endpoints for S3 and DynamoDB, which carry no hourly charge;
+- one security group per workload, per ingress and per database, holding only
+  the rules the reachability edges need. The VPC's default security group is
+  emptied so nothing can use it by accident.
+
+On Google Cloud, the managed network has:
+
+- a custom-mode VPC network and one subnet in the environment's region, with
+  Private Google Access on;
+- a Private Service Access range and connection, only while a `sqlDatabase`
+  is in the network;
+- firewall rules scoped by network tag (`wl-<workload>`), plus a low-priority
+  rule that denies all other egress to the network's internal ranges.
+
+A default Google Cloud network has no fixed monthly cost. A default AWS
+network pays for its NAT gateway.
+
+## Use an existing network
+
+`external network` reads a network another team manages. Axiom never changes
+it, and still creates its own security groups or firewall rules inside it.
+Name the subnets to use:
+
+```acore title="Acore excerpt: infra/main.acore"
+parameter vpc(type: String)
+
+external network shared(
+  id: Parameters.vpc,
+  options: Aws.Vpc.Subnets(
+    public: ["subnet-0a1", "subnet-0b1"],
+    private: ["subnet-0a2", "subnet-0b2"],
+    data: ["subnet-0a3", "subnet-0b3"],
+  ),
+)
+
+workload api(backend: "backend", runtime: WorkloadRuntime.container, network: Networks.shared)
+```
+
+| Constructor | Arguments | Notes |
+| --- | --- | --- |
+| `Aws.Vpc.Subnets` | `public`, `private`, `data` | Subnet ids for each tier. Read and checked, never modified. |
+| `Gcp.Vpc.Subnet` | `subnet`, `serviceRange` | The subnet for Cloud Run's Direct VPC egress, and the Private Service Access range. A `sqlDatabase` in an external Google Cloud network without `serviceRange` is `AIN288`. |
+
+An external network without its subnet constructor is `AIN283`.
+
+## Reachability edges
+
+The link step derives the edges from the plan and the backend's bindings:
+
+| Declared | Edge | Port on AWS | Port on Google Cloud |
+| --- | --- | --- | --- |
+| A workload binds a `sqlDatabase` | workload to database | tcp/5432 | tcp/3307 |
+| A workload binds a `cache` | workload to cache | tcp/6379 | tcp/6379 and 11000 to 13047 |
+| An `ingress` routes to a workload | ingress to workload | tcp/8080 | none: Cloud Run is reached through the load balancer, not the network |
+| Any `ingress` | Internet to ingress | tcp/80 and 443 | tcp/80 and 443 |
+
+Buckets, queues, topics, secrets and other API services are reached through
+the provider's API with the workload's [identity](/infrastructure/link), not
+through the network, so they add no edge. A workload with no edge is still
+listed as a node: it gets a security group (AWS) or network tag (Google Cloud)
+that only allows HTTPS egress.
+
+A binding to an `external` resource is an edge Axiom cannot manage. The link
+step warns with `AIN289` and checks the path after rollout instead.
+
+On AWS, rules reference security groups, never address ranges. On Google
+Cloud, firewall rules are egress rules from the workload's network tag to the
+database's Private Service Access range. A database rule opens the port to the
+whole range; access to one instance is then controlled by its IAM login.
+
+### How a change is applied
+
+Edges are applied in two passes, so a path is never closed while something
+still uses it:
+
+1. **Widen**: before any workload, ingress or database is created or updated,
+   the network gets the union of the old and new edges.
+2. **Narrow**: after the creates and updates, and before any delete, it is
+   cut to the new edges.
+
+## The plan's reachability section
+
+`axiom infra plan` prints a reachability section after the resource changes
+whenever the environment has a network:
+
+```text title="Output (excerpt): axiom infra plan --env sandbox"
+Reachability changes for `sandbox`:
+  + web (ingress) -> api                 tcp/8080           rule workload.api <- ingress.web
+  + internet -> web (ingress)            tcp/80,443         rule ingress.web <- 0.0.0.0/0, ::/0  EXPOSURE  needs --allow-exposure
+  + api -> main (sqlDatabase)            tcp/5432           rule sqlDatabase.main <- workload.api
+  + reports -> main (sqlDatabase)        tcp/5432           rule sqlDatabase.main <- workload.reports
+Reachability for sandbox: 0 edge(s) unchanged, 4 change(s)
+Not reachable from anywhere: sqlDatabase.main (no public address)
+```
+
+Each line is one path that opens (`+`) or closes (`-`), with its protocol and
+ports and the provider rule that realises it. A line marked `EXPOSURE` makes
+something public; see below. The last lines count the unchanged edges, list
+the resources that nothing outside the network can reach, and list edges to
+external resources that are required but not managed.
+
+With `--json`, the change set has a `reachability` array. Each entry holds
+`change` (`add` or `remove`), `from` and `to` (`{kind, id}`), `protocol`,
+`ports` (`[{from, to}]`), `layers` (the network rule, and the identity grant
+when one is involved) and `risk` (`exposure` when it applies). The array is
+part of the change set's hash, so an approved change set cannot open a path
+that was not shown.
+
+## Public exposure
+
+These changes are public exposure. Each one carries the risk class `exposure`
+and needs `--allow-exposure` on a live environment. In an emulated environment
+`apply` approves it automatically unless you pass `--strict-flags`. See
+[Risks and approval](/infrastructure/plan-and-apply#risks-and-approval).
+
+| Change | Why it is public |
+| --- | --- |
+| Creating an `ingress` | A public HTTPS entry. |
+| Adding a route to a workload that no public ingress routed before | A new workload becomes reachable. |
+| `workload(ingress: Ingress.public)` | The workload gets its own public address. Classified now; realised once workloads are deployed. |
+| `bucket(access: BucketAccess.publicRead)` | Objects readable by anyone. |
+| An option that gives a database or cache a public address | Always exposure. |
+| `Aws.Vpc.Network(nat: AwsNat.none)` with `egress: true` | Tasks get public addresses. |
+| Any rule open to `0.0.0.0/0`, `::/0` or another public range, other than the ingress listener | Catch-all. |
+
+Adding a `hostname` or `certificate` to an existing ingress, reordering routes
+among workloads that are already public, and every narrowing are not
+exposure.
+
+## Diagnostics
+
+| Code | When |
+| --- | --- |
+| `AIN125` | `addressSpace` is not an IPv4 CIDR from `/16` to `/22` without host bits. |
+| `AIN283` | A network option constructor does not fit the network: a subnet constructor on a managed network, a network constructor on an external one, or an external network without its subnets. |
+| `AIN287` | A workload with outbound bindings is in a network with `egress: false`. Registered; not raised yet. |
+| `AIN288` | A Google Cloud `sqlDatabase` in an external network without `serviceRange`. |
+| `AIN289` | Warning: an edge to an external resource is required but not managed. |
+| `AIN290` | Warning: a workload with outbound bindings is in an external subnet with no default route. Registered; not raised yet. |
+| `AIN291` | Warning: `Gcp.Vpc.Network(cloudNat: true)` can delay cold starts. |
+
+Full messages are in [Error codes](/reference/error-codes#networks-ingress-domains-and-registries).
+
+## In the sandbox
+
+An emulated environment derives the same network and the same edges, so the
+sandbox plan shows the reachability section you will see for a live
+environment. On `aws` the network is created in the AWS emulator's VPC API.
+Its rules are stored but not enforced: a workload in the sandbox can reach
+anything on your machine. The fidelity report says so. See
+[Networks, ingress and domains in the sandbox](/infrastructure/sandbox#networks-ingress-and-domains).
+
+## What has been verified
+
+Verified on emulators only:
+
+- creating, re-applying with no change and destroying a managed network on
+  AWS and Google Cloud emulators, with no drift after apply;
+- a database security group that admits its bound workload only, an unbound
+  worker with HTTPS egress only, and an ingress removal that revokes and
+  deletes its group;
+- on Google Cloud, exactly two rules for a workload with one database and none
+  open to `0.0.0.0/0`, the Private Service Access range removed with the last
+  database, and a rule deleted out of band repaired on the next apply;
+- the plan's reachability section and its JSON, through the CLI.
+
+Not verified: that the rules block traffic on a real cloud, NAT gateway
+behaviour, and the brief window without a route while an AWS NAT gateway is
+reshaped.
+
+## Related
+
+- [Ingress, hostnames and certificates](/infrastructure/ingress-and-domains)
+- [Registries and image builds](/infrastructure/registry-and-images)
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Link and run](/infrastructure/link)

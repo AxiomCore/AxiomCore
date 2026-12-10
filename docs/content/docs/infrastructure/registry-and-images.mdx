@@ -1,0 +1,184 @@
+---
+title: Registries and image builds
+description: Declare a registry for your container images, learn how Axiom builds each workload's image in the cloud and when it rebuilds, and package a container context on the axiom-server-host base image.
+pageType: reference
+---
+
+A container workload runs an image. Axiom builds that image for you, in the
+cloud, from the context `axiom server package` writes, and pushes it to a
+`registry` you declare. The build is a row in the plan, `image.<workload>`,
+keyed by a hash of the context: the same context is never built twice.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Registries and image builds are Experimental and are not in any released Axiom
+CLI yet. They have been verified on local cloud emulators and test fakes only,
+never on a real AWS or Google Cloud account. No image has been built by a real
+cloud build service: the build services were replaced by fakes that check the
+request and return a digest. No `axiom-server-host` base image is published
+yet, so a build compiles the server from source (see
+[Base images](#base-images)).
+</StatusNote>
+
+## Declare a registry
+
+```acore title="Acore excerpt: infra/main.acore"
+registry images(keep: 10)
+
+workload api(
+  backend: "backend",
+  runtime: WorkloadRuntime.container,
+  registry: Registries.images,
+)
+
+environment staging(mode: EnvironmentMode.live) {
+  override registry Registries.images(keep: 3)
+}
+
+output imagesUrl(value: Registries.images.url)
+```
+
+### `registry`
+
+Registers `Registries`. Exports `id` and `url`. The default removal is
+`retain`, because images are build artefacts.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `keep` | `Int32` | `20` | yes | Images kept, 1 to 1000: per workload on AWS, per repository on Google Cloud. Below 2 in an environment with workloads is `AIN286`, because a rollback needs the previous image. |
+| `labels` | map of strings | `{}` | as for resources | |
+
+`workload(registry: Registries.<name>)` names the registry a workload's image
+goes to. With one registry in the project it can be left out. With several,
+every container workload must name one.
+
+A container workload in a live environment with no registry at all is refused
+at plan time with `AXINFRA_REGISTRY_REQUIRED`: there is no managed default
+registry. Declare one.
+
+### On AWS
+
+- One ECR repository per workload, named `ax-<hash>-<env>/<workload>`. Tags
+  are immutable, except tags that start with `axiom-`, which Axiom moves.
+- A lifecycle rule that keeps `keep` images per workload. Before writing it,
+  Axiom previews it and refuses a rule that would expire the current or
+  previous image.
+- A private context bucket whose objects expire after 7 days.
+- A CodeBuild project on the smallest standard compute type, with a service
+  role that can push to the repositories, read the context and write logs.
+
+### On Google Cloud
+
+- One Artifact Registry Docker repository per environment, with cleanup
+  policies that keep the `keep` most recent images and the current and
+  previous ones.
+- A private context bucket whose objects expire after 7 days.
+- A build service account allowed to write images, read the context and
+  write logs.
+- Cloud Build on the standard builder. Axiom never asks for a larger machine:
+  a build request with a machine type is refused with
+  `AXINFRA_GCP_BUILD_MACHINE_TYPE`.
+
+## Image builds
+
+Each container workload in a live environment gets a derived row
+`image.<workload>`. You never declare it.
+
+| Attribute | Meaning |
+| --- | --- |
+| `contextSha256` | Hash of the packaged context. The same hash means no build. |
+| `digest` | The pushed image's digest, read back from the registry. |
+| `builtAt` | When the build finished. |
+| `basePinned` | Whether the build started from a published base image. |
+
+On `apply`:
+
+1. Axiom uploads the context to the context bucket, unless an object with the
+   same hash is there.
+2. It starts the build, and the row stays in progress while the build runs.
+   Re-running `apply` during a build resumes it instead of starting another.
+3. It reads the digest back from the registry.
+
+A new context hash is a new build, shown in the plan as a replace of the image
+row; old images leave only through the registry's `keep` rule. A build that
+fails because of its input (a failing build step) is `AXINFRA_BUILD_FAILED`
+and is not retried, since the same context fails the same way. A build the
+service aborted or timed out is retried.
+
+## Base images
+
+A context built on the published `axiom-server-host` base image contains your
+backend's input only: no Rust build stage and no source. Builds are short.
+
+No base image is published yet. Until one is, a build falls back to compiling
+the server from source on the standard builder, with a longer time limit, and
+the plan warns:
+
+```text title="Output (excerpt): axiom infra plan"
+Warning: image.api (aws): no published axiom-server-host base exists for runtime 0.1.0 (container-arm64): the image build compiles the server from source on the standard builder and may take up to 120 minutes
+```
+
+A protected environment never compiles from source: the plan is refused with
+`AXINFRA_BUILD_UNAVAILABLE` until a CLI release pins a published base.
+
+### `axiom server package --base`
+
+`--base` writes a container context that builds on the base image:
+
+```bash title="Terminal"
+axiom server package backend.axiom backend.server.json --deployment deployment.json --target container-arm64 --base auto --runtime-source ../axiom-runtime --output context
+```
+
+| `--base` value | Result |
+| --- | --- |
+| `auto` | The base this CLI's runtime image manifest pins. With none published, the full-compile context instead, with a warning on stderr; that needs `--runtime-source`, else `AXPACKAGE_BASE_UNPUBLISHED`. |
+| `<registry>/<repository>@sha256:<digest>` | That base. Where the CLI pins a base, it must be a mirror with the same digest (`AXPACKAGE_BASE_MISMATCH`). Tags are refused (`AXPACKAGE_BUILDER_REFERENCE`). |
+
+`--base` is for `container-amd64` and `container-arm64` only
+(`AXPACKAGE_CONTAINER_ONLY`) and cannot be combined with `--builder-image` or
+`--output-input`. A published base needs no `--runtime-source`
+(`AXPACKAGE_BASE_SOURCE`). The JSON result has `buildPath`: `publishedBase`
+(with `base.image` and `base.pinnedBy`) or `fullCompile` (with `warning`). See
+[axiom server package](/tooling/cli-server#axiom-server-package).
+
+## In the sandbox
+
+An emulated environment builds no image. The backend runs as a local process,
+so a `registry` is not needed there and no `image.<workload>` row is derived.
+Both show as `substituted` (`notNeeded`) in the
+[sandbox classes](/infrastructure/sandbox#networks-ingress-and-domains).
+
+## Diagnostics
+
+| Code | When |
+| --- | --- |
+| `AIN286` | `keep` below 2 in an environment with workloads. |
+| `AXINFRA_REGISTRY_REQUIRED` | A container workload in a live environment has no registry. |
+| `AXINFRA_BUILD_UNAVAILABLE` | No published base image, and the environment is protected. |
+| `AXINFRA_BUILD_FAILED` | The image build failed. |
+| `AXINFRA_GCP_BUILD_MACHINE_TYPE` | A Cloud Build request named a machine type. |
+| `AXINFRA_GCP_REGISTRY_MISSING` | An image build ran before its registry's repository existed. |
+
+Full messages are in [Error codes](/reference/error-codes#networks-ingress-domains-and-registries).
+
+## What has been verified
+
+Verified on emulators only:
+
+- creating the registry on both clouds, with the tag exclusion, the lifecycle
+  preview that refuses to expire the current or previous image, and the
+  context bucket;
+- the image row: the same hash builds nothing, a new hash builds once and
+  records the digest, a failing build is not retried, an aborted one is;
+- fallback to the full compile with its warning, and the refusal in a
+  protected environment;
+- `axiom server package --base` contexts, checked against golden files.
+
+Not verified: a real image build or push, build times, and the base image,
+which is not published.
+
+## Related
+
+- [Networks and reachability](/infrastructure/network)
+- [Ingress, hostnames and certificates](/infrastructure/ingress-and-domains)
+- [Server CLI](/tooling/cli-server)
+- [Plan and apply](/infrastructure/plan-and-apply)

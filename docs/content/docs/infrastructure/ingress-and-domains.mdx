@@ -1,0 +1,290 @@
+---
+title: Ingress, hostnames and certificates
+description: Put workloads behind a public HTTPS load balancer with ingress, give it names with hostname, and let certificate issue and wait for its DNS validation, with apply --wait and axiom infra dns.
+pageType: reference
+---
+
+An `ingress` is the public HTTPS entry to your workloads: a load balancer that
+sends each request path to a workload. A `hostname` is a DNS record that
+points a name at it, and a `certificate` is the TLS certificate for those
+names. Axiom writes DNS records only into zones it can see and only records
+it owns. A certificate that is still waiting for DNS validation does not fail
+the apply: everything that does not depend on it is applied, and the rest
+waits.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Ingress, hostnames and certificates are Experimental and are not in any
+released Axiom CLI yet. They have been verified on local cloud emulators and
+test fakes only, never on a real AWS or Google Cloud account. Request routing,
+TLS and real certificate issuance have not been checked. This CLI plans and
+applies emulated environments only; the waiting and DNS behaviour below is
+what a live apply does, and it has been verified with the engine against the
+emulators. See [What has been verified](#what-has-been-verified).
+</StatusNote>
+
+## Declare an ingress
+
+```acore title="Acore excerpt: infra/main.acore"
+provider cloud(kind: ProviderKind.aws, default: true)
+
+hostname api(fqdn: "api.shop.example", zone: "shop.example")
+hostname www(fqdn: "www.shop.example", zone: "shop.example")
+certificate edge(hostnames: [Hostnames.api, Hostnames.www])
+
+ingress edge(
+  routes: [
+    route(path: "/api/*", to: Workloads.api),
+    route(path: "/", to: Workloads.web),
+  ],
+  hostnames: [Hostnames.api, Hostnames.www],
+  certificate: Certificates.edge,
+)
+
+workload api(backend: "backend", runtime: WorkloadRuntime.container)
+workload web(backend: "site", runtime: WorkloadRuntime.container)
+
+output apiUrl(value: Ingresses.edge.url)
+```
+
+Requests to `/api/...` go to `api`; everything else goes to `web`. Both names
+point at the load balancer, and one certificate covers both.
+
+### `ingress`
+
+Registers `Ingresses`.
+
+| Argument | Type | Default | Per environment | Notes |
+| --- | --- | --- | --- | --- |
+| `routes` | list of `route(path:, to:)` | required | no | First match wins. `path` starts with `/` and holds no spaces (`AIN125`); a duplicate path is `AIN114`; `to` names a workload (`AIN140`, `AIN141`). |
+| `hostnames` | list of `Hostnames.<name>` | required | no | An ingress without hostnames is `AIN371`. |
+| `certificate` | `Certificates.<name>` | required in practice | no | Must cover every hostname (`AIN285`). The load balancer is refused at apply without one. |
+| `labels` | map of strings | `{}` | as for resources | |
+
+Exports `url` (`https://` and the first hostname) and `address` (the load
+balancer's address).
+
+Rules:
+
+- A routed workload must not also be `ingress: Ingress.public` (`AIN280`).
+- All routed workloads use one runtime; mixing runtimes is `AIN371`. Use one
+  ingress per runtime.
+- The ingress and its workloads, hostnames and certificate are on one
+  provider kind (`AIN202`).
+- A request that matches no route gets `404`. Plain HTTP on port 80 is
+  redirected to HTTPS with `301`.
+
+### On AWS
+
+An Application Load Balancer in the network's public subnets:
+
+- two target groups per routed workload (slots `a` and `b`, IP targets on
+  port 8080). All traffic goes to slot `a`; the second slot is for rollouts.
+- health checks `GET /_axiom/ready`, expecting `200`, every 10 s with a 5 s
+  timeout; healthy after 2 passes, unhealthy after 3 failures; 15 s
+  deregistration delay;
+- a listener on 443 with the certificate and the TLS 1.3 security policy, and
+  one rule per route in route order; a listener on 80 that redirects to 443.
+
+Route paths become ALB path patterns: `/` matches `/*`, `/api` matches `/api`
+and `/api/*`, `/api/` matches `/api/*`, and `*` and `?` are kept as written.
+
+### On Google Cloud
+
+A global external Application Load Balancer: a reserved global address, one
+serverless network endpoint group and backend service per routed workload, a
+URL map built from `routes`, an HTTPS proxy with the certificate's certificate
+map, and an HTTP proxy whose URL map redirects to HTTPS.
+
+On Google Cloud a route path is a prefix, such as `/api/*` or `/`; other
+patterns are refused when the ingress is applied.
+
+## Hostnames
+
+```acore title="Acore excerpt: infra/main.acore"
+hostname api(fqdn: "api.shop.example", zone: "shop.example")
+```
+
+Registers `Hostnames`.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `fqdn` | `String` | required | A lower-case DNS name with no trailing dot (`AIN125`). Must equal or sit under `zone` (`AIN284`). |
+| `zone` | `String` | required | The DNS zone the record lives in. |
+
+`labels` on a hostname is `AIN201`: DNS records carry no labels. `Hostnames.api.fqdn` is a plain
+`String` you can use anywhere a value is expected.
+
+A hostname used by an ingress becomes an alias record (AWS) or `A` record
+(Google Cloud) that points at the load balancer.
+
+### Ownership and foreign records
+
+Axiom never creates or deletes a DNS zone. It looks for a zone it can see
+(Route 53 on AWS, Cloud DNS on Google Cloud) that holds the name, and writes
+the record together with a TXT record `_axiom-owner.<fqdn>` that marks it as
+owned by this project and environment.
+
+If a record already exists for the name without that marker, or with another
+environment's marker, `apply` refuses with `AXINFRA_CHANGE_FOREIGN_RECORD`
+before it writes anything. Remove the existing record at your DNS host, or
+choose another name.
+
+### Manual DNS mode
+
+When no visible zone holds the name, for example because your DNS is hosted
+elsewhere, Axiom writes nothing. It reports the records you must publish and
+checks that they resolve before it treats them as done. `axiom infra dns`
+lists them:
+
+```text title="Output (excerpt): axiom infra dns for an environment with manual records"
+DNS records for `staging` (2 to publish at your DNS host):
+  publish  _a.shop.example. CNAME _x.acm-validations.aws. pending    certificate.edge  (certificateValidation)
+  publish  www.shop.example. A 203.0.113.7              pending    hostname.www  (hostname)
+  written  api.shop.example. A 203.0.113.8              unknown    hostname.api  (hostname)
+```
+
+`publish` rows are yours to create; `written` rows are in a zone Axiom wrote
+to. The status is `resolved` or `pending` for a hostname, and the
+certificate's validation status (`pending`, `issued` or `failed`) for a
+validation record. On Google Cloud, a hostname waiting in manual mode reports
+`AXINFRA_DNS_MANUAL` with the record and the resolver it checks.
+
+## `axiom infra dns`
+
+Prints every DNS record an environment needs: hostname records and
+certificate validation records, from the state the last apply wrote. It reads
+local files only, with no credentials and no cloud calls.
+
+| Option | Meaning |
+| --- | --- |
+| `--env <NAME>` | The environment. Default: the single emulated environment. Like `plan`, this CLI refuses a live environment with `AIN112`. |
+| `--json` | Print `{environment, records, manual}`; each record is `{resource, purpose, record, mode, status}`, with `purpose` `hostname` or `certificateValidation` and `mode` `manual` or `zone`. |
+
+An environment with no DNS records says so, and one that was never applied
+asks you to apply it first. In the sandbox,
+hostnames resolve to `127.0.0.1` and no record is written, so the list is
+empty. Records to publish appear once live environments can be applied.
+
+## Certificates
+
+```acore title="Acore excerpt: infra/main.acore"
+certificate edge(hostnames: [Hostnames.api, Hostnames.www])
+```
+
+Registers `Certificates`. `hostnames` is required and decides what the
+certificate covers: a name is covered when it is in the list, or one label
+under a `*.` name in the list. ACM issues it on AWS (in the load balancer's
+region) and Certificate Manager on Google Cloud, both with DNS validation.
+Axiom writes the validation records itself when the zone is visible, and
+lists them in manual mode otherwise.
+
+Changing `hostnames` reissues the certificate: the new one is created and
+validated first, then swapped onto the load balancer, and only then is the old
+one deleted.
+
+### Waiting for validation
+
+A new certificate is not usable until its DNS validation completes, which can
+take minutes or, with manual DNS, as long as you take to publish the records.
+`apply` does not fail while it waits:
+
+1. The certificate's row is recorded as awaiting validation, with its records.
+2. Rows that need the certificate, such as the HTTPS listener and the alias
+   records, are marked blocked and not called.
+3. Every other row is applied.
+4. `apply` exits with status 0 and a waiting summary.
+
+```text title="Output (excerpt): axiom infra apply"
+  → certificate.edge waiting (certificate awaiting DNS validation; records: _a.shop.example. CNAME _x.acm-validations.aws.)
+  → ingress.edge blocked (waiting for certificate.edge)
+  → bucket.uploads applied
+Waiting: 1 row(s) are not finished yet (certificate.edge); every other row was applied. Run `axiom infra apply --wait` to finish them; `axiom infra dns` lists records to publish.
+```
+
+| Outcome | Meaning |
+| --- | --- |
+| `waiting (certificate awaiting DNS validation; records: ...)` | The certificate is issued once the records resolve. |
+| `waiting (still in progress: ...)` | A provider operation is still running past its time budget. |
+| `blocked (waiting for <rows>)` | The row depends on a waiting row and was not called. |
+
+With `--json`, the result has `status: "waiting"` and a `waiting` list, and
+each result's `outcome` is `waiting` or `blocked` with `awaitingValidation`
+and `records`, or `blockedBy`.
+
+Run `axiom infra apply` again later, or pass `--wait`:
+
+```bash title="Terminal: infra/"
+axiom infra apply --env sandbox --wait
+```
+
+`--wait` keeps polling the waiting rows until they finish, then applies the
+rows blocked on them in order. It gives up after 72 hours on AWS and 24 hours
+on Google Cloud; the rows are then left waiting, not failed, and a later
+`apply` resumes them. A crash while waiting also resumes on the next `apply`.
+
+While a row is waiting, `axiom infra drift` exits with status 3, as for an
+interrupted apply. If validation fails for good, for example because a CAA
+record forbids the issuer, the certificate fails with
+`AXINFRA_CERTIFICATE_FAILED` and its dependents are skipped.
+
+## In the sandbox
+
+On `aws`, an emulated environment does not call the load balancer, DNS or
+certificate APIs. `axiom run` starts a local stand-in for each ingress on
+`127.0.0.1` only:
+
+```text title="Output (excerpt): axiom run main.acore"
+Ingress ingress.edge (local stand-in for the AWS load balancer): http://127.0.0.1:52144
+```
+
+The stand-in routes by the same rules in the same order, answers `404` when
+nothing matches, redirects its HTTP port with `301`, sends routed traffic to
+the local backend, and runs the same `/_axiom/ready` health checks (a stopped
+backend gives `502`). It does not do TLS, weighted traffic, security groups or
+host-header matching. Hostnames resolve to `127.0.0.1`, and certificates are
+issued at once, so nothing waits. The listener ports are recorded in the
+sandbox's `ingress.json` and reused after a restart. See
+[Networks, ingress and domains in the sandbox](/infrastructure/sandbox#networks-ingress-and-domains).
+
+## Diagnostics
+
+| Code | When |
+| --- | --- |
+| `AIN280` | A routed workload is also `ingress: Ingress.public`. |
+| `AIN284` | A hostname is not equal to or under its zone. |
+| `AIN285` | The certificate does not cover an ingress hostname. |
+| `AIN371` | An ingress has no hostname, or routes to workloads of more than one runtime. |
+| `AXINFRA_CHANGE_FOREIGN_RECORD` | A record for the name exists and Axiom does not own it. |
+| `AXINFRA_CERTIFICATE_FAILED` | Certificate validation failed for good. |
+| `AXINFRA_DNS_MANUAL` | Google Cloud: no visible zone holds the name; publish the record shown. |
+
+Full messages are in [Error codes](/reference/error-codes#networks-ingress-domains-and-registries).
+
+## What has been verified
+
+Verified on emulators only:
+
+- on AWS: the load balancer, target groups, listeners and rules created,
+  re-applied with no change and destroyed; traffic weights changed with one
+  rule update each; a dropped route removed;
+- on Google Cloud: the full load balancer chain created, routes reordered,
+  hostname, certificate and service changes applied in place, a change made
+  out of band repaired, and ordered deletes;
+- DNS: a foreign record refused with no write, other environments' records
+  refused, re-apply with no writes, destroy that leaves foreign records alone,
+  and manual mode pending until a test resolver answers;
+- certificates: a first apply that waits, blocked dependents, independent rows
+  applied, `drift` exit 3, `apply --wait` finishing the work, and a validation
+  failure;
+- the sandbox stand-in: routes, `404`, the `301` redirect, health checks and
+  `502` for a stopped backend, listening on `127.0.0.1` only.
+
+Not verified: real routing and TLS, certificate issuance times and the 72-hour
+limit, the health-check threshold on a real load balancer, and public DNS.
+
+## Related
+
+- [Networks and reachability](/infrastructure/network)
+- [Registries and image builds](/infrastructure/registry-and-images)
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Sandbox](/infrastructure/sandbox)

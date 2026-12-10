@@ -50,10 +50,10 @@ use std::path::{Path, PathBuf};
 pub const STAND_IN_KINDS: &[ResourceKind] = &[ResourceKind::Site, ResourceKind::Identity];
 /// The local issuer's stand-in id.
 pub const LOCAL_ISSUER: &str = "localIssuer";
-/// Its fidelity note (contract §3.5).
-pub const ISSUER_NOTE: &str = "Tokens are issued by a local issuer, not Identity Platform; sign-in methods were not exercised.";
-/// The workload fidelity note (contract §3.5).
-pub const WORKLOAD_NOTE: &str = "Rollout was not exercised in the sandbox; the backend runs as one local process.";
+/// Its fidelity note (contract §3.5; the fidelity report's own, SBX10).
+pub const ISSUER_NOTE: &str = infra_sandbox::fidelity::IDENTITY_GCP_NOTE;
+/// The workload fidelity note (contract §3.5; the fidelity report's own, SBX10).
+pub const WORKLOAD_NOTE: &str = infra_sandbox::fidelity::WORKLOAD_NOTE;
 /// The migration failure code.
 pub const MIGRATION_FAILED: &str = "AXINFRA_MIGRATION_FAILED";
 

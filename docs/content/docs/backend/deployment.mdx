@@ -30,7 +30,7 @@ validation and inspection all use the same assessment.
 | `container-amd64` | **Experimental** | A Linux x86_64 image built from source | Runtime checks under emulation on arm64 Linux |
 | `cloudflare-workers-local` | **Experimental** | A managed JSON API with HS256 JWT and HTTPS providers, in local workerd | Local workerd checks; no hosted run |
 | `cloudflare-workers` | **Coming soon** | Hosted Workers | Hosted acceptance not performed |
-| `serverless` (AWS Lambda) | **Coming soon** | Not implemented | Runtime, lifecycle and hosted checks not performed |
+| `function-aws-arm64`, `function-aws-amd64` (AWS Lambda), `function-gcp-amd64` (Cloud Run) | **Experimental** | A backend on a function host, without streams, WebSockets or instance-local state. See [Function workloads](/infrastructure/functions) | Local emulators only; no real-cloud run. A release CLI cannot package one yet (`AXPACKAGE_BOOTSTRAP_UNPINNED`) |
 | `edge` | **Coming soon** | No generic edge runtime | None |
 | FastAPI and Go Chi adapters | **Experimental** | Your framework's native handlers behind the shared validator | Adapter conformance checks |
 

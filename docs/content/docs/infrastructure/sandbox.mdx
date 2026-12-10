@@ -105,13 +105,15 @@ before any emulator is installed or started.
 | `secret` | `emulated` | Secrets Manager |
 | `encryptionKey` | `emulated` | KMS |
 | `sqlDatabase` | `localEngine` | A PostgreSQL server on your machine. See [Local development](/infrastructure/local-development). |
-| `workload` | `localEngine` | The backend process that `axiom run` starts. |
+| `workload` (container) | `localEngine` | The backend process that `axiom run` starts. |
+| `workload` (function) | `substituted` | The backend process that `axiom run` starts, standing in for Lambda. See [Function workloads](#function-workloads). |
 | `cache` | `unsupported` | Needs Docker, which the sandbox does not use. |
 
 | Class | Meaning |
 | --- | --- |
 | `emulated` | The emulator implements the service's API. |
 | `localEngine` | A real engine runs on your machine instead of the emulator. |
+| `substituted` | A local stand-in runs instead of the cloud service. The fidelity report says what the stand-in did not exercise. |
 | `unsupported` | The sandbox cannot run the resource; plans that use it are refused. |
 
 ```text title="Output: a project with a cache"
@@ -285,6 +287,32 @@ environment, or to start from nothing. It also removes a
 ```text title="Output: axiom infra sandbox destroy"
 Sandbox `sandbox` destroyed (folder, data and keys removed); state moved to /work/shop/infra/.axiom/infrastructure/state/sandbox.state.json.retired-1796740291
 ```
+
+## Function workloads
+
+The sandbox runs no Lambda and no Cloud Run. A
+[function workload](/infrastructure/functions) is `substituted`: `axiom run`
+serves the backend as a local process, and its consumers poll their queues
+instead of being invoked by the cloud. Nothing is created for the function in
+the emulator, and Docker is never offered for it.
+
+The plan-time function refusals still apply, so a backend that the sandbox
+accepts for a function is one the function host accepts. What the stand-in
+does not exercise is in the fidelity report:
+
+```text title="Output excerpt: fidelity report line for a function workload on aws"
+  substituted   api (workload)  ->  a local stand-in; Ran as a local process under the function contract; Lambda, function URL and event-source mapping were not exercised.
+```
+
+| Provider | Class | Note in the report |
+| --- | --- | --- |
+| `aws` | `substituted` | Ran as a local process under the function contract; Lambda, function URL and event-source mapping were not exercised. |
+| `gcp` | `substituted` | The GCP emulator cannot run functions; the backend ran as a local process under the function contract. |
+
+With `--json`, a function on `gcp` is also listed under `emulatorClasses` as
+`unsupported`, because the Google Cloud emulator cannot run functions. The
+`gcp` sandbox itself is not available yet; see
+[Providers and resource kinds](#providers-and-resource-kinds).
 
 ## The fidelity report
 

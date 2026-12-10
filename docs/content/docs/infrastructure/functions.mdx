@@ -1,0 +1,240 @@
+---
+title: Function workloads
+description: Run a backend as an AWS Lambda function or a Cloud Run service under the function contract, and learn what a function host refuses, its limits and how the sandbox stands in for it.
+pageType: reference
+---
+
+A `workload` with `runtime: WorkloadRuntime.function` runs your backend on a
+function host: AWS Lambda on `aws`, or a Cloud Run service under the function
+contract on `gcp`. A function host starts instances on demand, stops them when
+idle and runs nothing between requests. The link step checks your backend
+against that host when you run `axiom infra plan`, and refuses anything the
+host cannot run before any change is computed.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Function workloads are Experimental and are not in any released Axiom CLI
+yet. They have been verified on local cloud emulators only, never on a real
+AWS or Google Cloud account. The Linux `axiom-server-host` that a function
+package needs is not published yet, so a release CLI cannot package a function
+(`AXPACKAGE_BOOTSTRAP_UNPINNED`, see [Packaging](#packaging)).
+</StatusNote>
+
+## Declare a function workload
+
+```acore title="Acore excerpt: infra/main.acore"
+provider cloud(kind: ProviderKind.aws, default: true)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+bucket uploads()
+queue jobs(visibility: 60s, deadLetter: deadLetter(after: 5))
+scheduler ticks(timezone: "UTC")
+
+workload api(
+  backend: "shop",
+  runtime: WorkloadRuntime.function,
+  memory: 1Gi,
+  instances: scale(min: 0, max: 50),
+  ingress: Ingress.public,
+  scheduler: Schedulers.ticks,
+) {
+  bind(resource: "files", to: Buckets.uploads)
+  deliver(queue: Queues.jobs)
+}
+```
+
+The same source runs on Google Cloud with `kind: ProviderKind.gcp`. Uploads go
+to a bucket instead of the local disk, jobs and consumers are delivered from a
+queue, and schedules fire through a `scheduler`, because a function keeps no
+disk and runs no background work.
+
+| Argument | On a function |
+| --- | --- |
+| `memory` | On `aws`, 128 MiB to 10,240 MiB in 1 MiB steps; any other value is `AIN201`. On `gcp`, the Cloud Run range. |
+| `instances` | `min: 0` is allowed on both clouds (scale to zero). On `aws`, `max` becomes the function's reserved concurrency (1 to 1,000). |
+| `ingress` | `public`: a function URL with no authentication on `aws`, or a Cloud Run service that all users can invoke on `gcp`. `internal` (the default): a function URL that needs AWS IAM signing, or internal-only Cloud Run ingress. `none`: no URL. |
+
+## How each cloud runs it
+
+| | `aws` | `gcp` |
+| --- | --- | --- |
+| Host | Lambda, `provided.al2023` runtime | A Cloud Run service from the container image, with the function contract switched on |
+| Target profile | `function-aws-arm64` (the default) or `function-aws-amd64` | `function-gcp-amd64` |
+| Artifact | A zip holding `bootstrap` and `bundle/`, uploaded by content to a private artifacts bucket per environment | The container image |
+| HTTP | HTTP API payload v2, through the function URL | The service URL |
+| Queue consumers | An SQS event source on each delivered queue, with partial batch responses | Pub/Sub push to the service's own delivery route |
+| Rollout | Publish a version, probe it, then move the alias `live` | A new revision; traffic moves only after it is ready |
+
+Both clouds accept and refuse the same backends, because both check it against
+a function profile with the same content.
+
+### Rollout
+
+On Lambda, each apply updates the code and configuration, publishes a new
+version and invokes it with a readiness probe. Only a version that passes
+moves the alias `live`, which the function URL and every event source target.
+A version that fails is never given traffic: the apply fails with
+`AXINFRA_ROLLOUT_UNHEALTHY` and traffic stays on the previous version.
+
+```text title="Output: axiom infra apply, a version that fails its probe"
+  → workload.api failed (AXINFRA_ROLLOUT_UNHEALTHY: workload.api failed its readiness probe after the rollout, so traffic stays on the previous version: alias `live` does not exist: no version has passed the ready probe)
+axiom infra: AXINFRA_APPLY_FAILED: not applied: workload.api
+```
+
+Weighted (canary) traffic shifts are not available.
+
+### Permissions
+
+The function runs as the workload's identity. On `aws` its role trusts Lambda,
+and the plan's authority section lists what the function itself needs:
+
+| Grant | Actions | Why |
+| --- | --- | --- |
+| `function:logs.write` | `logs:CreateLogStream`, `logs:PutLogEvents` on the workload's log group | Lambda writes the function's logs to that group. |
+| `function:queue.eventSource` | `sqs:GetQueueAttributes` on each delivered queue | The event source polls the queue as the function's role. Receiving, deleting and changing visibility come from the delivery grants. |
+
+An apply that adds them needs `--allow-authority-increase`, as for any new
+grant; see [Plan and apply](/infrastructure/plan-and-apply). On `gcp`, a push
+service account per environment is allowed to invoke the service, so Pub/Sub
+can deliver to it.
+
+## What a function host refuses
+
+Each refusal is an error at `axiom infra plan`. The message names the
+workload, what was refused and the cloud-backed replacement.
+
+```text title="Output: axiom infra plan, a backend with a server-sent events endpoint"
+error[AIN368]: workload.api: Workload "api": endpoint watch_events answers with server-sent events; a Lambda function returns one bounded response per request; return a JSON response, or serve this endpoint from a container workload
+axiom infra: AXINFRA_CLI: infrastructure link failed: 1 error (AIN368)
+```
+
+### From the function profile
+
+A function target profile is the Linux container profile without the parts a
+function host cannot run. `axiom server targets` prints both. This table is
+generated from those profiles: every row is something a container target runs
+and a function target does not.
+
+{/* BEGIN GENERATED function-refusals: from the function target profiles by scripts/generate-function-refusals.mjs. Do not edit by hand. */}
+
+| Refused | Targets | Code | Use instead |
+| --- | --- | --- | --- |
+| A persistent local filesystem | All | `AIN361` | Keep files in a bucket and records in a collection. |
+| The `jsonSnapshot` provider | All | `AIN365` | Bind the resource to a `collection`. |
+| The `localUpload` provider | All | `AIN365` | Bind the resource to a [bucket](/infrastructure/link). |
+| The `memoryCache` provider | All | `AIN365` | Bind the resource to a `cache`. |
+| Admission and rate limits coordinated in one instance's memory | All | `AIN365` | Bind a `cache` as the coordination store. |
+| NDJSON streams | All | `AIN368` | Return a JSON response, or serve the endpoint from a container workload. |
+| Server-sent events | All | `AIN368` | Return a JSON response, or serve the endpoint from a container workload. |
+| WebSocket endpoints | All | `AIN368` | Serve the endpoint from a container workload. |
+
+{/* END GENERATED function-refusals */}
+
+Any other requirement that the function profile cannot meet is `AIN361`, with
+the requirement and the profile's reason.
+
+### From the host's rules
+
+These checks read your backend's timeouts, schedules and deliveries rather
+than the profile.
+
+| Refused | Code | Use instead |
+| --- | --- | --- |
+| An action timeout above 900 s on Lambda, or above 3,600 s on Cloud Run | `AIN366` | Lower the timeout, or enqueue the work as a job on a queue. |
+| Schedules that would fire in process | `AIN367` | Declare a `scheduler` and route the scheduled jobs to a queue. See [Schedules](/infrastructure/schedules). |
+| Jobs and consumers on the in-process delivery worker | `AIN367` | Route them to a queue with `deliver(queue:, targets:)`. See [Background jobs on cloud queues](/infrastructure/messaging). |
+| Webhooks delivered in process | `AIN367` | Route them to a queue with `deliver(queue:, targets:)`. |
+| On Lambda, an upload whose declared maximum is above 6 MiB | `AIN369` | Lower the maximum, or upload directly to a bucket with a signed upload URL. |
+| On Lambda, a delivered queue whose `visibility` is shorter than the function timeout plus 5 s | `AIN331` | Raise the queue's `visibility`, or lower the action timeouts. |
+| A binding to a `sqlDatabase` or `cache`, or a backend that needs a database | `AIN360` | Run the backend as a container workload. A function reaches databases and caches over a private network, which is not available yet. |
+| On `aws`, `memory` outside 128 MiB to 10,240 MiB or not a whole number of MiB | `AIN201` | Choose a value on Lambda's grid. |
+
+The function timeout is the longest action timeout plus 10 s, capped at
+900 s on Lambda. A queue delivered to a Lambda function holds each message
+for its `visibility`, so the plan refuses a `visibility` that would let a
+message reappear while the function still works on it.
+
+## Limits
+
+This table is generated from the same profiles.
+
+{/* BEGIN GENERATED function-limits: from the function target profiles by scripts/generate-function-refusals.mjs. Do not edit by hand. */}
+
+| Limit | Lambda (`function-aws-amd64`, `function-aws-arm64`) | Cloud Run (`function-gcp-amd64`) | Container, for comparison |
+| --- | --- | --- | --- |
+| JSON request body | 1 MiB | 1 MiB | 1 MiB |
+| JSON response body | 6 MiB | 8 MiB | 8 MiB |
+| Release size (unzipped on Lambda) | 250 MiB | 512 MiB | 512 MiB |
+| Files in a release | 256 | 256 | 256 |
+
+{/* END GENERATED function-limits */}
+
+A declared response bound above the function's limit is refused when the
+target is assessed. Lambda accepts at most 50 MB in a direct upload, so the
+zip always goes through the artifacts bucket.
+
+## Queue consumers
+
+A function cannot poll, so the cloud delivers each message to it.
+
+- **AWS.** Each `deliver(queue:)` becomes an SQS event source on the alias
+  `live`, which reports failed records one by one. A job that succeeds is
+  deleted; a retry is made visible again after its delay; a job that fails for
+  good goes to the dead-letter queue. Attempts still count against
+  `deadLetter(after:)`.
+- **Google Cloud.** The queue's subscriptions switch from pull to push, to the
+  service's delivery route, with an OIDC token for the push service account.
+  Pub/Sub push cannot delay one message, so a retry follows the subscription's
+  exponential backoff, between 10 s and 600 s, instead of the job's own
+  delay. Attempts are counted as on a pull subscription.
+
+## Cold start
+
+A function instance starts on the first request after it has been idle. It
+loads the release bundle and checks the function contract before it answers,
+and it fails its start, rather than serving, if the bundle does not verify.
+Nothing runs between requests: work that a container does on a timer, such as
+refreshing secret leases, runs at the start of the next request instead.
+
+Cold-start times have not been measured, because they need a real cloud
+account.
+
+## Packaging
+
+`axiom server package --target function-aws-arm64` (or `function-aws-amd64`)
+writes the Lambda zip. It holds `bootstrap`, the Linux `axiom-server-host` for
+that architecture, and `bundle/`, the verified release bundle sealed with the
+same executable. The zip is reproducible: the same inputs give the same
+SHA-256, which is its upload key. `function-gcp-amd64` checks the backend
+against the function profile, then packages the container input as
+`container-amd64` does. See [`axiom server package`](/tooling/cli-server#axiom-server-package).
+
+| Code | Meaning |
+| --- | --- |
+| `AXPACKAGE_BOOTSTRAP_UNPINNED` | This CLI pins no published `axiom-server-host` for the target. No release pins one yet, so every release CLI refuses to package a function. Test and debug builds of the CLI accept `AXIOM_FUNCTION_BOOTSTRAP=<path to a Linux axiom-server-host>`. |
+| `AXPACKAGE_BOOTSTRAP_OVERRIDE_REFUSED` | `AXIOM_FUNCTION_BOOTSTRAP` was set for a release CLI, which seals only the executable it pins. |
+| `AXPACKAGE_BOOTSTRAP_MISMATCH` | The downloaded `axiom-server-host` does not have the SHA-256 the CLI pins. |
+| `AXPACKAGE_FUNCTION_TOO_LARGE` | The zip unpacks to more than Lambda's 250 MiB. |
+
+## In the sandbox
+
+The sandbox does not run Lambda or Cloud Run. A function workload is
+`substituted`: `axiom run` serves the backend as a local process, its consumers
+poll their queues, and the fidelity report says what was not exercised.
+
+| Provider | Class | Fidelity note |
+| --- | --- | --- |
+| `aws` | `substituted` | Ran as a local process under the function contract; Lambda, function URL and event-source mapping were not exercised. |
+| `gcp` | `substituted`; the emulator itself is `unsupported` | The GCP emulator cannot run functions; the backend ran as a local process under the function contract. |
+
+The plan-time refusals above apply in the sandbox too, so a backend that
+plans for a sandbox function plans for the cloud. Docker is never offered for
+a function. The `gcp` sandbox is not available yet, so only the `aws` row
+appears today. See [Sandbox](/infrastructure/sandbox#function-workloads).
+
+## Related
+
+- [Link a backend to infrastructure](/infrastructure/link)
+- [Infrastructure limits and availability](/infrastructure/limits)
+- [Deployment targets](/backend/deployment)
+- [Error codes](/reference/error-codes#infrastructure-diagnostics-ain)

@@ -86,7 +86,8 @@ checksums.
 | Named PostgreSQL production profile | Available | Only its exact qualified release, recovery admission and measured workload |
 | Other first-party backend extractors | Coming soon | No supported extractor workflow is documented |
 | Backend deployment targets `native-server`, `container-amd64`, `container-arm64`, `cloudflare-workers-local` | Experimental | Local conformance only. Container and Worker packaging need runtime source that is not distributed with the CLI; see [Deployment targets](/backend/deployment) |
-| Hosted Cloudflare Workers, `serverless` and `edge` targets | Coming soon | `axiom server targets` reports them unavailable |
+| Function targets `function-aws-arm64`, `function-aws-amd64`, `function-gcp-amd64` | Experimental | Verified on local emulators only. No released CLI pins the Linux `axiom-server-host` a function package needs. See [Function workloads](/infrastructure/functions) |
+| Hosted Cloudflare Workers and `edge` targets | Coming soon | `axiom server targets` reports them unavailable |
 
 ## Frontend and application targets
 

@@ -1,0 +1,266 @@
+{
+  "format": "axiom-terraform-report/v1",
+  "roots": [
+    {
+      "byType": [
+        {
+          "count": 1,
+          "result": "unpromoted",
+          "type": "google_pubsub_topic"
+        },
+        {
+          "count": 1,
+          "result": "promoted",
+          "type": "google_secret_manager_secret"
+        },
+        {
+          "count": 1,
+          "result": "principal",
+          "type": "google_service_account"
+        },
+        {
+          "count": 1,
+          "result": "promoted",
+          "type": "google_storage_bucket"
+        },
+        {
+          "count": 1,
+          "result": "grant",
+          "type": "google_storage_bucket_iam_member"
+        }
+      ],
+      "counts": {
+        "blocked": 0,
+        "companions": 0,
+        "conditional": 0,
+        "containers": 0,
+        "decidedGiven": 0,
+        "decidedStrict": 5,
+        "decidedWithDefaults": 5,
+        "fromEvidence": 0,
+        "grants": 1,
+        "instancesDecidedLiteral": 5,
+        "opaqueModules": 0,
+        "principals": 1,
+        "promotable": 0,
+        "promoted": 2,
+        "resources": 5,
+        "roleDefinitions": 0,
+        "unknownValues": 1,
+        "unpromoted": 1,
+        "unsupportedFeatures": 0,
+        "withheldValues": 0
+      },
+      "dialects": [],
+      "findings": [
+        {
+          "code": "AIN427",
+          "detail": [],
+          "message": "`google_service_account.api.email` is computed by the provider; unknown at T0",
+          "severity": "info",
+          "span": {
+            "end": 1152,
+            "file": "main.tf",
+            "start": 1120
+          },
+          "subject": "google_service_account.api.email"
+        },
+        {
+          "code": "AIN429",
+          "detail": [],
+          "message": "Environment variables (`TF_VAR_*`) are never read; variables use their default or are unknown",
+          "severity": "info",
+          "subject": "TF_VAR_*"
+        },
+        {
+          "code": "AIN460",
+          "detail": [],
+          "message": "`google_pubsub_topic.audit` is carried as an unpromoted Terraform resource",
+          "severity": "info",
+          "subject": "google_pubsub_topic.audit"
+        },
+        {
+          "code": "AIN475",
+          "detail": [],
+          "message": "`google_pubsub_topic` is not in the catalog; carried untyped",
+          "severity": "warning",
+          "subject": "google_pubsub_topic"
+        },
+        {
+          "code": "AIN475",
+          "detail": [],
+          "message": "`google_secret_manager_secret` is not in the catalog; carried untyped",
+          "severity": "warning",
+          "subject": "google_secret_manager_secret"
+        },
+        {
+          "code": "AIN475",
+          "detail": [],
+          "message": "`google_service_account` is not in the catalog; carried untyped",
+          "severity": "warning",
+          "subject": "google_service_account"
+        },
+        {
+          "code": "AIN475",
+          "detail": [],
+          "message": "`google_storage_bucket` is not in the catalog; carried untyped",
+          "severity": "warning",
+          "subject": "google_storage_bucket"
+        },
+        {
+          "code": "AIN475",
+          "detail": [],
+          "message": "`google_storage_bucket_iam_member` is not in the catalog; carried untyped",
+          "severity": "warning",
+          "subject": "google_storage_bucket_iam_member"
+        }
+      ],
+      "grantsComparison": {
+        "excess": 0,
+        "missing": 0,
+        "satisfied": 0,
+        "unknownExisting": 1
+      },
+      "resources": [
+        {
+          "address": "google_pubsub_topic.audit",
+          "blocking": [],
+          "carried": [],
+          "findings": [
+            "AIN460"
+          ],
+          "instances": {
+            "decided": {
+              "basis": "literal",
+              "keys": [
+                {
+                  "none": {}
+                }
+              ]
+            }
+          },
+          "result": "unpromoted",
+          "span": {
+            "end": 1222,
+            "file": "main.tf",
+            "start": 1158
+          },
+          "type": "google_pubsub_topic"
+        },
+        {
+          "address": "google_secret_manager_secret.payment",
+          "blocking": [],
+          "carried": [],
+          "findings": [],
+          "instances": {
+            "decided": {
+              "basis": "literal",
+              "keys": [
+                {
+                  "none": {}
+                }
+              ]
+            }
+          },
+          "result": "promoted",
+          "span": {
+            "end": 843,
+            "file": "main.tf",
+            "start": 729
+          },
+          "type": "google_secret_manager_secret"
+        },
+        {
+          "address": "google_service_account.api",
+          "blocking": [],
+          "carried": [],
+          "findings": [],
+          "instances": {
+            "decided": {
+              "basis": "literal",
+              "keys": [
+                {
+                  "none": {}
+                }
+              ]
+            }
+          },
+          "result": "principal",
+          "span": {
+            "end": 944,
+            "file": "main.tf",
+            "start": 845
+          },
+          "type": "google_service_account"
+        },
+        {
+          "address": "google_storage_bucket.uploads",
+          "blocking": [],
+          "carried": [
+            [
+              "labels"
+            ]
+          ],
+          "findings": [],
+          "group": "group.google_storage_bucket.uploads",
+          "instances": {
+            "decided": {
+              "basis": "literal",
+              "keys": [
+                {
+                  "none": {}
+                }
+              ]
+            }
+          },
+          "result": "promoted",
+          "span": {
+            "end": 727,
+            "file": "main.tf",
+            "start": 421
+          },
+          "type": "google_storage_bucket"
+        },
+        {
+          "address": "google_storage_bucket_iam_member.api_uploads",
+          "blocking": [],
+          "carried": [],
+          "findings": [],
+          "group": "group.google_storage_bucket.uploads",
+          "instances": {
+            "decided": {
+              "basis": "literal",
+              "keys": [
+                {
+                  "none": {}
+                }
+              ]
+            }
+          },
+          "result": "grant",
+          "span": {
+            "end": 1156,
+            "file": "main.tf",
+            "start": 946
+          },
+          "type": "google_storage_bucket_iam_member"
+        }
+      ],
+      "root": "terraform/platform",
+      "tier": "planned",
+      "tool": {
+        "identifiedBy": "declared",
+        "name": "opentofu",
+        "version": "1.13.11"
+      }
+    }
+  ],
+  "totals": {
+    "conditional": 0,
+    "decidedStrict": 5,
+    "decidedWithDefaults": 5,
+    "resources": 5,
+    "roots": 1,
+    "types": 5
+  }
+}

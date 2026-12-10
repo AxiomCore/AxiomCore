@@ -1,0 +1,16 @@
+{
+  "build": {
+    "diagnostics": [],
+    "package": "<root>/infrastructure-shop/infra/.axiom/contracts/infra.axiom",
+    "plan": "<root>/infrastructure-shop/infra/.axiom/contracts/infra.plan.json"
+  },
+  "check": {
+    "diagnostics": [],
+    "errors": 0,
+    "valid": true,
+    "warnings": 0
+  },
+  "contractSha256": "53c65648c5abf323e7b6d57304894b03554224f080a8cc9e21185535cb0a001f",
+  "packageSha256": "a25dea2f2b8ee50ae9dfcde7ba452dc9439ff46fa2fb7fadb263da60564fea81",
+  "planSha256WithoutCompilerIdentity": "4fe9c3a86432b27b3c3778c3671b89a7ee1f278864485ce55def6f3bc2192aa9"
+}

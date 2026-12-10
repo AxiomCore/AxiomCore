@@ -1,0 +1,135 @@
+// The shop backend. It imports the infrastructure project's contract package
+// and declares the bucket and queue it calls with `from:`. No provider, bucket
+// name or permission is written here: the link step derives them.
+project(id: "shop.backend", version: "1.0.0")
+use infrastructure Infra from "infra"
+
+model Empty {}
+model Access { apiKey: String }
+model NewTask { title: String(minLength: 1, maxLength: 120) }
+model Submission { apiKey: String task: Models.NewTask }
+model Task { id: String title: String(maxLength: 120) }
+model Problem { message: String }
+model Attach { apiKey: String key: String body: Bytes orderId: String }
+model FileRef { key: String }
+model Order { orderId: String file: String }
+model ChargeRequest { amount: Int32 }
+model ChargeReply { status: String }
+model Checkout { apiKey: String amount: Int32 }
+failure duplicate(payload: Models.Problem, status: 409)
+
+guard signedIn(kind: GuardKind.authenticated)
+
+// From the infrastructure package: operations come from the standard interface.
+resource files(from: Infra.Buckets.uploads)
+resource orders(from: Infra.Queues.orders, payload: Models.Order)
+secret payment(from: Infra.Secrets.paymentKey)
+
+// The database the sibling project describes, reached through a storage mapping.
+resource tasks(lifetime: ProviderLifetime.application) {
+  operation list(input: Models.Empty, output: List<Models.Task>, effect: EffectKind.read)
+  operation create(input: Models.NewTask, output: Models.Task, effect: EffectKind.write, errors: [Failures.duplicate])
+}
+
+storage tasks(schema: "../database/schema.acore", resource: Resources.tasks) {
+  select list(table: "app.tasks", fields: {id: "id", title: "title"}, limit: 100)
+  insert create(table: "app.tasks", values: {id: Input.title, title: Input.title},
+    fields: {id: "id", title: "title"}, constraint: "tasks_pkey",
+    failure: Failures.duplicate, message: "That task already exists")
+}
+
+resource payments(lifetime: ProviderLifetime.application, secrets: [Secrets.payment]) {
+  operation charge(input: Models.ChargeRequest, output: Models.ChargeReply, effect: EffectKind.networkCall)
+}
+outbound charge(resource: Resources.payments, operation: .charge,
+  method: OutboundMethod.post, path: "/charge", safety: OutboundSafety.unsafe,
+  attempts: 1, backoff: 50ms, timeout: 2s, maxResponseBytes: 65536,
+  circuitThreshold: 5, resetAfter: 1s)
+
+action listTasks(kind: ActionKind.query, input: Models.Access, output: List<Models.Task>) {
+  require(guard: Guards.signedIn)
+  managed {
+    let rows = await Resources.tasks.list(input: {})
+    return rows
+  }
+}
+
+action createTask(kind: ActionKind.command, input: Models.Submission, output: Models.Task) {
+  require(guard: Guards.signedIn)
+  errors(Failures.duplicate)
+  managed {
+    let task = await Resources.tasks.create(input: {title: Input.task.title})
+    return task
+  }
+}
+
+// Stores the file in the uploads bucket, then queues the order for fulfilment.
+action attach(kind: ActionKind.command, input: Models.Attach, output: Models.FileRef) {
+  require(guard: Guards.signedIn)
+  errors(Failures.forbidden, Failures.invalidKey, Failures.preconditionFailed, Failures.throttled, Failures.tooLarge, Failures.unavailable)
+  managed {
+    let stored = await Resources.files.put(input: {key: Input.key, body: Input.body})
+    await Resources.orders.send(input: {body: {orderId: Input.orderId, file: stored.key}})
+    return {key: stored.key}
+  }
+}
+
+action checkout(kind: ActionKind.command, input: Models.Checkout, output: Models.ChargeReply) {
+  require(guard: Guards.signedIn)
+  managed {
+    let reply = await Resources.payments.charge(input: {amount: Input.amount})
+    return reply
+  }
+}
+
+endpoint list_tasks(method: GET, path: "/tasks") {
+  request { header("apiKey", type: String) }
+  handle(action: Actions.listTasks, input: {apiKey: Input.header.apiKey})
+  response(type: List<Models.Task>)
+}
+
+endpoint create_task(method: POST, path: "/tasks") {
+  request {
+    header("apiKey", type: String)
+    body("task", type: Models.NewTask)
+  }
+  handle(action: Actions.createTask, input: {apiKey: Input.header.apiKey, task: Input.body.task})
+  response(type: Models.Task)
+  errors(Failures.duplicate)
+}
+
+endpoint attach(method: POST, path: "/attachments") {
+  request {
+    header("apiKey", type: String)
+    body("orderId", type: String)
+    body("key", type: String)
+    body("body", type: Bytes)
+  }
+  handle(action: Actions.attach, input: {apiKey: Input.header.apiKey, key: Input.body.key, body: Input.body.body, orderId: Input.body.orderId})
+  response(type: Models.FileRef)
+  errors(Failures.forbidden, Failures.invalidKey, Failures.preconditionFailed, Failures.throttled, Failures.tooLarge, Failures.unavailable)
+}
+
+endpoint checkout(method: POST, path: "/checkout") {
+  request {
+    header("apiKey", type: String)
+    body("amount", type: Int32)
+  }
+  handle(action: Actions.checkout, input: {apiKey: Input.header.apiKey, amount: Input.body.amount})
+  response(type: Models.ChargeReply)
+}
+
+// `axiom test --sandbox` runs these against an emulated `dev` environment.
+testConfig(suites: [
+  TestSuite(name: "tasks", tags: ["smoke"], checks: [
+    CheckDef(label: "create a task", route: "create_task", body: {title: "first"}, expect: [StatusExpectation(value: 200)]),
+    CheckDef(label: "the task is listed", route: "list_tasks", expect: [
+      StatusExpectation(value: 200),
+      BodyQuantifierExpectation(path: "$", quantifier: "some", itemPath: "title", op: "eq", value: "first")
+    ])
+  ]),
+  // The file goes to the emulated bucket and the order to the emulated queue.
+  TestSuite(name: "attachments", tags: ["smoke"], checks: [
+    CheckDef(label: "attach a file to an order", route: "attach", body: {orderId: "order-1", key: "orders/order-1/receipt.txt", body: "aGVsbG8="}, expect: [StatusExpectation(value: 200)])
+  ])
+])

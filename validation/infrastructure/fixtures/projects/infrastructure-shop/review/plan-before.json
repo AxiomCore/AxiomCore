@@ -1,0 +1,355 @@
+{
+  "catalogSha256": "94ed03e03f3495725310830931bec171914c2b31c6ce43aa6a4eac7c677ef61b",
+  "compilerIdentity": "b525f82937fd1f38e1f2b6a79a261cd029ffff24e680dcd93b36a33f429fef58",
+  "contractSha256": "53c65648c5abf323e7b6d57304894b03554224f080a8cc9e21185535cb0a001f",
+  "environments": [
+    {
+      "id": "environment.dev",
+      "mode": "emulated",
+      "name": "dev",
+      "overrides": [],
+      "parameters": [],
+      "protected": false,
+      "providers": []
+    },
+    {
+      "id": "environment.production",
+      "mode": "live",
+      "name": "production",
+      "overrides": [
+        {
+          "properties": [
+            {
+              "name": "options",
+              "value": {
+                "record": [
+                  {
+                    "name": "constructor",
+                    "value": {
+                      "string": "Aws.S3.Bucket"
+                    }
+                  },
+                  {
+                    "name": "tieringAfter",
+                    "value": {
+                      "durationMs": 2592000000
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "resource": "bucket.uploads"
+        },
+        {
+          "properties": [
+            {
+              "name": "highAvailability",
+              "value": {
+                "bool": true
+              }
+            },
+            {
+              "name": "size",
+              "value": {
+                "enum": "SqlSize.small"
+              }
+            }
+          ],
+          "resource": "sqlDatabase.main"
+        }
+      ],
+      "parameters": [
+        {
+          "parameter": "parameter.awsAccount",
+          "value": {
+            "string": "000000000000"
+          }
+        }
+      ],
+      "protected": true,
+      "providers": [
+        {
+          "provider": "provider.cloud",
+          "settings": [
+            {
+              "name": "account",
+              "value": {
+                "parameter": "parameter.awsAccount"
+              }
+            },
+            {
+              "name": "region",
+              "value": {
+                "string": "ap-south-1"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "environment.staging",
+      "mode": "live",
+      "name": "staging",
+      "overrides": [],
+      "parameters": [
+        {
+          "parameter": "parameter.awsAccount",
+          "value": {
+            "string": "000000000000"
+          }
+        }
+      ],
+      "protected": false,
+      "providers": [
+        {
+          "provider": "provider.cloud",
+          "settings": [
+            {
+              "name": "account",
+              "value": {
+                "parameter": "parameter.awsAccount"
+              }
+            },
+            {
+              "name": "region",
+              "value": {
+                "string": "ap-south-1"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "format": "axiom-infrastructure-plan/v1",
+  "namespace": "shop.infra",
+  "notifications": [],
+  "outputs": [
+    {
+      "id": "output.uploadsBucket",
+      "value": {
+        "ref": {
+          "attribute": "name",
+          "resource": "bucket.uploads"
+        }
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "id": "parameter.awsAccount",
+      "type": "string"
+    }
+  ],
+  "profile": "acore-infrastructure/v1",
+  "providers": [
+    {
+      "default": true,
+      "id": "provider.cloud",
+      "kind": "aws"
+    }
+  ],
+  "resources": [
+    {
+      "dependsOn": [],
+      "id": "bucket.uploads",
+      "kind": "bucket",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "expire",
+          "value": {
+            "list": [
+              {
+                "record": [
+                  {
+                    "name": "after",
+                    "value": {
+                      "durationMs": 604800000
+                    }
+                  },
+                  {
+                    "name": "prefix",
+                    "value": {
+                      "string": "tmp/"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "versioning",
+          "value": {
+            "bool": true
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "retain",
+      "renamedFrom": []
+    },
+    {
+      "dependsOn": [],
+      "id": "collection.sessions",
+      "kind": "collection",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "expiry",
+          "value": {
+            "string": "expiresAt"
+          }
+        },
+        {
+          "name": "key",
+          "value": {
+            "string": "id"
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "retain",
+      "renamedFrom": []
+    },
+    {
+      "dependsOn": [],
+      "id": "queue.orders",
+      "kind": "queue",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "deadLetter",
+          "value": {
+            "record": [
+              {
+                "name": "after",
+                "value": {
+                  "int": "5"
+                }
+              },
+              {
+                "name": "retention",
+                "value": {
+                  "durationMs": 1209600000
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "destroy",
+      "renamedFrom": []
+    },
+    {
+      "dependsOn": [],
+      "id": "secret.paymentKey",
+      "kind": "secret",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "purpose",
+          "value": {
+            "enum": "SecretPurpose.authenticateHttp"
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "retain",
+      "renamedFrom": []
+    },
+    {
+      "dependsOn": [],
+      "id": "sqlDatabase.main",
+      "kind": "sqlDatabase",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "engine",
+          "value": {
+            "enum": "SqlEngine.postgres17"
+          }
+        },
+        {
+          "name": "project",
+          "value": {
+            "string": "database"
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "retain",
+      "renamedFrom": []
+    },
+    {
+      "dependsOn": [
+        "queue.orders",
+        "topic.orderEvents"
+      ],
+      "id": "subscription.fulfilment",
+      "kind": "subscription",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [
+        {
+          "name": "queue",
+          "value": {
+            "ref": {
+              "attribute": "id",
+              "resource": "queue.orders"
+            }
+          }
+        },
+        {
+          "name": "topic",
+          "value": {
+            "ref": {
+              "attribute": "id",
+              "resource": "topic.orderEvents"
+            }
+          }
+        }
+      ],
+      "provider": "provider.cloud",
+      "removal": "destroy",
+      "renamedFrom": []
+    },
+    {
+      "dependsOn": [],
+      "id": "topic.orderEvents",
+      "kind": "topic",
+      "origin": {
+        "kind": "authored"
+      },
+      "properties": [],
+      "provider": "provider.cloud",
+      "removal": "destroy",
+      "renamedFrom": []
+    }
+  ],
+  "sourceSha256": "32184b2c693d67f3534896fbec4153ab5f7aaed069ebcbafe2b3b8a9ecd6e7f1",
+  "terraform": [],
+  "workloads": [
+    {
+      "backend": "backend",
+      "binds": [],
+      "id": "workload.api",
+      "runtime": "container"
+    }
+  ]
+}

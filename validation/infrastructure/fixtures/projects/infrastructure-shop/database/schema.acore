@@ -1,0 +1,26 @@
+project(id: "shop.database", version: "1.1.0")
+module shop.database
+
+database shop(engine: DatabaseEngine.postgres) {
+  manage(schemas: [Schemas.app], mode: ManagementMode.ownedObjects)
+  schema app {
+    table tasks {
+      tenant: Pg.Text()
+      id: Pg.Text()
+      title: Pg.VarChar(length: 120)
+      primaryKey(columns: [.tenant, .id], sqlName: "tasks_pkey")
+    }
+    grant taskAccess(objectId: Tables.app.tasks, roleIds: [Roles.shop_app], public: false,
+      privileges: ["select", "insert", "update", "delete"], columns: [], grantOption: false)
+    grant schemaUse(objectId: Schemas.app, roleIds: [Roles.shop_app], public: false,
+      privileges: ["usage"], columns: [], grantOption: false)
+    rowPolicy tenantRows(tableId: Tables.app.tasks, roleIds: [Roles.shop_app], public: false,
+      command: "all", permissive: true, sessionSettings: ["app.tenant"],
+      using: Sql.predicate(source: "tenant = current_setting('app.tenant', true)", dependencies: [Columns.app.tasks.tenant], effects: SqlEffects.unknown),
+      check: Sql.predicate(source: "tenant = current_setting('app.tenant', true)", dependencies: [Columns.app.tasks.tenant], effects: SqlEffects.unknown))
+    rowSecurity taskIsolation(tableId: Tables.app.tasks, enabled: true, force: true)
+  }
+  role shop_app(managed: true, login: true, inherit: true, superuser: false,
+    createDb: false, createRole: false, replication: false, bypassRls: false,
+    connectionLimit: 20, credentialRef: "shop_app")
+}

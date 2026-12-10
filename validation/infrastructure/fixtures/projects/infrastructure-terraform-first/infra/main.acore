@@ -1,0 +1,40 @@
+// A team that keeps its Terraform and extends it in Acore. The Terraform root
+// stays the owner of what it declares; it is re-read on every build.
+amends "axiom-terraform:../terraform/platform"
+
+project(id: "shop.platform", version: "1.0.0")
+module shop.platform
+
+// evidence: source (offline, partial) | plan (exact, from committed JSON) | state
+// ownership: reference (Terraform applies; Axiom never writes to its resources)
+terraform(
+  evidence: TerraformEvidence.plan,
+  ownership: TerraformOwnership.reference,
+  vars: ["../terraform/platform/example.tfvars"],
+)
+
+provider cloud(kind: ProviderKind.gcp, default: true)
+
+parameter gcpProject(type: String)
+
+// Promote what a backend needs to a portable kind. Everything else in the
+// Terraform root stays readable for values and is never dropped.
+bucket uploads(from: Terraform.google_storage_bucket.uploads)
+
+secret paymentKey(from: Terraform.google_secret_manager_secret.payment, purpose: SecretPurpose.authenticateHttp)
+
+// New infrastructure, declared in Acore and owned by Axiom.
+queue thumbnails(visibility: 60s, deadLetter: deadLetter(after: 5))
+
+// New wiring that refers to a promoted resource.
+notify(from: Buckets.uploads, events: [BucketEvent.created], to: Queues.thumbnails)
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter gcpProject(value: "example-gcp-project")
+  provider cloud(project: Parameters.gcpProject, region: "asia-southeast1")
+}
+
+output uploadsBucket(value: Buckets.uploads.name)
+output auditTopic(value: Terraform.google_pubsub_topic.audit.name)

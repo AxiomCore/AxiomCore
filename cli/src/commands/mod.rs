@@ -81,6 +81,7 @@ mod server_development;
 mod server_builder;
 mod server_bootstrap;
 mod function_package;
+mod infra_functions;
 mod server_workflow;
 pub mod test;
 pub mod test_sandbox;

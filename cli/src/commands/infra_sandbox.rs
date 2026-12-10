@@ -570,7 +570,12 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         let sup = p.supervisor(env);
         let lock = sup.lock("infra sandbox up", &Stderr)?;
         let secrets = sup.load_or_create_credentials()?.secrets();
-        let config = EngineConfig::local(&sup.paths.root, 0, Some(&aws_region(plan, penv)), secrets);
+        let mut config = EngineConfig::local(&sup.paths.root, 0, Some(&aws_region(plan, penv)), secrets);
+        // IF12 DC12-18: Lambda's process executor, for tests only (a release CLI refuses it).
+        if let Some(hot) = super::infra_functions::test_lambda_executor()? {
+            config.lambda_process_executor = true;
+            config.lambda_hot_reload_paths = hot;
+        }
         let outcome = sup.up_locked(&engine, &installed, config, &Stderr).await?;
         let creds = sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, BTreeMap::new()).await?;
         minted = !creds.deployer.access_key_id.is_empty();
@@ -598,7 +603,19 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
     if engines.is_empty() {
         return Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("`{env}` declares no AWS or GCP provider; there is nothing to start")));
     }
-    let class_map: BTreeMap<String, String> = classes.iter().map(|(r, c)| (r.clone(), c.as_str().to_owned())).collect();
+    let mut class_map: BTreeMap<String, String> = classes.iter().map(|(r, c)| (r.clone(), c.as_str().to_owned())).collect();
+    // IF12 DC12-17: function workloads the sandbox runs as local processes, and the
+    // emulator's own cell where it differs (GCP: unsupported).
+    let target = eng::target(p, env).await;
+    let mut emulator_map: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok((t, _)) = &target {
+        for (r, class, emulator) in super::infra_functions::classes(&super::infra_functions::substituted(t, plan)) {
+            class_map.insert(r.clone(), class.to_owned());
+            if let Some(e) = emulator {
+                emulator_map.insert(r, e.to_owned());
+            }
+        }
+    }
     if !class_map.is_empty() {
         human.push(format!("Classes: {}", class_map.iter().map(|(r, c)| format!("{r} {c}")).collect::<Vec<_>>().join(", ")));
     }
@@ -610,8 +627,13 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         "classes": class_map,
         "deployerKey": if minted { "minted" } else { "none" },
     });
-    if let Ok((target, Some(run))) = eng::target(p, env).await {
-        if let Ok((fidelity, text)) = eng::fidelity_report(p, env, &target, &run).await {
+    if !emulator_map.is_empty() {
+        j["emulatorClasses"] = json!(emulator_map);
+    }
+    // GCP-only: a report only when function workloads are substituted (C12-9).
+    let target = target.ok().filter(|(t, run)| run.is_some() || !super::infra_functions::substituted(t, plan).is_empty());
+    if let Some((target, run)) = target {
+        if let Ok((fidelity, text)) = eng::fidelity_report(p, env, &target, run.as_ref()).await {
             if !fidelity.is_null() {
                 j["fidelity"] = fidelity;
                 human.push(text.trim_end().to_owned());

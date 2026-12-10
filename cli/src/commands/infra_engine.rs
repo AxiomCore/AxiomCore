@@ -19,6 +19,7 @@
 //! and human text go to stderr/stdout as in the other `infra` commands.
 //! Exit codes: 0 ok, 1 failure, 2 drift found, 3 interrupted apply (rows
 //! left in an intermediate status), 4 approval required or refused.
+use super::infra_functions;
 use super::infra_link::{self, InfraProject};
 use super::infra_local;
 use anyhow::Result;
@@ -388,12 +389,20 @@ impl Project {
     /// never from `deployment.json`, whose grants keep the backend's own
     /// operation names) and its derived inputs (schedules and the delivery
     /// record store, IF6 E6-9). `None` when the project declares no workload.
+    ///
+    /// IF12: a function workload links for its function target, so its host
+    /// checks refuse the plan here, before any engine or driver is reached
+    /// (C12-4); in an emulated environment its release inputs are staged for
+    /// [`LinkInputs::package`].
     pub(super) async fn link_inputs(&self, env: &str) -> std::result::Result<LinkInputs, Fail> {
-        let records = infra_link::plan_mode_records(&self.infra, env, None).await.map_err(Fail::cli)?;
-        Ok(match records {
-            Some(rs) => LinkInputs {
-                authority: Some(rs.iter().map(WorkloadAuthority::from_link).collect()),
-                derived: Some(rs.iter().map(WorkloadDerived::from_link).collect()),
+        let stage = self.plan().environment(env).is_some_and(|e| e.mode == PlanMode::Emulated);
+        let links = infra_link::plan_mode_links(&self.infra, env, None, stage).await.map_err(Fail::cli)?;
+        Ok(match links {
+            Some(l) => LinkInputs {
+                authority: Some(l.records.iter().map(WorkloadAuthority::from_link).collect()),
+                derived: Some(l.records.iter().map(WorkloadDerived::from_link).collect()),
+                functions: l.functions,
+                _staging: Some(l.staging),
             },
             None => LinkInputs::default(),
         })
@@ -405,6 +414,42 @@ impl Project {
 pub(super) struct LinkInputs {
     pub(super) authority: Option<Vec<WorkloadAuthority>>,
     pub(super) derived: Option<Vec<WorkloadDerived>>,
+    /// IF12: the function workloads, linked for their function targets.
+    pub(super) functions: Vec<infra_link::FunctionLink>,
+    _staging: Option<tempfile::TempDir>,
+}
+
+impl LinkInputs {
+    /// IF12 (DC12-9, DC12-11): the function inputs of each function row the
+    /// target realises: its timeout and architecture, and on AWS its package,
+    /// built now (`axiom server package --target function-aws-*`, with this
+    /// CLI's pinned bootstrap) and uploaded by the binding's driver right
+    /// before the row's reconcile. Substituted functions (the user sandbox,
+    /// DC12-17) are not packaged.
+    pub(super) fn package(&mut self, p: &Project, target: &Target) -> std::result::Result<(), Fail> {
+        for link in &self.functions {
+            if !infra_functions::realised(target, p.plan(), &link.workload) {
+                continue;
+            }
+            let aws = link.provider == axiom_lib::infrastructure::ProviderKind::Aws;
+            // Function rows are realised only on the emulator (CLI environments are
+            // emulated, AIN112), whose Lambda runs `bootstrap` as a host process: the
+            // package targets the host's architecture.
+            let link = &infra_functions::for_host(link);
+            let package_sha256 = if aws { Some(infra_functions::package(p, link)?) } else { None };
+            let function = infra_engine::functions::FunctionDerived {
+                package_sha256,
+                image: None,
+                timeout_seconds: Some(link.timeout_ms.div_ceil(1000) as u32),
+                architecture: Some(if aws { infra_functions::lambda_architecture(link.target) } else { infra_model::catalog::function_row::GCP_ARCHITECTURE }.to_owned()),
+                environment: None,
+            };
+            if let Some(d) = self.derived.as_mut().and_then(|ds| ds.iter_mut().find(|d| d.workload == link.workload)) {
+                d.function = Some(function);
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -483,8 +528,13 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 let r = run.as_ref().expect("set above");
                 let identity = aws_identity(&r.deployer)?;
                 let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, ..Default::default() };
-                let driver = Arc::new(infra_aws::AwsDriver::new(identity, config));
-                let driver = Arc::new(infra_local::Routed::new(driver, local.clone()));
+                let aws = Arc::new(infra_aws::AwsDriver::new(identity, config));
+                let routed = Arc::new(infra_local::Routed::new(aws.clone(), local.clone()));
+                // IF12: function rows only where the emulator runs Lambda (the
+                // test-only process executor, DC12-18); the user sandbox
+                // substitutes them (DC12-17).
+                let functions = has_functions(plan) && infra_functions::lambda_served(&r.record.endpoint).await;
+                let driver = Arc::new(infra_functions::FunctionHost::new(routed, aws, functions));
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(r.record.endpoint.clone()), &r.record.region, &r.record.account_id)?;
                 t.providers.insert(prov.id.clone(), b);
             }
@@ -503,6 +553,11 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
         }
     }
     Ok((t, run))
+}
+
+/// True when the plan declares a `runtime: function` workload.
+fn has_functions(plan: &Plan) -> bool {
+    plan.workloads.iter().any(|w| w.runtime == infra_model::enums::WorkloadRuntime::Function)
 }
 
 fn aws_identity(key: &AccessKey) -> std::result::Result<Arc<infra_signers::aws::AwsIdentity>, Fail> {
@@ -616,11 +671,25 @@ fn change_human(c: &ChangeSet, sha: &str) -> String {
 }
 
 pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
+    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
+    compute_with(p, env, target, imports, destroy, refresh, inputs).await
+}
+
+/// [`compute`] with the link inputs already computed (refusals first, C12-4).
+pub(super) async fn compute_with(
+    p: &Project,
+    env: &str,
+    target: &Target,
+    imports: &[ImportedOutputs],
+    destroy: bool,
+    refresh: bool,
+    mut inputs: LinkInputs,
+) -> std::result::Result<Planned, Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
     let state = p.state(&cx, &store)?;
-    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
+    inputs.package(p, target)?;
     let mut req = PlanRequest::new(plan_doc, env, &state, now()?);
     req.destroy = destroy;
     req.refresh = refresh;
@@ -632,9 +701,13 @@ pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[
 }
 
 async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> Res {
+    // The link step first: a plan a function host cannot serve (or any
+    // other link refusal) fails before a sandbox or driver is reached.
+    p.emulated(env)?;
+    let inputs = p.link_inputs(env).await?;
     let (target, _run) = target(p, env).await?;
     let imports = p.imports(env)?;
-    let planned = compute(p, env, &target, &imports, false, refresh).await?;
+    let planned = compute_with(p, env, &target, &imports, false, refresh, inputs).await?;
     let sha = planned.change_sha256.to_hex();
     let mut j = change_json(&planned.change_set, &sha, &planned.notes);
     let mut human = change_human(&planned.change_set, &sha);
@@ -648,7 +721,12 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
 }
 
 pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
+    p.emulated(env)?;
+    // The link step first (refusals before any engine, C12-4); a destroy
+    // derives nothing.
+    let mut inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let (target, run) = target(p, env).await?;
+    inputs.package(p, &target)?;
     // Part 70 §3.3: an apply holds the sandbox lock, so `up`, `reset`,
     // `down` and `destroy` wait for it (and it waits for them).
     let _sandbox_lock = match &run {
@@ -663,7 +741,7 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             (ChangeSet::from_canonical_bytes(&bytes)?, Vec::new())
         }
         None => {
-            let planned = compute(p, env, &target, &imports, destroy, false).await?;
+            let planned = compute_with(p, env, &target, &imports, destroy, false, LinkInputs { authority: inputs.authority.clone(), derived: inputs.derived.clone(), ..Default::default() }).await?;
             (planned.change_set, planned.notes)
         }
     };
@@ -720,7 +798,7 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     req.imports = imports.clone();
     // The derived inputs the change set was planned with (schedules); a
     // destroy derives nothing.
-    req.derived = if destroy { None } else { p.link_inputs(env).await?.derived };
+    req.derived = if destroy { None } else { inputs.derived.clone() };
     let summary = match apply(&req, &target).await {
         Ok(s) => s,
         Err(e) => {
@@ -813,9 +891,20 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
             return Err(f.data(base));
         }
     }
+    // IF12 C12-9: a GCP-only environment has no supervised engine, but its
+    // substituted function workloads still get a fidelity report.
+    if run.is_none() && !infra_functions::substituted(&target, p.plan()).is_empty() {
+        match fidelity_report(p, env, &target, None).await {
+            Ok((j, h)) => {
+                base["fidelity"] = j;
+                human.push_str(&h);
+            }
+            Err(f) => base["fidelityError"] = json!(f.message),
+        }
+    }
     if let Some(r) = &run {
         let _ = r.sup.set_status(SandboxStatus::Applied, Some(&change.plan_sha256.to_hex()));
-        match fidelity_report(p, env, &target, r).await {
+        match fidelity_report(p, env, &target, Some(r)).await {
             Ok((j, h)) => {
                 base["fidelity"] = j;
                 human.push_str(&h);
@@ -944,9 +1033,17 @@ pub(crate) async fn delivery_env(
             },
             V::BucketName { bucket } => attr(bucket, "name").or_else(|| row(bucket).map(|r| r.physical_name.clone())),
             V::SchedulerServiceAccount { scheduler } => attr(scheduler, "serviceAccount"),
-            // IF12 push to a function (DC12-10): CLIFN reads the workload's service URL and
-            // push service account; until then they are absent (AIN311).
-            V::PushAudience { .. } | V::PushServiceAccount { .. } => None,
+            // IF12 Pub/Sub push to a function (DC12-10): the audience is the function's
+            // service URL (the GCP workload row's `url`), the token signer its derived push
+            // service account (the row's `pushServiceAccount` member, by email).
+            V::PushAudience { workload } => attr(workload, "url"),
+            V::PushServiceAccount { workload } => row(workload).and_then(|r| {
+                r.members
+                    .iter()
+                    .find(|m| m.role == infra_model::state::MemberRole::PushServiceAccount)
+                    .map(|m| m.native_name.clone())
+                    .filter(|v| !v.is_empty())
+            }),
         };
         match found {
             Some(v) => out.push((name.clone(), v)),
@@ -1011,13 +1108,19 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<()
 }
 
 /// Probe every ready row and write the fidelity report beside the sandbox.
-pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run: &Running) -> std::result::Result<(Value, String), Fail> {
+pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run: Option<&Running>) -> std::result::Result<(Value, String), Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
-    let Some(state) = store.read(&cx.env_key)? else { return Ok((Value::Null, String::new())) };
-    let mut resources = Vec::new();
-    for row in &state.resources {
+    // IF12 DC12-17: function workloads the sandbox runs as local processes.
+    let functions = infra_functions::substituted(target, plan_doc);
+    let state = store.read(&cx.env_key)?;
+    if state.is_none() && functions.is_empty() {
+        return Ok((Value::Null, String::new()));
+    }
+    let rows = state.as_ref().map(|s| s.resources.as_slice()).unwrap_or_default();
+    let mut resources = functions;
+    for row in rows {
         let b = target.binding(&row.provider)?;
         let ctx = target.ctx(b, PlanMode::Emulated, ownership(&plan_doc.namespace, &cx.env_key, &row.id, &row.instance_id));
         let probe = if row.status != ResourceStatus::Ready {
@@ -1033,7 +1136,23 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
         let provider = if row.provider_kind == ProviderKind::Gcp { SbProvider::Gcp } else { SbProvider::Aws };
         resources.push(ResourceInput { resource: row.id.clone(), kind: row.kind.as_str().to_owned(), provider, probe });
     }
-    let rec = &run.record;
+    let engines = run
+        .map(|run| {
+            let rec = &run.record;
+            vec![EngineInput {
+                id: rec.id.clone(),
+                upstream_version: rec.version.clone(),
+                sha256: rec.executable_sha256.clone(),
+                endpoint: rec.endpoint.clone(),
+                platform: rec.platform.clone(),
+                translation: (rec.platform == "darwin-arm64").then(|| "rosetta2".to_string()),
+                storage: rec.storage,
+                signature_status: "pinnedOnly".into(),
+                docker: false,
+                notes: vec![EngineNote::UnverifiedEngine],
+            }]
+        })
+        .unwrap_or_default();
     let input = ReportInput {
         environment: env.into(),
         mode: SandboxMode::Local,
@@ -1041,28 +1160,26 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
         generated_at: infra_sandbox::util::now_rfc3339(),
         permissions: Permissions::Enforced,
         docker: false,
-        engines: vec![EngineInput {
-            id: rec.id.clone(),
-            upstream_version: rec.version.clone(),
-            sha256: rec.executable_sha256.clone(),
-            endpoint: rec.endpoint.clone(),
-            platform: rec.platform.clone(),
-            translation: (rec.platform == "darwin-arm64").then(|| "rosetta2".to_string()),
-            storage: rec.storage,
-            signature_status: "pinnedOnly".into(),
-            docker: false,
-            notes: vec![EngineNote::UnverifiedEngine],
-        }],
+        engines,
         resources,
         terraform: p.infra.terraform_fidelity.clone(),
     };
     let report = fidelity::build(&input)?;
     let bytes = fidelity::canonical_bytes(&report)?;
-    let path = run.sup.paths.fidelity();
+    let path = match run {
+        Some(run) => run.sup.paths.fidelity(),
+        None => p.supervisor(env).paths.fidelity(),
+    };
     write_private(&path, &bytes)?;
     let human = fidelity::render_human(&report, &|_| "AWS emulator");
     let j = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-    Ok((json!({"path": path, "healthy": report.healthy(), "report": j}), format!("{human}\n")))
+    // The emulator's own cell where the sandbox stands in for it (C12-9: the GCP
+    // emulator cannot run functions).
+    let emulator: serde_json::Map<String, Value> = infra_functions::classes(&infra_functions::substituted(target, plan_doc))
+        .into_iter()
+        .filter_map(|(r, _, e)| e.map(|e| (r, json!(e))))
+        .collect();
+    Ok((json!({"path": path, "healthy": report.healthy(), "report": j, "emulatorClasses": emulator}), format!("{human}\n")))
 }
 
 // ---------------------------------------------------------------------------

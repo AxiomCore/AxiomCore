@@ -1713,7 +1713,7 @@ mod tests {
             config.image_build = gcp_image_build(false, &contexts);
             let gcp = infra_gcp::GcpDriver::new(config).unwrap();
             for bad in [None, Some("http://192.168.1.20:4588"), Some("https://compute.googleapis.com")] {
-                let err = gcp.endpoints(&ctx(ProviderKind::Gcp, bad)).err().expect("refused");
+                let Err(err) = gcp.endpoints(&ctx(ProviderKind::Gcp, bad)) else { panic!("{bad:?}: refused") };
                 assert!(err.provider_code.starts_with("EmulatedEndpoint"), "{bad:?}: {}", err.provider_code);
             }
             let ok = gcp.endpoints(&ctx(ProviderKind::Gcp, Some("http://127.0.0.1:4588"))).unwrap();

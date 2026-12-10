@@ -366,6 +366,17 @@ impl Project {
         Ok(e)
     }
 
+    /// IF10 (DC10-15): the environment the engine commands drive. As
+    /// [`Self::emulated`], except that a live environment of an
+    /// `axiomCloud`-only plan is allowed: Axiom Cloud is reached with the
+    /// user's own session (`infra_axiom`), so `AIN112` is lifted for it only.
+    pub(super) fn engine_environment(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
+        match self.plan().environment(env) {
+            Some(e) if e.mode == PlanMode::Live && super::infra_axiom::axiom_only(self.plan()) => Ok(e),
+            _ => self.emulated(env),
+        }
+    }
+
     pub(super) fn store(&self) -> std::result::Result<LocalStateStore, Fail> {
         Ok(LocalStateStore::new(self.root().join(".axiom/infrastructure/state"))?)
     }
@@ -465,6 +476,8 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
             Some(ProviderKind::Gcp) => SbProvider::Gcp,
             // The local provider realises its kinds itself (AIN201).
             Some(ProviderKind::Local) => continue,
+            // IF10 (DC10-15): Axiom Cloud realises its kinds (no sandbox class).
+            Some(ProviderKind::AxiomCloud) => continue,
             other => {
                 return Err(Fail::new(
                     "AXINFRA_PROVIDER_UNBOUND",
@@ -481,7 +494,7 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
 
 /// The engine target of an emulated environment.
 pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Target, Option<Running>), Fail> {
-    let penv = p.emulated(env)?;
+    let penv = p.engine_environment(env)?;
     let plan = p.plan();
     check_classes(plan)?;
     // Image builds (IF9 DC9-16/17): the package contexts of this environment
@@ -521,6 +534,18 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
             ProviderKind::Gcp => {
                 let mut b = gcp_binding(plan, penv, &prov.id, &contexts)?;
                 b.driver = Arc::new(infra_local::Routed::new(b.driver, local.clone()));
+                t.providers.insert(prov.id.clone(), b);
+            }
+            // IF10 (DC10-16): an emulated environment whose sandbox is the
+            // local Axiom Cloud: the plane's own session; workload and
+            // migration rows on the local engine.
+            ProviderKind::AxiomCloud if penv.mode == PlanMode::Emulated && super::infra_sandbox_axiom::claims(p.root(), plan, env) => {
+                let b = super::infra_sandbox_axiom::binding(p.root(), plan, penv, &prov.id, local.clone())?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            // IF10 (DC10-15): Axiom Cloud with the user's session.
+            ProviderKind::AxiomCloud => {
+                let b = super::infra_axiom::binding(p.root(), plan, penv, &prov.id)?;
                 t.providers.insert(prov.id.clone(), b);
             }
             other => {
@@ -1226,6 +1251,15 @@ pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::res
         if let Some(d) = digest {
             r.digests.insert(w.id.clone(), d);
         }
+    }
+    // IF10 (DC10-15): an axiomCloud workload's release digest is its
+    // container input's manifest digest (the hand-off folder).
+    // (Never an image digest: without a hand-off folder, state keeps its value.)
+    for w in super::infra_axiom::axiom_workloads(plan) {
+        r.digests.remove(&w);
+    }
+    for (w, d) in super::infra_axiom::workload_digests(p.root(), plan, env)? {
+        r.digests.insert(w, d);
     }
     for res in plan.resources.iter().filter(|x| x.kind == infra_model::ResourceKind::SqlDatabase) {
         if let Some(infra_model::value::TypedValue::String(alias)) = res.property("project") {

@@ -33,7 +33,7 @@ const GROUPS = {
 // stand-in shows the difference; the checks column comes from the report.
 export const DIFFERENCES = {
   K1: { group: 'collection/v1', what: 'A read in another location can return a value up to about 60 seconds old.', local: 'Not shown: one location only.' },
-  K2: { group: 'collection/v1', what: '`query` lists up to 100 keys by prefix, then reads each key, so a page is not a consistent snapshot. The link step warns with `AIN365`.', local: 'Same behaviour.' },
+  K2: { group: 'collection/v1', what: '`query` lists up to 100 keys by prefix, then reads each key, so a page is not a consistent snapshot. The link step warns with `AIN373`.', local: 'Same behaviour.' },
   K3: { group: 'collection/v1', what: 'Workers KV keeps an item for at least 60 seconds. An `expiresAt` nearer than that is stored for 60 seconds, and Axiom hides the item on read once its own `expiresAt` has passed.', local: 'Same result on read.' },
   K4: { group: 'collection/v1', what: 'About one write per second to the same key; faster writes to one key can be throttled.', local: 'Not enforced.' },
   K5: { group: 'collection/v1', what: '`query` lists keys in ascending order only. A descending query is refused with `invalidInput`.', local: 'Same behaviour.' },

@@ -1,7 +1,7 @@
 {
   "format": "axiom-infra-conformance/v1",
   "environment": "local-workers",
-  "source": "infra-conformance local Workers run, 2026-12-09",
+  "source": "infra-conformance local Workers run, 2026-12-10",
   "kCodes": [
     {
       "id": "K1",
@@ -59,13 +59,13 @@
       "id": "BKT-PUT-02",
       "group": "bucket/v1",
       "marker": "run",
-      "outcome": "fail"
+      "outcome": "pass"
     },
     {
       "id": "BKT-PUT-03",
       "group": "bucket/v1",
       "marker": "run",
-      "outcome": "fail"
+      "outcome": "pass"
     },
     {
       "id": "BKT-PUT-04",
@@ -173,7 +173,7 @@
       "id": "BKT-LIST-02",
       "group": "bucket/v1",
       "marker": "run",
-      "outcome": "fail"
+      "outcome": "pass"
     },
     {
       "id": "BKT-LIST-03",
@@ -383,7 +383,7 @@
       "id": "COL-PUT-01",
       "group": "collection/v1",
       "marker": "run",
-      "outcome": "fail"
+      "outcome": "pass"
     },
     {
       "id": "COL-PUT-02",

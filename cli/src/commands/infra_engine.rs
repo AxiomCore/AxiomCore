@@ -31,7 +31,7 @@ use infra_engine::{
 use infra_model::change::{ChangeSet, RiskClass};
 use infra_model::codec::{Document, Timestamp};
 use infra_model::driver::Probe;
-use infra_model::enums::{Mode as PlanMode, ProviderKind};
+use infra_model::enums::{Mode as PlanMode, ProviderKind, ResourceKind};
 use infra_model::identity::InstanceIdGenerator;
 use infra_model::outputs::{ImportedOutputs, Outputs};
 use infra_model::plan::Plan;
@@ -482,7 +482,14 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 }
                 let r = run.as_ref().expect("set above");
                 let identity = aws_identity(&r.deployer)?;
-                let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, ..Default::default() };
+                // DC11-12: a notification is delivered to the sandbox's
+                // local sink, never to its declared target.
+                let notify_sink = if super::infra_notify_sink::plan_needs_sink(plan, &prov.id) {
+                    Some(super::infra_notify_sink::ensure(&r.sup.paths.root).await?)
+                } else {
+                    None
+                };
+                let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, notify_sink, ..Default::default() };
                 let driver = Arc::new(infra_aws::AwsDriver::new(identity, config));
                 let driver = Arc::new(infra_local::Routed::new(driver, local.clone()));
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(r.record.endpoint.clone()), &r.record.region, &r.record.account_id)?;
@@ -1157,6 +1164,16 @@ fn scalar(v: &infra_model::value::TypedValue) -> String {
 /// `status`: per environment, its mode, the local state, whether the plan
 /// changed since the last apply, the sandbox and the outputs file. Reads no
 /// credentials and calls no cloud.
+/// Ids of `notification` rows whose `status` attribute is
+/// `awaitingConfirmation` (an in-progress state, not a failure).
+pub(super) fn awaiting_confirmation(rows: &[infra_model::state::StateRow]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.kind == ResourceKind::Notification)
+        .filter(|r| r.attributes.iter().any(|a| a.name == "status" && matches!(&a.value, infra_model::value::TypedValue::String(s) if s == "awaitingConfirmation")))
+        .map(|r| r.id.clone())
+        .collect()
+}
+
 async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
     let plan_doc = p.plan();
     let names: Vec<String> = match named {
@@ -1188,6 +1205,8 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
             }
         }
         let interrupted = state.as_ref().is_some_and(|s| s.resources.iter().any(|r| r.status.is_intermediate()));
+        // A notification whose receiver has not confirmed yet (IF11, AWS-D56).
+        let awaiting: Vec<String> = state.as_ref().map(|s| awaiting_confirmation(&s.resources)).unwrap_or_default();
         let applied = state.as_ref().and_then(|s| s.last_plan_sha256);
         let current = applied == Some(plan_sha);
         let sup = p.supervisor(name);
@@ -1209,6 +1228,7 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
                                                     "lastChangeSha256": s.last_change_sha256.map(|d| d.to_hex())})),
             "planApplied": current,
             "interrupted": interrupted,
+            "awaitingConfirmation": awaiting,
             "sandbox": sandbox,
             "outputs": outputs.is_file().then_some(outputs),
         }));
@@ -1232,6 +1252,9 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
         };
         let sandbox_text = if sandbox.iter().any(|s| s["running"] == json!(true)) { "sandbox running" } else { "sandbox not running" };
         human.push_str(&format!("  {name:<12} emulated  {state_text}{plan_text}; {sandbox_text}\n"));
+        for id in &awaiting {
+            human.push_str(&format!("    {id}: awaitingConfirmation (the receiver has not confirmed the subscription yet)\n"));
+        }
     }
     Ok(Done::ok(json!({"namespace": plan_doc.namespace, "planSha256": plan_sha.to_hex(), "environments": rows}), human))
 }

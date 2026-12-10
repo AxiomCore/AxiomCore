@@ -39,6 +39,8 @@ pub mod infra_engine;
 pub mod infra_sandbox;
 pub mod infra_seed;
 pub mod engine_manifest;
+pub mod infra_metric_pump;
+pub mod infra_notify_sink;
 pub mod infra_show;
 pub mod infra_watch;
 pub mod frontend_wiring;

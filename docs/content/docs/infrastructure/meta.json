@@ -30,6 +30,7 @@
     "schedules",
     "object-events",
     "server-cache",
+    "cloudflare",
     "cli",
     "limits"
   ]

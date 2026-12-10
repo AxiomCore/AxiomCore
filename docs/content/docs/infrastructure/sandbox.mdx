@@ -90,6 +90,7 @@ compile and has several sandboxes, name one with `--env`.
 | `aws` | The AWS emulator, managed by the CLI. |
 | `gcp` | Not available yet. `up` fails with `AXINFRA_ENGINE_PLATFORM`. |
 | `local` | Runs beside the sandbox, not in it. See [Local development](/infrastructure/local-development). |
+| `cloudflare` | Local Workers: no emulator process, data in the environment's `workers-state` folder, and `axiom run` serves the Worker on loopback. Verified locally only. See [Cloudflare](/infrastructure/cloudflare#run-it-locally). |
 
 Every resource has a **sandbox class** that says how the sandbox realises it.
 `up` and `plan` check every resource's class first. A resource the sandbox
@@ -112,6 +113,7 @@ before any emulator is installed or started.
 | --- | --- |
 | `emulated` | The emulator implements the service's API. |
 | `localEngine` | A real engine runs on your machine instead of the emulator. |
+| `localWorkers` | On `cloudflare`: a local Cloudflare stand-in keeps the R2, Queues, KV or D1 data for the Worker that `axiom run` serves. |
 | `unsupported` | The sandbox cannot run the resource; plans that use it are refused. |
 
 ```text title="Output: a project with a cache"

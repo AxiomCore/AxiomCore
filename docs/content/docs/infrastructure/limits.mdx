@@ -39,8 +39,9 @@ later.
 The items below are planned. None of them can be used today, and the compiler
 refuses each one with `AIN112`.
 
-- Provisioning a workload in the cloud, and workload runtimes other than
-  containers.
+- Provisioning a workload in the cloud, and the `function` workload runtime.
+  `WorkloadRuntime.worker` is available on a `cloudflare` provider; see
+  [Cloudflare](/infrastructure/cloudflare).
 - Reading a frontend's public configuration, other than a contract's base URL,
   from infrastructure outputs (`[configuration.<name>]`). A base URL can be
   read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
@@ -51,12 +52,13 @@ refuses each one with `AIN112`.
 - Networks, ingress, hostnames, certificates, registries, identity providers,
   sites, alerts and notifications.
 - Provider-native resources (`native`, and `external native`).
-- Provider kinds other than `aws`, `gcp` and `local`, and environment instances.
+- Provider kinds other than `aws`, `gcp`, `local` and `cloudflare`, and
+  environment instances.
 </StatusNote>
 
 | Refused word or form | Code |
 | --- | --- |
-| `WorkloadRuntime.function`, `WorkloadRuntime.worker` | `AIN112` |
+| `WorkloadRuntime.function` | `AIN112` |
 | `workload` arguments `labels`, `name`, `network`, `on`, `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
@@ -66,7 +68,7 @@ refuses each one with `AIN112`.
 | `alert`, `notification` | `AIN112` |
 | `native` | `AIN112` |
 | `environment(instances:)` | `AIN112` |
-| `ProviderKind.axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
+| `ProviderKind.axiomCloud`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
 | `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |
 
@@ -75,6 +77,13 @@ tables are available as Experimental features; see
 [Live environments](/infrastructure/live-environments). Commands that run
 only against an emulated environment, such as `axiom infra sandbox up`, refuse
 a live one with `AIN231`, which is permanent, not a later release.
+
+The `cloudflare` provider kind is Experimental and verified on emulators and
+local Workers only. It realises `bucket`, `queue`, `collection`,
+`sqlDatabase` with `SqlEngine.d1` and Worker workloads; any other kind on it
+is `AIN201`. On Cloudflare, `deadLetter` on a queue is refused at apply with
+`AXINFRA_CHANGE_UNSUPPORTED`, a Worker cannot consume a queue, and a backend
+cannot bind D1 yet. See [Cloudflare](/infrastructure/cloudflare#limits).
 
 `domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any
 other unknown word is `AIN110` with the nearest known word.

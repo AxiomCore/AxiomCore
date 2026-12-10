@@ -291,7 +291,7 @@ codes are stable.
 | Code | Message | Severity | What to do |
 | --- | --- | --- | --- |
 | `AIN200` | `{Constructor}` options need a `{kind}` provider; `{resource}` is realised by `{provider}` (`{kind}`) | error | Use the constructor for the resource's provider. |
-| `AIN201` | Provider fit: `{feature or value}` is not supported by `{provider kind}` for `{resource}` (`{reason}`) | error | Change the value or the provider. |
+| `AIN201` | Provider fit: `{feature or value}` is not supported by `{provider kind}` for `{resource}` (`{reason}`) | error | Change the value or the provider. On `cloudflare`, only `bucket`, `queue`, `collection`, `sqlDatabase` with `SqlEngine.d1` and `WorkloadRuntime.worker` workloads are realised; `SqlEngine.d1` and `WorkloadRuntime.worker` need a `cloudflare` provider. See [Cloudflare](/infrastructure/cloudflare#what-each-kind-becomes). |
 | `AIN202` | `subscription` wires resources on different provider kinds (`{topic}` on `{a}`, `{queue}` on `{b}`) | error | Put the topic and queue on the same provider kind. |
 | `AIN203` | No provider declared, or `{n}` providers declared and none (or more than one) has `default: true` | error | Declare a provider, and mark one `default: true` when there are several. |
 | `AIN204` | Unknown option constructor `{name}` for `{kind}`; it applies to `{other kind}` | error | Use the constructor for the resource's provider kind; an unknown constructor argument is `AIN121`. See [Provider options](/infrastructure/declarations#provider-options). |
@@ -417,9 +417,13 @@ text form is `error[{code}]: {subject}: {message}`. See
 | `AIN340`, `AIN341` | As for the backend codes above, checked again against the contract the backend is linked with | error | Rebuild the backend. |
 | `AIN343` | Secret source for `{name}` (`{export}`) is not allowed on host hosted; hosted backends read axiom-cloud secrets only, and binding an infrastructure secret there is available in a later release. Also: Secret source (a `credential` configuration value) is not allowed on host hosted; declare a secret for `{name}` instead of a credential value | error | Hosted targets cannot read an imported secret yet. A `credential` field in a resource's own configuration is refused on hosted; an `httpClient` resource with no secret is not, and gets an empty credential. |
 | `AIN350` | `{workload}` requests `{grants}`, not approved in `{env}` | error | Plan and apply the environment so the change set approves the grants, then link again. |
-| `AIN360` | Workload `{id}`: runtime `{runtime}` is available in a later release | error | Use `WorkloadRuntime.container`. |
-| `AIN361` | Workload `{workload}`: the host cannot honour `{requirement}` | error | Remove the capability or binding the target cannot run. |
+| `AIN360` | Workload `{id}`: runtime `{runtime}` is available in a later release. Also: Workload `{id}`: target `cloudflare-workers` is unavailable in `{env}` (hosted certification pending); link an emulated environment | error | Use `WorkloadRuntime.container`. For a Worker, link an emulated environment: hosted Cloudflare is pending. |
+| `AIN361` | Workload `{workload}`: the host cannot honour `{requirement}` | error | Remove the capability or binding the target cannot run. On a Worker, `{requirement}` is a capability name: `multipart`, `presignedUrls`, `conditionalWrites` or `queueConsumer`. See [Cloudflare](/infrastructure/cloudflare#what-a-worker-binding-cannot-do). |
 | `AIN362` | Binding `{name}` → `{kind}` `{id}` on `{provider}`: there is no adapter, a cache needs an emulator this development host does not run, or a GCP collection has no emulator. When starting: `{name}` needs the `{provider}` adapter, which this Axiom server does not include yet | error | The development host serves storage and `app` bindings only. Remove the call or use a hand-written resource. |
+| `AIN362` (D1) | Binding `{name}` → sqlDatabase `{id}` on cloudflare: there is no sqlDatabase/d1 adapter; the backend database profile is PostgreSQL-only | error | Do not bind the D1 database from a backend yet. |
+| `AIN363` | Binding `{name}` → `{kind}` `{id}` on `{provider}`: a Worker workload receives native Cloudflare bindings and httpClient remotes only, never an AWS or GCP resource | error | Bind a resource on the `cloudflare` provider, or run the backend on a container workload. |
+| `AIN365` | Binding `{resource}`: query on Workers KV lists keys, then reads each, so it is not a consistent snapshot (requires `consistentQuery`) | warning | No action needed if the backend can accept it; otherwise keep the data in a store with consistent queries. |
+| `AIN366` | Backend resources `{list}` all derive the Worker binding name `{name}`; rename one of them | error | Rename one of the backend resources. |
 | `AIN372` | Hosted backend uses `{name}` (`{kind}` `{id}`), which needs egress the hosted platform does not allow yet | error | Use the `development` or `local-postgres` target. |
 | `AIN382` | `{n}` configuration values (`{bytes}` bytes of names) exceed the hosted limit | error | Bind fewer values for the hosted target. |
 | `AIN384` | Generated file `{file}` was edited by hand; the edit was discarded | warning | Do not edit generated files. |
@@ -582,6 +586,7 @@ stable.
 | `AXINFRA_CHANGE_CYCLE` | Dependency cycle: `{a} -> {b} -> {a}` | Remove one of the references that form the cycle. |
 | `AXINFRA_CHANGE_UNRESOLVED` | A value could not be resolved: a missing parameter or attribute | Give the parameter a value in the environment, or apply the resource that provides the attribute. |
 | `AXINFRA_CHANGE_UNSUPPORTED` | The change asks for something the engine does not do, such as a rename, a replacement that must first delete a retained resource, or a property the provider cannot change | Change the declaration, or destroy the resource and apply again. |
+| `AXINFRA_CHANGE_UNSUPPORTED` (Cloudflare queue) | `queue.{name}`: `deadLetter` not supported for a queue on cloudflare (not portable); remove it from the declaration | Remove `deadLetter` from the queue. See [Cloudflare](/infrastructure/cloudflare#limits). |
 
 ### Apply, drift and outputs
 
@@ -594,7 +599,7 @@ stable.
 | `AXINFRA_OUTPUTS_MISSING` | `{env}` has no outputs yet; run `axiom infra apply --env {env}` | Apply the environment first. |
 | `AXINFRA_PROVIDER_ERROR` | A provider call failed: `{category}`, with the provider's message | Read the message. In the sandbox, `axiom infra sandbox logs` shows the emulator's side. |
 | `AXINFRA_PROVIDER_UNMAPPED` | The provider returned an error code the driver does not know | Report it, with the message. |
-| `AXINFRA_PROVIDER_UNBOUND` | Provider `{p}` (`{kind}`) has no driver in this build; or `{env}` declares no AWS or GCP provider; there is nothing to start | Use a provider kind the command supports. |
+| `AXINFRA_PROVIDER_UNBOUND` | Provider `{p}` (`{kind}`) has no driver in this build; or `{env}` declares no AWS, GCP or Cloudflare provider; there is nothing to start. Also: the Cloudflare API client is not available in this build | Use a provider kind the command supports. Hosted Cloudflare is pending: use an emulated environment for a `cloudflare` provider. |
 | `AXINFRA_EXTERNAL_MISSING` | `{dependent}` depends on external `{external}`, and `{id}` was not found; Axiom never creates an external resource. Create it (or fix the id) first. Nothing was planned or applied | Create the resource or fix its `id`, then plan again. See [External resources](/infrastructure/external-resources). |
 | `AXINFRA_ADOPT_ABSENT` | `axiom infra adopt`: nothing exists at the given identifier | Check the identifier, region and account. |
 | `AXINFRA_ADOPT_MISMATCH` | `axiom infra adopt`: observed properties differ from the declaration: `{names}` | Change the declaration or the resource so that they match, then adopt again. |
@@ -623,6 +628,7 @@ stable.
 | --- | --- | --- |
 | `AXINFRA_CREDENTIALS` | No credential found for provider `{p}`; it names the sources tried, never their contents. Also: a login has expired, or a CI role is set but the GitHub Actions OIDC variables are not | Sign in (`aws sso login`, `gcloud auth application-default login`), or give the job `permissions: id-token: write`. See [Live environments](/infrastructure/live-environments#credentials-on-a-developer-machine). |
 | `AXINFRA_ACCOUNT_MISMATCH` | Provider `{p}`: the credential is for account or project `{a}`, but `{env}` declares `{b}`; or the project cannot be read with this credential | Select the profile or login for the environment's account. See [The account guard](/infrastructure/live-environments#the-account-guard). |
+| `AXINFRA_CI_CREDENTIAL_UNSUPPORTED` | Cloudflare API tokens cannot be federated from CI, and stored deploy tokens are not allowed; run the Cloudflare apply from a workstation | Run `axiom infra apply` for a `cloudflare` provider outside CI. A CI `plan` is allowed. |
 | `AXINFRA_ENDPOINT_OVERRIDE` | `{env}` is a live environment, which always uses the provider's public endpoints; unset `{variables}` (endpoint overrides apply to emulated environments only, on loopback) | Unset the named variables, such as `AWS_ENDPOINT_URL`, for live commands. The command refuses before it reads any credential. See [The account guard](/infrastructure/live-environments#the-account-guard). |
 
 ### Documents
@@ -662,6 +668,7 @@ stable.
 | `AXINFRA_SANDBOX_CONFIG_DRIFT` | The emulator does not reflect its configuration. Or: a sandbox for `{env}` made by an earlier version of the CLI is at `{path}`; it is stale. Run `axiom infra sandbox destroy --env {env}` to stop and remove it, then run the command again | For a configuration mismatch, run `axiom infra sandbox down`, then `up`. For a stale sandbox, run the `destroy` command shown. See [A sandbox made by an earlier CLI](/infrastructure/sandbox#a-sandbox-made-by-an-earlier-cli). |
 | `AXINFRA_SANDBOX_INSPECT` | `sandbox show` or `purge` refused the request or could not read the data: `{input}` is not a resource of this project; names more than one resource; `{resource}` is not applied yet in `{env}`; `show` has no view for the kind; an option does not apply to the resource; --reveal applies to secrets only; --reveal prints a secret value only to a terminal; purge empties queues only | Do what the message says. See [Look inside the sandbox](/infrastructure/sandbox-inspect). |
 | `AXINFRA_SANDBOX_IO` | A sandbox file or local HTTP call failed. Also: `{file}` exists; --out writes a new file only | Check the permissions and free space of `.axiom/infrastructure/.sandbox`. Give `--out` a path that does not exist. |
+| `AXINFRA_WORKER_LOOPBACK` | A local Worker serves on a loopback address only (got `{host}`) | `axiom run` serves a Worker on `127.0.0.1`; do not change its address. |
 | `AXINFRA_SEED_KIND` | `{file}`: a `{kind}` takes no seed data; seeds are for bucket, collection, queue and secret | Remove the seed file. See [Seed data](/infrastructure/seeds). |
 | `AXINFRA_SEED_INVALID` | `{file}` (at `{field}`): `{reason}`, such as not JSON, an unknown field, a missing key field, a duplicate key or `dedup`, a resource that is not in the plan or is imported, a file outside the project, a size limit, or a live environment. Never shows a seeded value | Fix the seed file as the message says. |
 
@@ -676,6 +683,34 @@ exits with status 2. See [Test on a sandbox](/infrastructure/testing-on-a-sandbo
 | `AXINFRA_TEST_NO_INFRASTRUCTURE` | `{backend}` imports no infrastructure; `--sandbox` tests a backend that does. Run `axiom test` without it | Run `axiom test` without `--sandbox`. |
 | `AXINFRA_TEST_REMOTE_SUITE` | a sandbox run tests the local backend only: suite baseUrl is not a loopback address: `{suite}` (`{url}`) | Remove the suite's `baseUrl`, point it at a loopback address, or leave the suite out with `--tag`. |
 | `AXINFRA_TEST_BACKEND` | start the backend: `{error}`; or the backend exited with code `{n}` before it served; or the backend did not listen on port `{port}` within 180 s, followed by the end of its log | Read the log lines. Run the backend with `axiom run` to see the failure. |
+
+## Cloudflare provider codes (`CF_`)
+
+A failed call on a `cloudflare` provider carries one of these provider codes
+beside the resource's `AXINFRA` code. The Cloudflare provider is Experimental
+and verified on emulators and local Workers only. See
+[Cloudflare](/infrastructure/cloudflare#provider-error-codes).
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `CF_UNAVAILABLE` | The Cloudflare API could not be reached; nothing was sent | Try again. |
+| `CF_TIMEOUT` | A read got no answer in time | Try again. |
+| `CF_INDETERMINATE` | A change may have been sent but got no complete answer | Run the command again; the engine reads the resource before it acts. |
+| `CF_THROTTLED` | Cloudflare is rate limiting the token | Wait, then try again. |
+| `CF_SERVER_ERROR` | Cloudflare answered with a server error before accepting the request | Try again. |
+| `CF_UNAUTHORIZED` | The token is not allowed to do this (scope, account or expiry) | Use a token with the needed permissions on the declared account. |
+| `CF_NOT_FOUND` | No such entity; on delete, it is already gone | Check the identifier. |
+| `CF_ALREADY_EXISTS` | An entity with this name already exists in the account | Remove or rename it, or adopt it. |
+| `CF_CONFLICT` | The entity changed since it was read | Run the command again. |
+| `CF_BUCKET_NOT_EMPTY` | The R2 bucket still holds objects; Cloudflare refuses to delete it | Empty the bucket, or keep it with a removal policy. |
+| `CF_INVALID` | Cloudflare refused the request as invalid | Read the message. |
+| `CF_PROPERTY_UNSUPPORTED` | A property the Cloudflare driver does not apply | Remove the property from the declaration. |
+| `CF_DELETE_UNOWNED` | The entity is not owned by this project and environment, so it is not deleted | Remove it yourself if it is no longer needed. |
+| `CF_ZONE_NOT_IN_ACCOUNT` | An `ingress` names a zone that is not in the account | Set the provider's `zone` to a zone in the account. |
+| `CF_RELEASE_V1`, `CF_RELEASE_MISMATCH`, `CF_BINDINGS_MISMATCH` | The Worker release is an old format, is not the planned release, or does not match `worker-bindings.json` | Package the backend again, then plan again. |
+| `CF_CONFIG_REFERENCE_MISMATCH`, `CF_BINDING_NAME_COLLISION`, `CF_SECRET_MISSING` | A Worker configuration reference is not bound exactly once, a binding name is used twice, or a secret has no value | Fix the workload's configuration and secrets. |
+| `CF_ORIGIN_REFUSED`, `CF_NO_CREDENTIAL` | This build cannot call the real Cloudflare API, or no token was found | Hosted Cloudflare is pending; use an emulated environment. |
+| `CF_HTTP_{status}` | An answer the driver does not map | Report it, with the message. |
 
 ## Other diagnostic code families
 

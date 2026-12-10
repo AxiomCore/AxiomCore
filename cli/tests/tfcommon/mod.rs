@@ -3,6 +3,8 @@
 //! Mac defaults of the infrastructure workspace.
 //!
 //! Environment:
+//! * `INFRA_WS`: the infrastructure workspace root holding `engines/`,
+//!   `scratch/` and `tmp/` (default: the Mac's);
 //! * `INFRA_TOFU_BIN`: OpenTofu 1.13.11 (default: the workspace's managed engine);
 //! * `INFRA_SCRATCH`: scratch directory; its `plugin-cache` is shared;
 //! * `INFRA_PG_BIN`: PostgreSQL 17 `bin` directory (default `/opt/homebrew/bin`);
@@ -15,14 +17,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const WS: &str = "/Volumes/ExternalSSD/axiom-infra-dev";
+const MAC_WS: &str = "/Volumes/ExternalSSD/axiom-infra-dev";
+
+/// The workspace root: `INFRA_WS`, else the Mac's.
+fn ws() -> PathBuf {
+    std::env::var("INFRA_WS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(MAC_WS))
+}
 
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME"))
 }
 
 pub fn engines() -> PathBuf {
-    PathBuf::from(WS).join("engines")
+    ws().join("engines")
 }
 
 pub fn tofu() -> PathBuf {
@@ -30,7 +37,7 @@ pub fn tofu() -> PathBuf {
 }
 
 pub fn scratch() -> PathBuf {
-    let p = std::env::var("INFRA_SCRATCH").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(WS).join("scratch/TFCLI"));
+    let p = std::env::var("INFRA_SCRATCH").map(PathBuf::from).unwrap_or_else(|_| ws().join("scratch/TFCLI"));
     std::fs::create_dir_all(&p).unwrap();
     p
 }
@@ -39,7 +46,7 @@ pub fn scratch() -> PathBuf {
 /// is the shared provider cache (so providers are not fetched per test).
 pub fn cli_tmp() -> PathBuf {
     // Short: providers' Unix sockets live below it (104-byte limit on macOS).
-    let t = PathBuf::from(WS).join("tmp/tfc");
+    let t = ws().join("tmp/tfc");
     std::fs::create_dir_all(scratch().join("plugin-cache")).unwrap();
     for runner in ["axiom-tf", "axiom-tfc"] {
         let d = t.join(runner);
@@ -307,7 +314,7 @@ impl FlociGcp {
     pub fn start() -> FlociGcp {
         let jar = std::env::var("INFRA_FLOCI_GCP_JAR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(WS).join("scratch/R-OBJ-GCP/floci-gcp-src/target/quarkus-app/quarkus-run.jar"));
+            .unwrap_or_else(|_| ws().join("scratch/R-OBJ-GCP/floci-gcp-src/target/quarkus-app/quarkus-run.jar"));
         let java = std::env::var("INFRA_JAVA").unwrap_or_else(|_| "/opt/homebrew/opt/openjdk/bin/java".into());
         let port = free_port();
         let dir = test_dir(&format!("floci-gcp-{port}"));

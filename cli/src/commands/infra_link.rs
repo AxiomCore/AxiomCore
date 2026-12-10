@@ -1155,14 +1155,23 @@ pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance
 /// first apply) or whose link refuses is left out, and the engine keeps the
 /// state row's `launch`. Nothing is printed or written.
 pub async fn launch_configurations(infra: &InfraProject, environment: &str) -> Result<BTreeMap<String, TypedValue>> {
+    Ok(launch_and_concurrency(infra, environment).await?.0)
+}
+
+/// [`launch_configurations`], plus (INT10, DC10-4 / AIN370) each container
+/// workload's requests per instance when its backend has sandbox actions
+/// (`1`: one invocation per instance). Workloads without sandbox actions are
+/// absent (the driver's default applies).
+pub async fn launch_and_concurrency(infra: &InfraProject, environment: &str) -> Result<(BTreeMap<String, TypedValue>, BTreeMap<String, i64>)> {
     use axiom_lib::infrastructure::link::launch::{self, LaunchHost, LaunchInput};
     let mut out = BTreeMap::new();
+    let mut concurrency = BTreeMap::new();
     let containers: Vec<_> = infra.plan.workloads.iter().filter(|w| w.runtime == axiom_lib::infrastructure::enums::WorkloadRuntime::Container).collect();
     if containers.is_empty() {
-        return Ok(out);
+        return Ok((out, concurrency));
     }
-    let Some(outputs) = read_outputs(&environment_dir(&infra.root, environment, None))? else { return Ok(out) };
-    let Some(penv) = infra.plan.environments.iter().find(|e| e.name == environment) else { return Ok(out) };
+    let Some(outputs) = read_outputs(&environment_dir(&infra.root, environment, None))? else { return Ok((out, concurrency)) };
+    let Some(penv) = infra.plan.environments.iter().find(|e| e.name == environment) else { return Ok((out, concurrency)) };
     let backends = projects_of_kind(infra, "backend")?;
     let staging = tempfile::tempdir()?;
     let mut built: BTreeMap<String, BackendBuilt> = BTreeMap::new();
@@ -1175,6 +1184,9 @@ pub async fn launch_configurations(infra: &InfraProject, environment: &str) -> R
             built.insert(alias.clone(), build_backend(dir, &import, Some(&out)).await?);
         }
         let backend = &built[alias];
+        if backend.plan.actions.values().any(|a| matches!(a.implementation, axiom_lib::backend::Implementation::Sandbox { .. })) {
+            concurrency.insert(w.id.clone(), 1);
+        }
         let siblings_owned = sibling_contracts(infra, backend)?;
         let siblings: Vec<SiblingInput<'_>> =
             siblings_owned.iter().map(|(alias, directory, contract)| SiblingInput { alias, directory, contract: contract.as_ref() }).collect();
@@ -1212,7 +1224,7 @@ pub async fn launch_configurations(infra: &InfraProject, environment: &str) -> R
         }
         out.insert(w.id.clone(), TypedValue::String(fragment.to_string()));
     }
-    Ok(out)
+    Ok((out, concurrency))
 }
 
 #[cfg(test)]

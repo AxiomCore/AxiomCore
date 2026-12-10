@@ -898,6 +898,17 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     if !retained.is_empty() {
         human.push_str(&format!("Retained (left in the cloud, rows removed): {}\n", retained.join(", ")));
     }
+    // IF9 ENG-STAB (DC9-5), shown at INT10: network rows kept widened because
+    // a dependent did not succeed; the next apply narrows them.
+    if !summary.widened.is_empty() {
+        base["widened"] = json!(summary.widened);
+        for (net, deps) in &summary.widened {
+            human.push_str(&format!(
+                "Widened: {net} keeps its old and new rules because {} did not finish; the next `axiom infra apply` narrows it.\n",
+                deps.join(", ")
+            ));
+        }
+    }
     if summary.is_waiting() {
         human.push_str(&format!(
             "Waiting: {} row(s) are not finished yet ({}); every other row was applied. Run `axiom infra apply --wait` to finish them; `axiom infra dns` lists records to publish.\n",
@@ -1284,12 +1295,13 @@ pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::res
 /// workload's launch configuration ([`infra_link::launch_configurations`]),
 /// when the environment's outputs give every value.
 pub(super) async fn with_launch(p: &Project, env: &str, release: Option<Release>) -> std::result::Result<Option<Release>, Fail> {
-    let launch = infra_link::launch_configurations(&p.infra, env).await.map_err(Fail::cli)?;
-    if launch.is_empty() {
+    let (launch, concurrency) = infra_link::launch_and_concurrency(&p.infra, env).await.map_err(Fail::cli)?;
+    if launch.is_empty() && concurrency.is_empty() {
         return Ok(release);
     }
     let mut r = release.unwrap_or_default();
     r.launch = launch;
+    r.concurrency = concurrency;
     Ok(Some(r))
 }
 

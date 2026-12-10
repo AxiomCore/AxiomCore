@@ -297,7 +297,7 @@ mod tests {
                 assert!(m < line_of(out, "migration.main") && line_of(out, "migration.main") < line_of(out, "workload.api"), "{provider}:\n{out}");
                 assert!(line_of(out, "sqlDatabase.main") < m, "{provider}:\n{out}");
             }
-            // AWS: the routed workload follows its ingress in the route phase (E-D95).
+            // AWS: the routed workload follows its ingress in the route phase (E-D104).
             let wl_phase = if provider == ProviderKind::Aws { "5/7 route" } else { "4/7 rollout" };
             assert!(line_of(&progress, wl_phase) < line_of(&progress, "workload.api"), "{progress}");
         }

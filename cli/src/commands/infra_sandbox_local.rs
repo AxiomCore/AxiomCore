@@ -374,6 +374,28 @@ impl RolloutOps for LocalSlots {
     }
 }
 
+/// The workload logins the migration runner declared for `database` (a
+/// `sqlDatabase.<db>` row id): the `workloadRoles` attribute of the
+/// environment's `migration.<db>` row in local state. Empty when there is no
+/// state, no row or no such attribute. `axiom run` declares exactly these
+/// when it re-runs the migration (DBOBS `with_workload_roles`), so the
+/// observer exempts only them (INT10: ADB603 on the sandbox login `api`).
+pub fn declared_workload_roles(infra_root: &Path, env: &str, database: &str) -> Vec<String> {
+    use infra_engine::StateStore;
+    let Some(db) = database.strip_prefix("sqlDatabase.") else {
+        return Vec::new();
+    };
+    let migration = infra_engine::migration::migration_id(db);
+    let state = infra_engine::LocalStateStore::new(infra_root.join(".axiom/infrastructure/state")).ok().and_then(|s| s.read(env).ok().flatten());
+    let Some(row) = state.as_ref().and_then(|s| s.resources.iter().find(|r| r.id == migration)) else {
+        return Vec::new();
+    };
+    match row.attributes.iter().find(|a| a.name == "workloadRoles").map(|a| &a.value) {
+        Some(TypedValue::List(v)) => v.iter().filter_map(|x| if let TypedValue::String(s) = x { Some(s.clone()) } else { None }).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// `instances.min` of a workload's desired properties (default 1).
 pub fn min_instances(desired: &Properties) -> u32 {
     match desired.get("instances") {

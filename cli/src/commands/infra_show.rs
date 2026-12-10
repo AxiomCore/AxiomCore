@@ -508,12 +508,25 @@ pub(super) async fn run_show(start: &Path, env: Option<&str>, req: &ShowRequest,
 
 /// `axiom infra sandbox purge <queue>`: SQS `PurgeQueue` with the deployer
 /// key, after a terminal confirmation or `--yes` (DC5-9).
+/// The suffix that names a queue's dead-letter queue to `purge`.
+const DEAD_LETTER_SUFFIX: &str = ".deadLetter";
+
+/// Physical name of the SQS dead-letter queue the AWS driver creates for a queue.
+fn dead_letter_name(queue: &str) -> String {
+    infra_aws::kinds::queue::dlq_name(queue, queue.ends_with(".fifo"))
+}
+
 pub(super) async fn run_purge(start: &Path, env: Option<&str>, resource: &str, yes: bool) -> Res {
     let p = Project::load(start)?;
     let env = p.environment(env)?;
     super::infra_sandbox::refuse_stale(p.root(), &env)?;
     p.emulated(&env)?;
-    let id = match resolve(p.plan(), resource)? {
+    // `<queue>.deadLetter` empties the queue's dead-letter queue (C11-6).
+    let (base_input, dead_letter) = match resource.strip_suffix(DEAD_LETTER_SUFFIX) {
+        Some(base) if !base.is_empty() => (base, true),
+        _ => (resource, false),
+    };
+    let id = match resolve(p.plan(), base_input)? {
         Target::Resource { id, kind: ResourceKind::Queue } => id,
         Target::Resource { id, kind } => {
             return Err(Fail::new("AXINFRA_SANDBOX_INSPECT", format!("purge empties queues only; {id} is a {}", kind.as_str())));
@@ -524,7 +537,14 @@ pub(super) async fn run_purge(start: &Path, env: Option<&str>, resource: &str, y
     if row.provider_kind != ProviderKind::Aws {
         return Err(Fail::new("AXINFRA_SANDBOX_INSPECT", format!("purge is offered for AWS queues only; {id} is on {}", row.provider_kind.as_str())));
     }
-    let phys = row.physical_name.clone();
+    let (id, phys) = if dead_letter {
+        if !row.properties.iter().any(|p| p.name == "deadLetter") {
+            return Err(Fail::new("AXINFRA_SANDBOX_INSPECT", format!("{id} has no deadLetter queue; purge {id} itself")));
+        }
+        (format!("{id}{DEAD_LETTER_SUFFIX}"), dead_letter_name(&row.physical_name))
+    } else {
+        (id, row.physical_name.clone())
+    };
     let base = json!({"environment": env, "resource": id, "physicalName": phys});
     if !yes {
         let interactive = std::io::stdin().is_terminal() && std::env::var_os("CI").is_none();
@@ -846,5 +866,12 @@ mod tests {
         let h = render(&doc);
         assert!(h.contains("received 2x") && h.contains("in flight") && h.contains("Note: unverifiedEngine"), "{h}");
         assert_eq!(plain_item(&json!({"id": {"S": "a"}, "n": {"N": "3"}, "m": {"M": {"x": {"BOOL": true}}}})), json!({"id": "a", "n": 3, "m": {"x": true}}));
+    }
+
+    #[test]
+    fn a_dead_letter_purge_names_the_driver_dead_letter_queue() {
+        assert_eq!(dead_letter_name("obs-infra-jobs-sandbox-ab12cd"), "obs-infra-jobs-sandbox-ab12cd-dlq");
+        assert_eq!(dead_letter_name("orders-dev-x1.fifo"), "orders-dev-x1-dlq.fifo");
+        assert_eq!("jobs.deadLetter".strip_suffix(DEAD_LETTER_SUFFIX), Some("jobs"));
     }
 }

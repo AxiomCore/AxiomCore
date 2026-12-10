@@ -188,7 +188,8 @@ pub enum SandboxAction {
     ///
     /// Asks for confirmation on a terminal; without one, --yes is required.
     Purge {
-        /// Queue id or bare name, for example `queue.jobs`.
+        /// Queue id or bare name, for example `queue.jobs`; add `.deadLetter`
+        /// (`jobs.deadLetter`) to empty its dead-letter queue.
         #[arg(value_name = "QUEUE")]
         resource: String,
         /// Environment (default: the single emulated environment).

@@ -348,13 +348,13 @@ fn link_records(infra: &Path) -> String {
 // ---------------------------------------------------------------------------
 // C17-1, C17-2, C17-6 through the CLI with the AWS sandbox (Floci)
 
-/// The lifecycle project: the Stripe project without the workload. (With a
-/// workload, every changed infrastructure source makes the plan-mode link
-/// step refuse the applied outputs as stale (AIN311) until an apply, which
-/// runs that same link step; C17-6 therefore runs on its own project where
-/// only the backend changes.)
+/// The lifecycle project: the Stripe project, workload included. (INT17:
+/// SAAS-CRED stripped the workload here because a changed source made the
+/// plan-mode link step refuse the applied outputs as stale (AIN311); axiom-lib
+/// if18/PLANFIX fixes that, so every source change below plans and applies
+/// with the workload present.)
 fn lifecycle(url: &str, events: &[&str], hook: bool) -> String {
-    stripe_project(url, events, hook).replace("workload api(backend: \"backend\", runtime: WorkloadRuntime.container, ingress: Ingress.public)\n", "")
+    stripe_project(url, events, hook)
 }
 
 #[test]

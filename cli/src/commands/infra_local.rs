@@ -586,6 +586,18 @@ impl Driver for Routed {
     {
         self.pick(&identity.kind).probe(ctx, identity, attributes)
     }
+
+    /// IF17 SP-7 (INT17): vendor-returned secrets come from the cloud side;
+    /// the local engine (SQL databases) never returns one.
+    fn take_secret_output(&self, ownership: &Ownership) -> Option<infra_model::sink::SecretOutput> {
+        self.cloud.take_secret_output(ownership).or_else(|| self.local.take_secret_output(ownership))
+    }
+
+    /// IF17 SP-7 (INT17): `secret` rows are served by the cloud driver, so
+    /// its secret-version writer is the sink.
+    fn secret_sink(&self) -> Option<&dyn infra_model::sink::SecretSink> {
+        self.cloud.secret_sink()
+    }
 }
 
 /// Does every resource of `provider` in `plan` run on the local engine (so

@@ -161,7 +161,8 @@ fn amends_project_lists_promotable_instances_and_compiles() {
     ] {
         assert!(main.contains(line), "missing `{line}` in:\n{main}");
     }
-    assert!(!main.contains("aws_sqs_queue"), "a queue is not promotable:\n{main}");
+    // INT16: the AWS queue promotes (part 60 §4.4).
+    assert!(main.contains("// queue jobs(from: Terraform.aws_sqs_queue.jobs)"), "{main}");
     assert!(
         main.lines().filter(|l| !l.starts_with("//") && !l.is_empty()).all(|l| !l.contains("from:")),
         "TF6: nothing is promoted by the generated file:\n{main}"

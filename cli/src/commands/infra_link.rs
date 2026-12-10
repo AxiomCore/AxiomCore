@@ -1128,12 +1128,24 @@ pub struct FunctionLink {
     pub inputs: Option<FunctionInputs>,
 }
 
-/// The release inputs of a function package (staged files).
+/// The release inputs of a function package (staged files), and what its
+/// launch configuration needs (the Lambda or Cloud Run environment).
 #[derive(Clone)]
 pub struct FunctionInputs {
     pub contract: PathBuf,
     pub plan: PathBuf,
     pub deployment: PathBuf,
+    /// `delivery.json` (v2) as canonical JSON text, when the workload has
+    /// delivery: the function's `AXIOM_DELIVERY_CONFIG`.
+    pub delivery: Option<String>,
+    /// Each generated `INFRA_` variable of the delivery configuration and
+    /// what fills it (queue URLs, records, region, endpoint, push identity).
+    pub delivery_values: BTreeMap<String, axiom_lib::infrastructure::link::DeliveryValue>,
+    /// Platform variables of the generated environment (`AXIOM_WORKLOAD`).
+    pub environment: BTreeMap<String, String>,
+    /// Configuration variables the deployment reads that the developer
+    /// supplies (the JWT public key of a signed issuer).
+    pub configuration: BTreeSet<String>,
 }
 
 /// [`plan_mode_records`] plus the function workloads' links. The staging
@@ -1229,7 +1241,24 @@ pub async fn plan_mode_links(infra: &InfraProject, environment: &str, instance: 
             let path = dir.join("deployment.json");
             std::fs::write(&path, link::deployment_bytes(deployment))?;
             let contract = staging.path().join(alias).join("backend.axiom");
-            link.inputs = Some(FunctionInputs { plan: contract.with_extension("server.json"), contract, deployment: path });
+            let delivery = match &linked.output.delivery {
+                Some(d @ link::DeliveryOutput::V2(_)) => Some(String::from_utf8(link::delivery_bytes(d))?),
+                // v1 (Redis) runs a separate worker, which a function cannot host (AIN367).
+                _ => None,
+            };
+            let configuration = match &deployment.authentication {
+                Some(axiom_lib::backend::AuthenticationProvider::Jwt { key_env, .. }) => BTreeSet::from([key_env.clone()]),
+                _ => BTreeSet::new(),
+            };
+            link.inputs = Some(FunctionInputs {
+                plan: contract.with_extension("server.json"),
+                contract,
+                deployment: path,
+                delivery,
+                delivery_values: linked.output.delivery_values.clone(),
+                environment: linked.output.environment.clone(),
+                configuration,
+            });
         }
         functions.push(link);
     }

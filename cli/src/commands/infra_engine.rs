@@ -442,7 +442,7 @@ impl LinkInputs {
                 image: None,
                 timeout_seconds: Some(link.timeout_ms.div_ceil(1000) as u32),
                 architecture: Some(if aws { infra_functions::lambda_architecture(link.target) } else { infra_model::catalog::function_row::GCP_ARCHITECTURE }.to_owned()),
-                environment: None,
+                environment: link.inputs.as_ref().map(|i| function_environment(i, target, &link.workload)).transpose()?,
             };
             if let Some(d) = self.derived.as_mut().and_then(|ds| ds.iter_mut().find(|d| d.workload == link.workload)) {
                 d.function = Some(function);
@@ -450,6 +450,67 @@ impl LinkInputs {
         }
         Ok(())
     }
+}
+
+/// The launch configuration of a function (E2E12, closing the CLIFN gap):
+/// what `axiom run` sets for a sandbox backend, as the function's
+/// environment. `AXIOM_LAUNCH_ROLE` `http+delivery` and
+/// `AXIOM_DELIVERY_CONFIG` (delivery v2, `consumerMode` from the link step)
+/// when the workload has delivery; every generated `INFRA_` delivery
+/// variable as an engine reference to the row that fills it (resolved by
+/// the engine at apply, like any property); the platform variables; and
+/// the configuration the deployment reads that the developer supplies
+/// (only when set in this process: a public key, never a secret value).
+fn function_environment(
+    inputs: &infra_link::FunctionInputs,
+    target: &Target,
+    workload: &str,
+) -> std::result::Result<BTreeMap<String, infra_model::value::TypedValue>, Fail> {
+    use axiom_lib::infrastructure::link::DeliveryValue as V;
+    use infra_model::value::TypedValue as T;
+    let mut env: BTreeMap<String, T> = inputs.environment.iter().map(|(k, v)| (k.clone(), T::String(v.clone()))).collect();
+    if let Some(config) = &inputs.delivery {
+        env.insert("AXIOM_LAUNCH_ROLE".into(), T::String("http+delivery".into()));
+        env.insert("AXIOM_DELIVERY_CONFIG".into(), T::String(config.clone()));
+    }
+    // The AWS binding the function runs on (region and emulator endpoint).
+    let aws = target.providers.values().find(|b| b.kind == ProviderKind::Aws);
+    let unsupported = |name: &str| {
+        Fail::new(
+            "AXINFRA_CHANGE_UNSUPPORTED",
+            format!("{workload}: the delivery variable {name} has no function source yet (a GCP function is substituted in the sandbox)"),
+        )
+    };
+    for (name, value) in &inputs.delivery_values {
+        let v = match value {
+            V::Region => T::String(aws.map(|b| b.region.clone()).ok_or_else(|| unsupported(name))?),
+            V::Endpoint => match aws.and_then(|b| b.endpoint.clone()) {
+                Some(e) => T::String(e),
+                // Live: the SDK's own endpoint.
+                None => continue,
+            },
+            V::QueueUrl { queue } => T::reference(queue, "url"),
+            // The driver's dead-letter queue `<name>-dlq` beside the queue
+            // (`infra_aws::kinds::queue::dlq_name`; standard queues).
+            V::DeadLetterUrl { queue } => T::Interpolate(vec![T::reference(queue, "url"), T::String("-dlq".into())]),
+            V::Records { collection } => T::reference(collection, "name"),
+            V::BucketName { bucket } => T::reference(bucket, "name"),
+            V::Topic { .. }
+            | V::Subscription { .. }
+            | V::DeadLetterTopic { .. }
+            | V::DeadLetterSubscription { .. }
+            | V::SchedulerServiceAccount { .. }
+            | V::PushAudience { .. }
+            | V::PushServiceAccount { .. } => return Err(unsupported(name)),
+        };
+        env.insert(name.clone(), v);
+    }
+    for name in &inputs.configuration {
+        if let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+            env.insert(name.clone(), T::String(v));
+        }
+    }
+    Ok(env)
 }
 
 // ---------------------------------------------------------------------------

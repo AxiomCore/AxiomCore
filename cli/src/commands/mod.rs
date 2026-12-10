@@ -35,6 +35,7 @@ pub mod infra_link;
 pub mod infra_import;
 pub mod infra_import_grants;
 pub mod infra_local;
+pub mod infra_logfwd;
 pub mod infra_engine;
 pub mod infra_sandbox;
 pub mod infra_seed;

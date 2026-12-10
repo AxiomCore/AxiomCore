@@ -545,6 +545,33 @@ stable.
 | `AIN496` | `{ref}` needs a value only known at tier `{tier}` (identity not in evidence) | error | Capture evidence for a tier that knows the value. |
 | `AIN497` | `terraform(...)` appears twice for root `{root}`, appears inside an environment, or uses `ownership: TerraformOwnership.driven`, which is not available yet | error | Keep one top-level `terraform(...)` per root, with `ownership: TerraformOwnership.reference` or no `ownership`. |
 
+### Identity, sites and host fit
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Identity, sites and container workloads are Experimental and have been
+verified on emulators only. See [Workloads on containers](/infrastructure/workloads),
+[Identity](/infrastructure/identity) and [Sites](/infrastructure/sites).
+</StatusNote>
+
+`axiom infra check` and `axiom infra build` raise `AIN298`, `AIN299` and
+`AIN307`. The link step raises the host-fit codes in `axiom infra link`,
+`axiom infra plan` and `axiom run`, before any change; see
+[Host fit](/infrastructure/workloads#host-fit).
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN298` | Identity `{name}`: `signIn` lists SignIn.google, which needs `google: oidc(clientId:, clientSecret:)`. Or: `google:` is set but `signIn` does not list SignIn.google | error | Add `google: oidc(...)`, or add `SignIn.google` to `signIn`, or remove both. |
+| `AIN299` | Hostname `{host}` is used by `{a}` and `{b}`; a hostname points at one ingress or site | error | Give each ingress and site its own hostnames. |
+| `AIN307` | `site(frontend: "{alias}")`: unknown alias; declare [projects.`{alias}`] with kind = "frontend" in AxiomDeps.toml. Or: alias is not kind frontend (it is `{kind}`) | error | Point `frontend:` at a `[projects]` entry with `kind = "frontend"`. |
+| `AIN364` | Workload "`{workload}`" on `{host}` cannot reach `{kind}` "`{name}`": it is reachable only inside the `{provider}` network | error | Put the workload and the resource on the same provider, or bind a resource the host can reach. |
+| `AIN365` | Resource "`{resource}`" uses `{provider}` (instance-local) but workload "`{workload}`" may run `{n}` instances; bind it to a cache or set instances max 1. Or: it uses localUpload but `{host}` keeps no local disk; bind it to a bucket | error | Bind the resource to a shared service, or run one instance. |
+| `AIN366` | Action "`{action}`" timeout `{n}` ms exceeds `{limit}` ms of `{gateway}` | error | Lower the action's timeout below the gateway's limit. |
+| `AIN367` | Workload "`{workload}`": delivery.`{field}`.`{name}` needs a delivery host; `{host}` serves HTTP only | error | Run the delivery on a host that has it, such as a container on `aws` or `gcp`. |
+| `AIN368` | Route "`{path}`" -> "`{workload}`": action "`{action}`" uses `{transport}`, which `{gateway}` does not carry | error | Serve the action through a route whose gateway carries it, or change the transport. |
+| `AIN369` | Action "`{action}`" allows `{n}` bytes; `{gateway}` carries at most `{limit}` | error | Lower the action's request bound. |
+| `AIN370` | Workload "`{workload}`": sandbox actions admit one invocation per instance; concurrency set to 1 | warning | None needed; raise `instances.max` for more parallel calls. |
+| `AIN375` | Workload "`{workload}`" uses image `{image}` that was not built from this plan; plan/host match is unverified | warning, error in a protected environment | Remove `image:` from the workload's options and let the plan build the image. |
+
 ## Infrastructure engine and sandbox codes (`AXINFRA`)
 
 `axiom infra plan`, `apply`, `drift`, `destroy`, `outputs`, `status` and
@@ -587,6 +614,24 @@ stable.
 | `AXINFRA_PROVIDER_UNBOUND` | Provider `{p}` (`{kind}`) has no driver in this build; or `{env}` declares no AWS or GCP provider; there is nothing to start | Use a provider kind the command supports. |
 | `AXINFRA_ADOPT_UNOWNED` | The resource exists in the cloud and is not owned by this project and environment | Remove or rename the existing resource, or give this resource another name. |
 | `AXINFRA_ADOPT_WRITER_CONFLICT` | The change set would write a resource that another project or tool owns | Change the resource in the project that owns it. |
+
+### Containers, databases, identity and sites
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+These codes belong to Experimental features verified on emulators only. See
+[Rollouts and rollback](/infrastructure/rollouts),
+[Databases and migrations](/infrastructure/databases),
+[Sites](/infrastructure/sites) and [Axiom Cloud](/infrastructure/axiom-cloud).
+</StatusNote>
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_MIGRATION_FAILED` | The migration of `{database}` failed: the task's exit status or stop reason. No workload rolled out and nothing was narrowed or deleted | Read the reason, fix the schema release or the database, and apply again. The running version keeps serving. See [Migrations](/infrastructure/databases#migrations). |
+| `AXINFRA_ROLLOUT_UNHEALTHY` | Rollout abandoned, the candidate never got traffic (or: traffic moved back to the current version): candidate not healthy within `{timeout}`, candidate failed, or candidate unhealthy at `{n}`% traffic or while baking. On `axiomCloud`: the release did not report ready and was not activated | Fix the backend so it answers `/_axiom/ready`, then apply again. The previous version kept its traffic. See [A failed rollout](/infrastructure/rollouts#a-failed-rollout). |
+| `AXINFRA_ROLLBACK_INCOMPATIBLE` | The previous version `{id}` is not compatible with the current state: `{property}` changed since the previous version, or `{resource}`, which the previous version binds, no longer exists or is not ready. Or: there is no previous version, a rollout is in flight, or the project no longer declares the workload | Apply the previous version of the project instead with `axiom infra apply`. See [axiom infra rollback](/infrastructure/rollouts#axiom-infra-rollback). |
+| `AXINFRA_SITE_CONTENT_STALE` | The site's built folder differs from the content recorded at the last apply. From the local site server: refused at start, or 409 for a file changed since | Run `axiom infra apply` or `axiom run` to record the new content. |
+| `AXINFRA_SITE_NOT_FOUND`, `AXINFRA_SITE_PATH`, `AXINFRA_SITE_METHOD`, `AXINFRA_SITE_IO` | HTTP answers of the local site server: no such file (404), a path that leaves the site folder (400), a method other than GET or HEAD (405), or a read error (500) | Request a file the site holds, with `GET` or `HEAD`. |
+| `AXINFRA_AXIOM_CI_UNSUPPORTED` | Applying axiomCloud resources from CI needs a CI token from Axiom Cloud, which is not available yet; run it from your machine with your own session | Apply from your machine after `axiom login`. |
 
 ### State
 

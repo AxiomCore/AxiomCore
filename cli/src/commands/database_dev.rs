@@ -959,7 +959,7 @@ pub async fn migrate(args: &MigrateArgs, shell: bool, execute: Option<&str>) -> 
     }
     if let Some(path) = &args.policy.export {
         let (_, history) = session.history(&loaded.compiled.identity.name).await?;
-        db::write_bundle(path, history)?;
+        export_bundle(&session, path, history).await?;
     }
     // Publication is complete. A long-running SQL session must not prevent
     // migration preparation in another terminal.
@@ -973,6 +973,19 @@ pub async fn migrate(args: &MigrateArgs, shell: bool, execute: Option<&str>) -> 
     Ok(())
 }
 
+/// `--export`: the applied history as a signed bundle. Against PostgreSQL the bundle
+/// also records each release's isolated validation (a fresh validator replays the chain
+/// from an empty database), signed with the release key, so the workload image's
+/// `server migrate`, which ships no PostgreSQL binaries, applies it without a
+/// validator of its own. libSQL bundles carry no such record.
+async fn export_bundle(session: &db::Session, path: &Path, history: Vec<Release>) -> Result<()> {
+    let validations = match session.validate_chain(&history).await? {
+        Some((major, fingerprints)) => db::attest(&history, major, &fingerprints)?,
+        None => vec![],
+    };
+    db::write_validated_bundle(path, history, validations)?;
+    Ok(())
+}
 /// The compensating rollback revision for `history`, as local `rollback`
 /// prepares it, with its new version. Prints the preview. `None` means the
 /// target is already at the requested state (also printed).
@@ -1162,7 +1175,7 @@ pub async fn rollback(args: &RollbackArgs) -> Result<()> {
     }
     if let Some(path) = &args.policy.export {
         let (_, history) = session.history(&loaded.compiled.identity.name).await?;
-        db::write_bundle(path, history)?;
+        export_bundle(&session, path, history).await?;
     }
     Ok(())
 }

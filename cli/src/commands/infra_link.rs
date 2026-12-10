@@ -1147,6 +1147,74 @@ pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance
     Ok(Some(records))
 }
 
+/// IF10 launch hand-off (CLI10-B, DC10-5): per container workload on `aws`
+/// or `gcp`, the launch configuration's provider fragment (ECS
+/// `environment`/`secrets`, Cloud Run `env`) as JSON text, the engine's
+/// `launch` property. Only when the environment has outputs and every value
+/// is known: a workload whose launch still has pending values (before the
+/// first apply) or whose link refuses is left out, and the engine keeps the
+/// state row's `launch`. Nothing is printed or written.
+pub async fn launch_configurations(infra: &InfraProject, environment: &str) -> Result<BTreeMap<String, TypedValue>> {
+    use axiom_lib::infrastructure::link::launch::{self, LaunchHost, LaunchInput};
+    let mut out = BTreeMap::new();
+    let containers: Vec<_> = infra.plan.workloads.iter().filter(|w| w.runtime == axiom_lib::infrastructure::enums::WorkloadRuntime::Container).collect();
+    if containers.is_empty() {
+        return Ok(out);
+    }
+    let Some(outputs) = read_outputs(&environment_dir(&infra.root, environment, None))? else { return Ok(out) };
+    let Some(penv) = infra.plan.environments.iter().find(|e| e.name == environment) else { return Ok(out) };
+    let backends = projects_of_kind(infra, "backend")?;
+    let staging = tempfile::tempdir()?;
+    let mut built: BTreeMap<String, BackendBuilt> = BTreeMap::new();
+    for w in containers {
+        let alias = &w.backend;
+        if !built.contains_key(alias) {
+            let Some((_, dir)) = backends.iter().find(|(a, _)| a == alias) else { continue };
+            let Some(import) = backend_import(dir)?.filter(|i| i.infra_root == infra.root) else { continue };
+            let out = staging.path().join(alias).join("backend.axiom");
+            built.insert(alias.clone(), build_backend(dir, &import, Some(&out)).await?);
+        }
+        let backend = &built[alias];
+        let siblings_owned = sibling_contracts(infra, backend)?;
+        let siblings: Vec<SiblingInput<'_>> =
+            siblings_owned.iter().map(|(alias, directory, contract)| SiblingInput { alias, directory, contract: contract.as_ref() }).collect();
+        let Some(contract_sha256) = Sha256Digest::parse(&backend.plan.contract_sha256) else { continue };
+        let input = link::LinkInput {
+            infrastructure: &infra.plan,
+            contract: &infra.contract,
+            artifact_sha256: infra.artifact_sha256,
+            environment,
+            instance: None,
+            workload: WorkloadSelector::Declared(&w.id),
+            backend: BackendInput {
+                alias,
+                plan: &backend.plan,
+                contract: &backend.contract,
+                contract_sha256,
+                lock_entry: backend.lock_entry.as_ref(),
+            },
+            siblings: &siblings,
+            outputs: Some(&outputs),
+            target: TargetClass::Development,
+            approval: Approval::Auto,
+            previous: None,
+        };
+        let Ok(linked) = link::link(&input) else { continue };
+        let Ok(l) = launch::launch(&LaunchInput { infrastructure: &infra.plan, environment: penv, workload: w, link: &linked, outputs: Some(&outputs) }) else { continue };
+        let fragment = match l.host {
+            LaunchHost::Ecs => launch::ecs_container(&l),
+            LaunchHost::CloudRun => launch::cloud_run_container(&l),
+            _ => continue,
+        };
+        let pending = fragment.get("pending").is_some_and(|p| p.as_object().is_some_and(|o| !o.is_empty()) || p.as_array().is_some_and(|a| !a.is_empty()));
+        if pending {
+            continue;
+        }
+        out.insert(w.id.clone(), TypedValue::String(fragment.to_string()));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod development_host_tests {
     use super::development_host_provides;

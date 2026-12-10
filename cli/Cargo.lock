@@ -276,6 +276,7 @@ dependencies = [
  "acore",
  "acore-diff",
  "anyhow",
+ "async-trait",
  "axiom-build",
  "axiom-cloud",
  "axiom-database",

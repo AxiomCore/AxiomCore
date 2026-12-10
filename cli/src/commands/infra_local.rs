@@ -100,6 +100,9 @@ struct Record {
     properties: Properties,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     postgres: Option<PgRecord>,
+    /// IF10 CLI10-B: the loopback port of a stand-in (`site`, local issuer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
 }
 
 /// The server of a `sqlDatabase` instance.
@@ -115,12 +118,36 @@ struct PgRecord {
 pub struct LocalDriver {
     /// `<project>/.axiom/infrastructure/local-engine`.
     dir: PathBuf,
+    /// IF10 CLI10-B: the migration runner's project inputs.
+    hooks: Option<Arc<super::infra_sandbox_local::Hooks>>,
 }
 
 impl LocalDriver {
     /// The driver for the project rooted at `project_root`.
     pub fn new(project_root: &Path) -> Self {
-        Self { dir: project_root.join(".axiom/infrastructure").join(LOCAL_DIR) }
+        Self { dir: project_root.join(".axiom/infrastructure").join(LOCAL_DIR), hooks: None }
+    }
+
+    /// With the migration runner's inputs (IF10 CLI10-B).
+    pub fn with_hooks(mut self, hooks: super::infra_sandbox_local::Hooks) -> Self {
+        self.hooks = Some(Arc::new(hooks));
+        self
+    }
+
+    /// The local server of `sqlDatabase.<d>` for this ctx's project and
+    /// environment (what `migration.<d>` migrates).
+    fn local_database(&self, ctx: &Ctx, database_id: &str) -> DriverResult<super::infra_sandbox_local::LocalDatabase> {
+        let scope = ListScope { project: ctx.ownership.project.clone(), environment: Some(ctx.ownership.environment.clone()), kind: Some(ResourceKind::SqlDatabase) };
+        for (dir, item) in self.scan(&scope)? {
+            if item.ownership.logical_id != database_id {
+                continue;
+            }
+            let Some(record) = Self::read_record(&dir)? else { continue };
+            let Some(pg) = record.postgres else { continue };
+            let port = running_port(&dir.join("data")).unwrap_or(pg.port);
+            return Ok(super::infra_sandbox_local::LocalDatabase { dir, port, database: pg.database });
+        }
+        Err(err(ErrorCategory::Validation, super::infra_sandbox_local::MIGRATION_FAILED, format!("{database_id} has no local server in this environment")))
     }
 
     /// The PostgreSQL `major` tools folder, when installed.
@@ -208,6 +235,7 @@ impl LocalDriver {
             ownership: ctx.ownership.clone(),
             properties: desired.properties.clone(),
             postgres: Some(PgRecord { major, port, database: database.clone() }),
+            port: None,
         };
         Self::write_record(dir, &record)?;
         if !running {
@@ -253,6 +281,16 @@ impl Driver for LocalDriver {
         LOCAL_KINDS
     }
 
+    /// IF10 CLI10-B: local workload slots ([`super::infra_sandbox_local::LocalSlots`]),
+    /// so a workload row rolls out and `axiom infra rollback` works in the sandbox.
+    fn rollout_ops(&self, ctx: &Ctx, identity: &Identity, desired: &Properties) -> Option<Box<dyn infra_model::rollout::RolloutOps>> {
+        if ctx.mode != Mode::Emulated {
+            return None;
+        }
+        let dir = self.resource_dir(ResourceKind::Workload.as_str(), &identity.physical_name).ok()?;
+        Some(Box::new(super::infra_sandbox_local::LocalSlots { file: dir.join("slots.json"), min_healthy: super::infra_sandbox_local::min_instances(desired) }))
+    }
+
     fn diff(&self, ctx: &Ctx, kind: ResourceKind, prior: &Properties, desired: &Properties) -> DriverResult<Diff> {
         emulated_only(ctx)?;
         supported(kind)?;
@@ -288,7 +326,13 @@ impl Driver for LocalDriver {
             let Some(record) = Self::read_record(&dir)? else { return Ok(Observed::Absent) };
             let attributes = match &record.postgres {
                 Some(pg) => sql_attributes(&record.physical_name, &pg.database, running_port(&dir.join("data")).unwrap_or(pg.port)),
-                None => record_attributes(record.kind, &record.physical_name, &record.properties),
+                None => {
+                    let mut a = record_attributes(record.kind, &record.physical_name, &record.properties);
+                    if let Some(port) = record.port {
+                        a.extend(super::infra_sandbox_local::stand_in_attributes(record.kind, &record.physical_name, port));
+                    }
+                    a
+                }
             };
             Ok(Self::observed(&record, ctx, identity, attributes))
         })
@@ -320,7 +364,12 @@ impl Driver for LocalDriver {
             let prior = Self::read_record(&dir)?;
             match desired.kind {
                 ResourceKind::SqlDatabase => self.reconcile_sql(desired, ctx, &dir, prior).await,
-                _ => {
+                // IF10 CLI10-B: the sandbox migration runner (localEngine).
+                ResourceKind::Migration => {
+                    let db_id = infra_engine::migration::database_of(&ctx.ownership.logical_id).unwrap_or_default();
+                    let db = self.local_database(ctx, &db_id)?;
+                    let (steps, mut attributes) =
+                        super::infra_sandbox_local::run_migration(self.hooks.as_deref(), &ctx.ownership.logical_id, &desired.properties, &db).await?;
                     let record = Record {
                         format: RECORD_FORMAT.into(),
                         kind: desired.kind,
@@ -329,17 +378,51 @@ impl Driver for LocalDriver {
                         ownership: ctx.ownership.clone(),
                         properties: desired.properties.clone(),
                         postgres: None,
+                        port: None,
                     };
-                    let changed = prior.as_ref().is_none_or(|p| p.properties != record.properties || p.owner_hash != record.owner_hash);
+                    Self::write_record(&dir, &record)?;
+                    attributes.extend(workload_attributes(&desired.identity.physical_name));
+                    Ok(Reconciled {
+                        identity: Identity { kind: desired.kind.as_str().into(), physical_name: record.physical_name.clone(), native_ids: Default::default() },
+                        properties: record.properties,
+                        attributes,
+                        steps,
+                        service_grants: Vec::new(),
+                        members: Vec::new(),
+                    })
+                }
+                _ => {
+                    // IF10 CLI10-B: a stand-in (site, local issuer) keeps one loopback port.
+                    let stand_in = super::infra_sandbox_local::STAND_IN_KINDS.contains(&desired.kind);
+                    let port = match prior.as_ref().and_then(|p| p.port) {
+                        Some(p) => Some(p),
+                        None if stand_in => Some(free_port()?),
+                        None => None,
+                    };
+                    let record = Record {
+                        format: RECORD_FORMAT.into(),
+                        kind: desired.kind,
+                        physical_name: desired.identity.physical_name.clone(),
+                        owner_hash: owner_hash(&ctx.ownership.project, &ctx.ownership.environment, &ctx.ownership.logical_id),
+                        ownership: ctx.ownership.clone(),
+                        properties: desired.properties.clone(),
+                        postgres: None,
+                        port,
+                    };
+                    let changed = prior.as_ref().is_none_or(|p| p.properties != record.properties || p.owner_hash != record.owner_hash || p.port != record.port);
                     if changed {
                         Self::write_record(&dir, &record)?;
+                    }
+                    let mut attributes = record_attributes(desired.kind, &desired.identity.physical_name, &desired.properties);
+                    if let Some(port) = port {
+                        attributes.extend(super::infra_sandbox_local::stand_in_attributes(desired.kind, &desired.identity.physical_name, port));
                     }
                     Ok(Reconciled {
                         identity: Identity { kind: desired.kind.as_str().into(), physical_name: record.physical_name.clone(), native_ids: Default::default() },
                         properties: record.properties,
-                        attributes: record_attributes(desired.kind, &desired.identity.physical_name, &desired.properties),
+                        attributes,
                         steps: vec![Step {
-                            call: if SUBSTITUTED_KINDS.contains(&desired.kind) { format!("local:substitute:{}", desired.kind) } else { "local:recordWorkload".into() },
+                            call: if SUBSTITUTED_KINDS.contains(&desired.kind) || stand_in { format!("local:substitute:{}", desired.kind) } else { "local:recordWorkload".into() },
                             outcome: if changed { "applied" } else { "skipped" }.into(),
                         }],
                         service_grants: Vec::new(),
@@ -461,7 +544,11 @@ fn emulated_only(ctx: &Ctx) -> DriverResult<()> {
 }
 
 fn supported(kind: ResourceKind) -> DriverResult<()> {
-    if LOCAL_KINDS.contains(&kind) || LOCAL_ENGINE_KINDS.contains(&kind) || SUBSTITUTED_KINDS.contains(&kind) {
+    if LOCAL_KINDS.contains(&kind)
+        || LOCAL_ENGINE_KINDS.contains(&kind)
+        || SUBSTITUTED_KINDS.contains(&kind)
+        || super::infra_sandbox_local::STAND_IN_KINDS.contains(&kind)
+    {
         Ok(())
     } else {
         Err(err(ErrorCategory::Unsupported, "LocalKindUnsupported", format!("the local provider does not realise {kind}")))
@@ -540,6 +627,11 @@ fn record_attributes(kind: ResourceKind, physical: &str, properties: &Properties
             a.insert("certificateMap".into(), s(&id));
             a.insert(infra_engine::wait::VALIDATION_STATUS.into(), s(infra_engine::wait::STATUS_ISSUED));
         }
+        // IF10 CLI10-B: the GCP ingress reads a workload's service `name`
+        // (reachability `services`); the local slots answer to the row's name.
+        ResourceKind::Workload => {
+            a.insert("name".into(), s(physical));
+        }
         _ => {}
     }
     a
@@ -560,18 +652,38 @@ impl Routed {
     /// [`SUBSTITUTED_KINDS`], which go to `local`.
     pub fn new(cloud: Arc<dyn Driver>, local: Arc<LocalDriver>) -> Self {
         let mut kinds: Vec<ResourceKind> = cloud.kinds().to_vec();
-        let extra: Vec<ResourceKind> = LOCAL_ENGINE_KINDS.iter().chain(SUBSTITUTED_KINDS).copied().filter(|k| !kinds.contains(k)).collect();
+        let extra: Vec<ResourceKind> = LOCAL_ENGINE_KINDS
+            .iter()
+            .chain(SUBSTITUTED_KINDS)
+            .chain(super::infra_sandbox_local::STAND_IN_KINDS)
+            .copied()
+            .filter(|k| !kinds.contains(k))
+            .collect();
         kinds.extend(extra);
         Self { cloud, local, kinds }
     }
 
     fn pick_kind(&self, kind: ResourceKind) -> &dyn Driver {
-        if LOCAL_ENGINE_KINDS.contains(&kind) || SUBSTITUTED_KINDS.contains(&kind) { self.local.as_ref() } else { self.cloud.as_ref() }
+        if LOCAL_ENGINE_KINDS.contains(&kind) || SUBSTITUTED_KINDS.contains(&kind) || kind == ResourceKind::Site {
+            self.local.as_ref()
+        } else {
+            self.cloud.as_ref()
+        }
     }
 
-    fn pick(&self, kind_word: &str) -> &dyn Driver {
+    /// IF10 CLI10-B: `site` (`localSiteServer`) on both clouds, and a user
+    /// identity on `gcp` (`localIssuer`), go to the local driver too; a
+    /// derived workload identity stays on the cloud driver.
+    fn pick_for(&self, ctx: &Ctx, kind: ResourceKind) -> &dyn Driver {
+        if super::infra_sandbox_local::is_local_issuer(self.cloud.provider(), kind, &ctx.ownership.logical_id) {
+            return self.local.as_ref();
+        }
+        self.pick_kind(kind)
+    }
+
+    fn pick(&self, ctx: &Ctx, kind_word: &str) -> &dyn Driver {
         match kind_word.parse::<ResourceKind>() {
-            Ok(k) => self.pick_kind(k),
+            Ok(k) => self.pick_for(ctx, k),
             Err(_) => self.cloud.as_ref(),
         }
     }
@@ -583,8 +695,7 @@ impl Driver for Routed {
     }
 
     /// The rollout of the driver that serves workloads here (IF10): the
-    /// local engine in an emulated environment, which has none until the
-    /// sandbox runs workload slots (CLI10-B); `infra rollback` then refuses.
+    /// local engine's workload slots in an emulated environment (CLI10-B).
     fn rollout_ops(&self, ctx: &Ctx, identity: &Identity, desired: &Properties) -> Option<Box<dyn infra_model::rollout::RolloutOps>> {
         self.pick_kind(ResourceKind::Workload).rollout_ops(ctx, identity, desired)
     }
@@ -594,7 +705,7 @@ impl Driver for Routed {
     }
 
     fn diff(&self, ctx: &Ctx, kind: ResourceKind, prior: &Properties, desired: &Properties) -> DriverResult<Diff> {
-        self.pick_kind(kind).diff(ctx, kind, prior, desired)
+        self.pick_for(ctx, kind).diff(ctx, kind, prior, desired)
     }
 
     fn read<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, ctx: &'life1 Ctx, identity: &'life2 Identity) -> Fut<'async_trait, Observed>
@@ -604,7 +715,7 @@ impl Driver for Routed {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        self.pick(&identity.kind).read(ctx, identity)
+        self.pick(ctx, &identity.kind).read(ctx, identity)
     }
 
     fn reconcile<'life0, 'life1, 'life2, 'async_trait>(
@@ -619,7 +730,7 @@ impl Driver for Routed {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        self.pick_kind(desired.kind).reconcile(ctx, desired, observed)
+        self.pick_for(ctx, desired.kind).reconcile(ctx, desired, observed)
     }
 
     fn delete<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, ctx: &'life1 Ctx, identity: &'life2 Identity, removal: DeleteRemoval) -> Fut<'async_trait, Deleted>
@@ -629,7 +740,7 @@ impl Driver for Routed {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        self.pick(&identity.kind).delete(ctx, identity, removal)
+        self.pick(ctx, &identity.kind).delete(ctx, identity, removal)
     }
 
     fn list<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, ctx: &'life1 Ctx, scope: &'life2 ListScope, cursor: Option<String>) -> Fut<'async_trait, ListPage>
@@ -658,7 +769,7 @@ impl Driver for Routed {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
-        self.pick(&identity.kind).probe(ctx, identity, attributes)
+        self.pick(ctx, &identity.kind).probe(ctx, identity, attributes)
     }
 }
 
@@ -807,7 +918,7 @@ pub fn connection_args(port: u16, database: &str) -> ConnectionArgs {
 /// as the database validator: managed engines, then the environment's
 /// `AXIOM_DATABASE_POSTGRES_BIN`/`PG_BIN`, `pg_config`, the usual package
 /// locations, then `PATH`.
-fn postgres_tools(major: u16) -> DriverResult<PathBuf> {
+pub(super) fn postgres_tools(major: u16) -> DriverResult<PathBuf> {
     // `true`: a managed engine folder, whose `runtime.axiom` manifest must
     // be present and match (same rule as the database validator).
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
@@ -907,7 +1018,7 @@ fn postgres_major(output: &str) -> Option<u16> {
     words.next()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
-fn private_dir(dir: &Path) -> DriverResult<()> {
+pub(super) fn private_dir(dir: &Path) -> DriverResult<()> {
     if dir.is_dir() {
         return Ok(());
     }
@@ -918,7 +1029,7 @@ fn private_dir(dir: &Path) -> DriverResult<()> {
     b.create(dir).map_err(|e| io_err("create", dir, e))
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> DriverResult<()> {
+pub(super) fn write_private_file(path: &Path, bytes: &[u8]) -> DriverResult<()> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -1080,13 +1191,13 @@ fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind((HOST, port)).is_ok()
 }
 
-fn free_port() -> DriverResult<u16> {
+pub(super) fn free_port() -> DriverResult<u16> {
     let l = std::net::TcpListener::bind((HOST, 0)).map_err(|e| err(ErrorCategory::Transient, "LocalPort", format!("no free loopback port: {e}")))?;
     l.local_addr().map(|a| a.port()).map_err(|e| err(ErrorCategory::Transient, "LocalPort", e.to_string()))
 }
 
 /// A session on the local server, built by the development database path.
-async fn connect(dir: &Path, port: u16, database: &str) -> DriverResult<axiom_database::developer::Session> {
+pub(super) async fn connect(dir: &Path, port: u16, database: &str) -> DriverResult<axiom_database::developer::Session> {
     let args = connection_args(port, database);
     let connection = database_dev::resolve(&args, "postgresql", dir).map_err(|e| err(ErrorCategory::Validation, "LocalConnection", e.to_string()))?;
     let start = Instant::now();

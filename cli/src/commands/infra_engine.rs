@@ -339,6 +339,11 @@ impl Project {
         &self.infra.plan
     }
 
+    /// The loaded project (manifest, lock, root). CLI10-B.
+    pub(super) fn infra(&self) -> &InfraProject {
+        &self.infra
+    }
+
     pub(super) fn root(&self) -> &Path {
         &self.infra.root
     }
@@ -484,7 +489,8 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
     let contexts = Arc::new(PackageContexts::new(p, env));
     let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
     let mut run = None;
-    let local = Arc::new(infra_local::LocalDriver::new(p.root()));
+    // IF10 CLI10-B: the sandbox migration runner reads the lock and binds.
+    let local = Arc::new(infra_local::LocalDriver::new(p.root()).with_hooks(super::infra_sandbox_local::Hooks::of(p)));
     for prov in &plan.providers {
         match prov.kind {
             ProviderKind::Local => {
@@ -552,6 +558,10 @@ fn gcp_binding(
         max_polls: 200,
     };
     config.image_build = gcp_image_build(penv.protected, contexts);
+    // IF10 lead ruling L10-SBX-2 (CLI10-B): Private Service Access is
+    // `substituted` in floci-gcp runs (floci-gcp refuses `VPC_PEERING`
+    // addresses; the sandbox's databases are local).
+    config.psa_substituted = true;
     let driver = Arc::new(infra_gcp::GcpDriver::new(config).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.to_string()))?);
     Ok(ProviderBinding::from_plan(plan, penv, provider, driver, Some(endpoint), DEFAULT_EMULATED_GCP_REGION, &project)?)
 }
@@ -666,7 +676,7 @@ pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[
     req.authority = inputs.authority;
     req.derived = inputs.derived;
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
-    let release = if destroy { None } else { release(p, env, Some(&state))? };
+    let release = if destroy { None } else { with_launch(p, env, release(p, env, Some(&state))?).await? };
     req.release = release;
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
@@ -782,7 +792,7 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
     // IF10 hand-off (CLI10-A): image/package digests, schema digests and
     // site content digests, the same inputs the change set was planned with.
-    req.release = if destroy { None } else { release(p, env, store.read(&cx.env_key)?.as_ref())? };
+    req.release = if destroy { None } else { with_launch(p, env, release(p, env, store.read(&cx.env_key)?.as_ref())?).await? };
     req.wait = wait.then(WaitPolicy::default);
     req.progress = super::infra_rollback::stderr_progress();
     let summary = match apply(&req, &target).await {
@@ -1234,6 +1244,19 @@ pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::res
         r.sites.insert(res.id.clone(), content_sha256(&dir)?);
     }
     Ok((!(r.digests.is_empty() && r.schemas.is_empty() && r.sites.is_empty())).then_some(r))
+}
+
+/// IF10 launch hand-off (CLI10-B): `release` with each container
+/// workload's launch configuration ([`infra_link::launch_configurations`]),
+/// when the environment's outputs give every value.
+pub(super) async fn with_launch(p: &Project, env: &str, release: Option<Release>) -> std::result::Result<Option<Release>, Fail> {
+    let launch = infra_link::launch_configurations(&p.infra, env).await.map_err(Fail::cli)?;
+    if launch.is_empty() {
+        return Ok(release);
+    }
+    let mut r = release.unwrap_or_default();
+    r.launch = launch;
+    Ok(Some(r))
 }
 
 /// The registry digest of `image.<w>` when its row was built from `context`.

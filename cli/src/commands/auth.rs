@@ -20,7 +20,7 @@ pub(crate) use advanced::{can_prompt, confirm_yes, require_yes_or_terminal};
 mod advanced;
 mod config;
 mod email;
-mod emulate;
+pub mod emulate;
 mod orgs;
 mod policy;
 mod rbac;

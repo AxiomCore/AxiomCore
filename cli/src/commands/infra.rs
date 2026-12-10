@@ -161,6 +161,23 @@ pub enum InfraAction {
         #[arg(long)]
         wait: bool,
     },
+    /// Move a workload's traffic back to its previous version (Experimental).
+    ///
+    /// The fast path: the previous ECS slot or Cloud Run revision takes the
+    /// traffic again. Nothing is built and no migration runs. Refused with
+    /// AXINFRA_ROLLBACK_INCOMPATIBLE, naming each difference, when the
+    /// previous version no longer fits the environment (its bindings,
+    /// deliveries, network, provider, runAs, runtime or scheduler changed),
+    /// when there is no previous version, or while a rollout is in flight.
+    /// To go further back, apply the previous contract.
+    Rollback {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// Workload to roll back (`api` or `workload.api`).
+        #[arg(value_name = "WORKLOAD")]
+        workload: String,
+    },
     /// Compare the cloud with state (Experimental).
     ///
     /// Exits 0 with no drift, 2 when drift is found, 3 when an earlier
@@ -252,6 +269,7 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         }
         InfraAction::Plan { .. }
         | InfraAction::Apply { .. }
+        | InfraAction::Rollback { .. }
         | InfraAction::Drift { .. }
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
@@ -336,6 +354,7 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         }
         InfraAction::Plan { .. }
         | InfraAction::Apply { .. }
+        | InfraAction::Rollback { .. }
         | InfraAction::Drift { .. }
         | InfraAction::Destroy { .. }
         | InfraAction::Outputs { .. }
@@ -351,6 +370,7 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
     match action {
         InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
         InfraAction::Apply { env, plan, allow, wait } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait },
+        InfraAction::Rollback { env, workload } => EngineCommand::Rollback { env: env.as_deref(), workload },
         InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
         InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
         InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },

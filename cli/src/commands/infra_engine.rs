@@ -29,6 +29,7 @@ use infra_engine::{
     ProviderBinding, RunKind, StateStore, Target, WorkloadAuthority, WorkloadDerived, DriftFinding,
 };
 use infra_engine::derived::image::ImageInput;
+use infra_engine::derived::Release;
 use infra_engine::{WaitPolicy, WaitReason};
 use infra_model::change::{ChangeSet, RiskClass};
 use infra_model::codec::{Document, Timestamp};
@@ -255,6 +256,8 @@ pub enum EngineCommand<'a> {
     Status { env: Option<&'a str> },
     /// `axiom infra dns` (manual DNS mode records, IF9 DC9-14).
     Dns { env: Option<&'a str> },
+    /// `axiom infra rollback` (IF10 DC10-19).
+    Rollback { env: Option<&'a str>, workload: &'a str },
 }
 
 impl EngineCommand<'_> {
@@ -267,6 +270,7 @@ impl EngineCommand<'_> {
             Self::Outputs { .. } => "outputs",
             Self::Status { .. } => "status",
             Self::Dns { .. } => "dns",
+            Self::Rollback { .. } => "rollback",
         }
     }
 }
@@ -305,6 +309,10 @@ async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
         EngineCommand::Dns { env } => {
             let env = project.environment(env)?;
             super::infra_dns::cmd_dns(&project, &env)
+        }
+        EngineCommand::Rollback { env, workload } => {
+            let env = project.environment(env)?;
+            super::infra_rollback::cmd_rollback(&project, &env, workload).await
         }
     }
 }
@@ -658,6 +666,8 @@ pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[
     req.authority = inputs.authority;
     req.derived = inputs.derived;
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
+    let release = if destroy { None } else { release(p, env, Some(&state))? };
+    req.release = release;
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
 
@@ -672,6 +682,7 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
     let mut j = change_json(&planned.change_set, &sha, &notes);
     let mut human = change_human(&planned.change_set, &sha);
     human.push_str(&reach_human(&planned.change_set, &planned.notes));
+    human.push_str(&order_human(&planned.notes));
     for w in &builds {
         human.push_str(&format!("Warning: {w}\n"));
     }
@@ -769,7 +780,11 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     // destroy derives nothing.
     req.derived = if destroy { None } else { p.link_inputs(env).await?.derived };
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
+    // IF10 hand-off (CLI10-A): image/package digests, schema digests and
+    // site content digests, the same inputs the change set was planned with.
+    req.release = if destroy { None } else { release(p, env, store.read(&cx.env_key)?.as_ref())? };
     req.wait = wait.then(WaitPolicy::default);
+    req.progress = super::infra_rollback::stderr_progress();
     let summary = match apply(&req, &target).await {
         Ok(s) => s,
         Err(e) => {
@@ -819,8 +834,13 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     }
     let mut human = change_human(&change, &sha);
     human.push_str(&reach_human(&change, &[]));
+    human.push_str(&order_human(&notes));
     for w in &builds {
         human.push_str(&format!("Warning: {w}\n"));
+    }
+    if let Some((j, text)) = super::infra_rollback::phase_report(&summary) {
+        merge(&mut base, j);
+        human.push_str(&text);
     }
     for r in &summary.results {
         let outcome = match &r.outcome {
@@ -1146,6 +1166,120 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
 
 // ---------------------------------------------------------------------------
 // IF9: reachability section, image builds
+
+/// The engine's apply-order note (IF10 DC10-7), when the change set runs in
+/// phases: `Apply order: widen (…) → data (…) → migrate (…) → …`.
+pub(super) fn order_human(notes: &[String]) -> String {
+    notes
+        .iter()
+        .filter_map(|n| n.strip_prefix("apply order: "))
+        .map(|o| format!("Apply order: {o}\n"))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// IF10 hand-off (CLI10-A): what was built, as digests
+
+/// `sha256:<hex>`.
+fn sha_ref(hex: &str) -> String {
+    format!("sha256:{hex}")
+}
+
+/// The release the engine plans and applies with (IF10, `Release`):
+///
+/// * `digests` — per container workload: the registry digest of its
+///   `image.<w>` row when that row was built from the current package
+///   context (`contextSha256`), else `sha256:<contextSha256>` of the package
+///   context, else `sha256:<artifact>` of the backend artifact pinned in
+///   `AxiomProjects.lock`. A new digest is a rollout; the same one is not.
+/// * `schemas` — per `sqlDatabase` whose `project` is a database project
+///   pinned in `AxiomProjects.lock`: `sha256:<artifact>` (the
+///   `database-schema` package). A new one runs the migration row.
+/// * `sites` — per `aws`/`gcp` site: [`content_sha256`] of its frontend's
+///   built output (`dist`, `build` or `out`), when built.
+///
+/// `None` when nothing is known: the engine keeps what state holds.
+pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::result::Result<Option<Release>, Fail> {
+    let plan = p.plan();
+    let contexts: BTreeMap<String, String> = PackageContexts::new(p, env)
+        .inputs(plan)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| (i.workload, i.context_sha256))
+        .collect();
+    let lock = infra_link::read_projects_lock(&p.infra).map_err(Fail::cli)?;
+    let locked = |alias: &str| lock.as_ref().and_then(|l| l.project(alias)).map(|x| x.artifact_sha256.to_hex());
+    let mut r = Release::default();
+    for w in plan.workloads.iter().filter(|w| w.runtime == infra_model::enums::WorkloadRuntime::Container) {
+        let built = contexts.get(&w.id).and_then(|ctx| image_digest(state, &w.id, ctx));
+        let digest = built.or_else(|| contexts.get(&w.id).map(|c| sha_ref(c))).or_else(|| locked(&w.backend).map(|h| sha_ref(&h)));
+        if let Some(d) = digest {
+            r.digests.insert(w.id.clone(), d);
+        }
+    }
+    for res in plan.resources.iter().filter(|x| x.kind == infra_model::ResourceKind::SqlDatabase) {
+        if let Some(infra_model::value::TypedValue::String(alias)) = res.property("project") {
+            if let Some(h) = locked(alias) {
+                r.schemas.insert(res.id.clone(), sha_ref(&h));
+            }
+        }
+    }
+    for res in plan.resources.iter().filter(|x| x.kind == infra_model::ResourceKind::Site) {
+        if !matches!(plan.provider(&res.provider).map(|x| x.kind), Some(ProviderKind::Aws | ProviderKind::Gcp)) {
+            continue;
+        }
+        let Some(infra_model::value::TypedValue::String(alias)) = res.property("frontend") else { continue };
+        let Some(reference) = p.infra.manifest.projects.get(alias) else { continue };
+        let Ok(dir) = super::deploy_bundle::default_frontend_dir(&p.root().join(&reference.path)) else { continue };
+        r.sites.insert(res.id.clone(), content_sha256(&dir)?);
+    }
+    Ok((!(r.digests.is_empty() && r.schemas.is_empty() && r.sites.is_empty())).then_some(r))
+}
+
+/// The registry digest of `image.<w>` when its row was built from `context`.
+fn image_digest(state: Option<&State>, workload: &str, context: &str) -> Option<String> {
+    let row = state?.row(&infra_engine::derived::image::image_id(workload))?;
+    let ctx = row.properties.iter().find(|x| x.name == "contextSha256").map(|x| &x.value);
+    if ctx != Some(&infra_model::value::TypedValue::String(context.to_owned())) {
+        return None;
+    }
+    match row.attributes.iter().find(|a| a.name == "digest").map(|a| &a.value) {
+        Some(infra_model::value::TypedValue::String(d)) if !d.is_empty() => Some(d.clone()),
+        _ => None,
+    }
+}
+
+/// `contentSha256` of a site (DC10-14): the SHA-256 (lowercase hex) of the
+/// sorted manifest of the built output, one line `<sha256 of file>  <path>`
+/// per regular file, paths relative with `/`. Symbolic links are refused:
+/// the site must not publish what lies outside its folder.
+pub fn content_sha256(dir: &Path) -> std::result::Result<String, Fail> {
+    use sha2::Digest;
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) -> std::result::Result<(), Fail> {
+        let io = |e: std::io::Error| Fail::new("AXINFRA_CLI", format!("read {}: {e}", dir.display()));
+        for entry in std::fs::read_dir(dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let path = entry.path();
+            let ty = entry.file_type().map_err(io)?;
+            if ty.is_symlink() {
+                return Err(Fail::new("AXINFRA_CLI", format!("{}: a site's built output may not contain symbolic links", path.display())));
+            }
+            if ty.is_dir() {
+                walk(root, &path, out)?;
+            } else if ty.is_file() {
+                let bytes = std::fs::read(&path).map_err(io)?;
+                let rel = path.strip_prefix(root).unwrap_or(&path).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+                out.push((rel, hex::encode(sha2::Sha256::digest(&bytes))));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, &mut files)?;
+    files.sort();
+    let manifest: String = files.iter().map(|(path, sha)| format!("{sha}  {path}\n")).collect();
+    Ok(hex::encode(sha2::Sha256::digest(manifest.as_bytes())))
+}
 
 /// The plan's reachability section (part 40 §2.6), after the resource
 /// changes: one line per change-set `reachability[]` entry, then the

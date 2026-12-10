@@ -99,6 +99,11 @@ pbkdf2 = { version = "0.11", default-features = false }
 hmac = "0.12"
 url = "2.5"
 
+[dev-dependencies]
+# IF10 CLI10-A: the engine's fake driver and plan builder for the apply
+# phase and rollback command tests.
+infra-engine = { path = "../../axiom-infra/crates/infra-engine", features = ["testing"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.
 libc = "0.2"

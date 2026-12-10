@@ -41,8 +41,16 @@ use std::time::{Duration, Instant};
 /// Kinds the local provider realises (AIN201).
 pub const LOCAL_KINDS: &[ResourceKind] = &[ResourceKind::SqlDatabase, ResourceKind::Workload];
 /// Kinds routed to the local driver when declared on `aws` or `gcp` in an
-/// emulated environment (sandbox class `localEngine`).
-pub const LOCAL_ENGINE_KINDS: &[ResourceKind] = &[ResourceKind::SqlDatabase];
+/// emulated environment (sandbox class `localEngine`). IF10 (CLI10-A,
+/// DC10-8): a `migration.<db>` row follows its database, which is local in
+/// an emulated environment: the migration never reaches Floci's `RunTask`
+/// (which never stops, PR10-2) or a Cloud Run job. Here the row is recorded
+/// with its `schemaSha256`; running `axiom database migrate` against the
+/// local server is CLI10-B's migration runner. A container `workload.<w>`
+/// row is `localEngine` too (DC10-21 `workload.process`): the sandbox's
+/// Floci has no ECS, and the workload runs as the local `axiom serve`
+/// process (CLI10-B), so the row is recorded here.
+pub const LOCAL_ENGINE_KINDS: &[ResourceKind] = &[ResourceKind::SqlDatabase, ResourceKind::Migration, ResourceKind::Workload];
 /// IF9 lead ruling L9-SBX-1: kinds whose sandbox class is `substituted` on
 /// `aws` and `gcp` in emulated environments. The engine never reaches the
 /// cloud driver for them: [`Routed`] sends them here, where the row is only
@@ -453,7 +461,7 @@ fn emulated_only(ctx: &Ctx) -> DriverResult<()> {
 }
 
 fn supported(kind: ResourceKind) -> DriverResult<()> {
-    if LOCAL_KINDS.contains(&kind) || SUBSTITUTED_KINDS.contains(&kind) {
+    if LOCAL_KINDS.contains(&kind) || LOCAL_ENGINE_KINDS.contains(&kind) || SUBSTITUTED_KINDS.contains(&kind) {
         Ok(())
     } else {
         Err(err(ErrorCategory::Unsupported, "LocalKindUnsupported", format!("the local provider does not realise {kind}")))
@@ -481,8 +489,13 @@ fn database_name(physical: &str) -> String {
     s
 }
 
+/// A local database's attributes. `credential` (IF10 CLI10-A) is the name of
+/// the local server's credential, kept in its data folder, never a value: a
+/// `migration.<db>` row references it, as it references the RDS-managed
+/// secret ARN or the Secret Manager secret on a cloud.
 fn sql_attributes(physical: &str, database: &str, port: u16) -> Attributes {
     Attributes::from([
+        ("credential".to_owned(), TypedValue::String(format!("local:{physical}"))),
         ("databaseName".to_owned(), TypedValue::String(database.to_owned())),
         ("host".to_owned(), TypedValue::String(HOST.to_owned())),
         ("id".to_owned(), TypedValue::String(physical.to_owned())),
@@ -567,6 +580,13 @@ impl Routed {
 impl Driver for Routed {
     fn provider(&self) -> ProviderKind {
         self.cloud.provider()
+    }
+
+    /// The rollout of the driver that serves workloads here (IF10): the
+    /// local engine in an emulated environment, which has none until the
+    /// sandbox runs workload slots (CLI10-B); `infra rollback` then refuses.
+    fn rollout_ops(&self, ctx: &Ctx, identity: &Identity, desired: &Properties) -> Option<Box<dyn infra_model::rollout::RolloutOps>> {
+        self.pick_kind(ResourceKind::Workload).rollout_ops(ctx, identity, desired)
     }
 
     fn kinds(&self) -> &[ResourceKind] {

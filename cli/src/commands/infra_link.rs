@@ -1040,7 +1040,7 @@ fn locked_project(dir: &Path, alias: &str, path: &str, kind: LockedProjectKind, 
 /// The projects lock of the infrastructure project, if it has one. A lock
 /// that exists must be valid and must list exactly the manifest's backend and
 /// database projects (`check_against`), else `AIN302`.
-fn read_projects_lock(infra: &InfraProject) -> Result<Option<ProjectsLock>> {
+pub(super) fn read_projects_lock(infra: &InfraProject) -> Result<Option<ProjectsLock>> {
     let path = infra.root.join(PROJECTS_LOCK);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,

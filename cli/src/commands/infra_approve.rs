@@ -416,7 +416,7 @@ mod tests {
     }
 
     async fn apply(w: &World, env: &str, file: &Path, allow: AllowFlags) -> Res {
-        dispatch(w.dir.path(), EngineCommand::Apply { env: Some(env), plan: Some(file), allow }).await
+        dispatch(w.dir.path(), EngineCommand::Apply { env: Some(env), plan: Some(file), allow, wait: false }).await
     }
 
     /// The decision let the apply through: it either finished or failed at

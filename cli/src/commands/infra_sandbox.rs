@@ -266,6 +266,20 @@ pub enum SandboxAction {
         #[arg(long, value_name = "PORT")]
         port: u16,
     },
+    /// Serve the sandbox's data to an agent over MCP on stdin/stdout, read-only.
+    ///
+    /// Tools: list_resources, bucket_list, bucket_read, queue_peek (AWS
+    /// queues; never receives) and collection_scan, plus the fidelity report
+    /// as a resource. There are no write tools. Secret values and captured
+    /// mail are not offered, and the sandbox keys never appear in a reply.
+    Mcp {
+        /// Environment (default: the single emulated environment).
+        #[arg(long = "env", value_name = "NAME")]
+        env: Option<String>,
+        /// A hosted sandbox (not available in this CLI).
+        #[arg(long)]
+        cloud: bool,
+    },
 }
 
 impl SandboxAction {
@@ -281,6 +295,7 @@ impl SandboxAction {
             Self::Show { .. } => "sandbox show",
             Self::Purge { .. } => "sandbox purge",
             Self::NotifySink { .. } => "sandbox notify-sink",
+            Self::Mcp { .. } => "sandbox mcp",
         }
     }
 }
@@ -422,6 +437,9 @@ pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<
             };
         }
     }
+    if let SandboxAction::Mcp { env, cloud } = action {
+        return super::infra_mcp::serve(start, env.as_deref(), *cloud, as_json).await;
+    }
     if let SandboxAction::NotifySink { dir, port } = action {
         return super::infra_notify_sink::run_process(dir, *port).await;
     }
@@ -535,6 +553,7 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
         SandboxAction::Show { .. } | SandboxAction::Purge { .. } | SandboxAction::NotifySink { .. } => {
             unreachable!("`run` sends show and purge to infra_show, and runs the sink itself")
         }
+        SandboxAction::Mcp { .. } => unreachable!("`run` serves mcp before dispatch"),
     }
 }
 

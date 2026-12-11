@@ -1,0 +1,21 @@
+{
+  "inputs": {
+    "instance": "pr-7"
+  },
+  "ref": "refs/heads/main",
+  "repository": {
+    "default_branch": "main",
+    "full_name": "acme/shop",
+    "id": 1001,
+    "name": "shop",
+    "owner": {
+      "login": "acme",
+      "type": "Organization"
+    },
+    "private": true
+  },
+  "sender": {
+    "login": "dev"
+  },
+  "workflow": ".github/workflows/infra-preview.yml"
+}

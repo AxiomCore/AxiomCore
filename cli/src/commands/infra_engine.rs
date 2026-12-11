@@ -306,11 +306,14 @@ pub struct EngineOpts {
     pub expires: Option<String>,
     /// Price the change set (`--no-cost` turns it off).
     pub cost: bool,
+    /// The run is CI (`axiom infra ci run`): `RunKind::Ci` whatever the
+    /// terminal (DC14-17).
+    pub ci: bool,
 }
 
 impl Default for EngineOpts {
     fn default() -> Self {
-        Self { instance: None, expires: None, cost: true }
+        Self { instance: None, expires: None, cost: true, ci: false }
     }
 }
 
@@ -324,13 +327,15 @@ pub(super) struct Sel {
     /// `--expires`, in milliseconds.
     pub(super) expires_ms: Option<u64>,
     pub(super) cost: bool,
+    /// `RunKind::Ci` (IF14 `ci run`).
+    pub(super) ci: bool,
 }
 
 impl Sel {
     /// The plain environment, without a cost estimate (shared callers such
     /// as `axiom run`).
     pub(super) fn plain(env: &str) -> Self {
-        Self { instance: None, key: env.to_owned(), expires_ms: None, cost: false }
+        Self { instance: None, key: env.to_owned(), expires_ms: None, cost: false, ci: false }
     }
     pub(super) fn inst(&self) -> Option<&str> {
         self.instance.as_deref()
@@ -482,7 +487,7 @@ impl Project {
             Some(text) => Some(super::infra_instance::parse_duration_ms(text).map_err(|m| Fail::new("AXINFRA_CLI", format!("--expires: {m}")))?),
             None => None,
         };
-        Ok(Sel { instance: opts.instance.clone(), key, expires_ms, cost: opts.cost })
+        Ok(Sel { instance: opts.instance.clone(), key, expires_ms, cost: opts.cost, ci: opts.ci })
     }
 
     /// Producer outputs for every project this environment imports from
@@ -801,7 +806,69 @@ pub(super) fn test_live(env: LiveEnv, guard: GuardEndpoints, store_endpoint: Opt
     TEST_LIVE.with(|t| *t.borrow_mut() = Some((env, guard, store_endpoint)));
 }
 
+/// Variables a CI run withholds from the engine (DC14-17: `GITHUB_TOKEN`
+/// is only for the comment; a fork pull request gets no OIDC). Per thread
+/// in tests, for the process otherwise.
+#[cfg(not(test))]
+static HIDDEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+thread_local! {
+    static HIDDEN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Withhold `names` from every later live command's environment (and, in
+/// the binary, remove them from the process environment).
+pub(super) fn hide_from_engine(names: &[&str]) {
+    #[cfg(not(test))]
+    {
+        let mut h = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+        for n in names {
+            std::env::remove_var(n);
+            if !h.iter().any(|x| x == n) {
+                h.push((*n).to_owned());
+            }
+        }
+    }
+    #[cfg(test)]
+    HIDDEN.with(|h| {
+        let mut h = h.borrow_mut();
+        for n in names {
+            if !h.iter().any(|x| x == n) {
+                h.push((*n).to_owned());
+            }
+        }
+    });
+}
+
+/// The variables withheld from the engine so far.
+pub(super) fn hidden_from_engine() -> Vec<String> {
+    #[cfg(not(test))]
+    {
+        HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    #[cfg(test)]
+    {
+        HIDDEN.with(|h| h.borrow().clone())
+    }
+}
+
 fn live_inputs() -> std::result::Result<LiveInputs, Fail> {
+    let mut inputs = live_inputs_unfiltered()?;
+    let hidden = hidden_from_engine();
+    if !hidden.is_empty() {
+        let names: Vec<&str> = hidden.iter().map(String::as_str).collect();
+        inputs.env = inputs.env.without(&names);
+    }
+    Ok(inputs)
+}
+
+/// The names (never the values) of the variables a live engine command
+/// sees now: the probe of a CI run (IF14 C14-14).
+pub(super) fn engine_env_names() -> std::result::Result<Vec<String>, Fail> {
+    Ok(live_inputs()?.env.var_names())
+}
+
+fn live_inputs_unfiltered() -> std::result::Result<LiveInputs, Fail> {
     let io = |e: infra_engine::EngineError| Fail::new(e.code, e.message);
     #[cfg(test)]
     {
@@ -1226,6 +1293,8 @@ pub(super) fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
         "risks": c.risks.iter().map(|r| json!({"class": r.class.as_str(), "resource": r.resource, "flag": r.flag})).collect::<Vec<_>>(),
         "requiredFlags": flags,
         "authority": authority,
+        "providerGrants": c.provider_grants.iter().map(|g| serde_json::to_value(g).unwrap_or(Value::Null)).collect::<Vec<_>>(),
+        "reachability": c.reachability.as_ref().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)),
         "approval": c.approval.required.as_str(),
         "notes": notes,
     })
@@ -1461,8 +1530,10 @@ pub(super) async fn cmd_apply_sel(p: &Project, env: &str, sel: &Sel, change_file
     // DC8-5: a federated credential makes the run CI even with a terminal.
     // Tests never prompt.
     let federated = live.as_ref().is_some_and(|l| l.federated);
-    let interactive = !cfg!(test) && std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none() && !federated;
+    // `ci run` is always CI (DC14-17).
+    let interactive = !sel.ci && !cfg!(test) && std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CI").is_none() && !federated;
     let run_kind = if interactive { RunKind::Interactive } else { RunKind::Ci };
+    base["runKind"] = json!(if run_kind == RunKind::Ci { "ci" } else { "interactive" });
     // DC8-13: the hash approval record comes from the store's signed
     // approvals (protected environments only). In CI, a run whose own
     // identity is the approver's registered principal is that approver

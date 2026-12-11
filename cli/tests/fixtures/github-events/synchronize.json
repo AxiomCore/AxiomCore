@@ -1,0 +1,60 @@
+{
+  "action": "synchronize",
+  "after": "2222222222222222222222222222222222222222",
+  "before": "1111111111111111111111111111111111111111",
+  "number": 7,
+  "pull_request": {
+    "base": {
+      "ref": "main",
+      "repo": {
+        "default_branch": "main",
+        "full_name": "acme/shop",
+        "id": 1001,
+        "name": "shop",
+        "owner": {
+          "login": "acme",
+          "type": "Organization"
+        },
+        "private": true
+      },
+      "sha": "0000000000000000000000000000000000000000"
+    },
+    "head": {
+      "ref": "feature/uploads",
+      "repo": {
+        "default_branch": "main",
+        "full_name": "acme/shop",
+        "id": 1001,
+        "name": "shop",
+        "owner": {
+          "login": "acme",
+          "type": "Organization"
+        },
+        "private": true
+      },
+      "sha": "2222222222222222222222222222222222222222"
+    },
+    "html_url": "https://github.com/acme/shop/pull/7",
+    "merged": false,
+    "number": 7,
+    "state": "open",
+    "title": "Add an upload bucket",
+    "user": {
+      "login": "dev"
+    }
+  },
+  "repository": {
+    "default_branch": "main",
+    "full_name": "acme/shop",
+    "id": 1001,
+    "name": "shop",
+    "owner": {
+      "login": "acme",
+      "type": "Organization"
+    },
+    "private": true
+  },
+  "sender": {
+    "login": "dev"
+  }
+}

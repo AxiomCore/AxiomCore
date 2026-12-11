@@ -293,6 +293,15 @@ pub enum InfraAction {
         #[command(subcommand)]
         action: super::infra_instance::InstanceAction,
     },
+    /// Review infrastructure changes on pull requests from CI (Experimental).
+    ///
+    /// `ci run` reads the GitHub event and applies, destroys, plans or
+    /// sweeps the pull request's instance; `ci comment` posts its one
+    /// comment; `ci render` shows a saved change set as that comment.
+    Ci {
+        #[command(subcommand)]
+        action: super::infra_ci::CiAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -342,6 +351,10 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         InfraAction::Instance { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_instance::run(&start, action, args.json).await
+        }
+        InfraAction::Ci { action } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_ci::run(&start, action, args.json).await
         }
         InfraAction::Sandbox { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -448,7 +461,8 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Adopt { .. }
         | InfraAction::State { .. }
         | InfraAction::Sandbox { .. }
-        | InfraAction::Instance { .. } => bail!("internal: the engine commands run through `handle`"),
+        | InfraAction::Instance { .. }
+        | InfraAction::Ci { .. } => bail!("internal: the engine commands run through `handle`"),
     }
 }
 
@@ -481,7 +495,8 @@ fn engine_command(action: &InfraAction) -> (super::infra_engine::EngineCommand<'
         | InfraAction::Adopt { .. }
         | InfraAction::State { .. }
         | InfraAction::Sandbox { .. }
-        | InfraAction::Instance { .. } => unreachable!("not an engine command"),
+        | InfraAction::Instance { .. }
+        | InfraAction::Ci { .. } => unreachable!("not an engine command"),
     }
 }
 

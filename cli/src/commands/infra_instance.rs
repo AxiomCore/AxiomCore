@@ -80,7 +80,7 @@ pub async fn run(start: &Path, action: &InstanceAction, as_json: bool) -> anyhow
     eng::emit(action.name(), as_json, result)
 }
 
-async fn dispatch(start: &Path, action: &InstanceAction) -> Res {
+pub(super) async fn dispatch(start: &Path, action: &InstanceAction) -> Res {
     let p = Project::load(start)?;
     match action {
         InstanceAction::List { env, expired } => list(&p, env, *expired).await,

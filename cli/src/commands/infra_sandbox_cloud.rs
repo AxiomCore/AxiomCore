@@ -17,6 +17,7 @@
 //!
 //! The Cloud project is the one linked to the infrastructure folder (`axiom project link`).
 use super::infra_engine::{self as eng, Done, Fail, Project, Res};
+use super::infra_ci_login as ci_login;
 use super::infra_seed;
 use axiom_cloud::infra_sandbox::{InspectView, Sandbox, SandboxBundle, SandboxClient, SandboxCredentials, SandboxErrorCode, SandboxStatus, UpRequest};
 use axiom_cloud::infrastructure::{EnvironmentRef, IdempotencyKey, InfraError};
@@ -195,9 +196,14 @@ fn cloud_fail(e: InfraError) -> Fail {
     }
 }
 
-/// The signed-in session's sandbox client and the environment reference of the Cloud project
-/// linked to the infrastructure folder.
+/// The sandbox client and the environment reference of the Cloud project linked to the
+/// infrastructure folder: the signed-in session's, or in a trusted GitHub Actions job the CI
+/// token R14 exchanges for the job's OIDC token (F2; `auth.json` is never read there).
 async fn connect(root: &Path, env: &str) -> Result<(SandboxClient, EnvironmentRef), Fail> {
+    let vars = |k: &str| std::env::var(k).ok();
+    if let ci_login::Login::GithubActions(request) = ci_login::select(&vars)? {
+        return connect_ci(env, &request, &vars).await;
+    }
     let client = crate::auth_store::authenticated_cloud_client()
         .map_err(|e| Fail::new("AXINFRA_CLOUD_AUTH", format!("you are not signed in to Axiom Cloud; run `axiom login` ({e})")))?;
     let linked = [root.to_path_buf(), std::env::current_dir().unwrap_or_default()]
@@ -214,6 +220,22 @@ async fn connect(root: &Path, env: &str) -> Result<(SandboxClient, EnvironmentRe
         .ok_or_else(|| Fail::new("AXINFRA_CLOUD_PROJECT", "the Axiom Cloud project linked to this folder is no longer available; run `axiom project link`"))?;
     let sandbox = client.infra_sandbox().await.map_err(cloud_fail)?;
     let reference = EnvironmentRef::new(slug, env).map_err(cloud_fail)?;
+    Ok((sandbox, reference))
+}
+
+/// A trusted GitHub Actions job: the project is `AXIOM_CLOUD_PROJECT` (slug or id, both
+/// accepted by R14 and the sandbox routes; the folder link lives in `auth.json`, which CI never
+/// reads). The CI token is scoped to that project and `env`, so a CI login manages only the
+/// environment it was issued for.
+async fn connect_ci(env: &str, request: &ci_login::OidcRequest, vars: &dyn Fn(&str) -> Option<String>) -> Result<(SandboxClient, EnvironmentRef), Fail> {
+    let project = vars(ci_login::CLOUD_PROJECT_VAR).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).ok_or_else(|| {
+        Fail::new("AXINFRA_CLOUD_PROJECT", format!("no Axiom Cloud project for this CI job: set {} to the project slug", ci_login::CLOUD_PROJECT_VAR))
+    })?;
+    let audience = ci_login::audience(vars, &project)?;
+    let base = axiom_cloud::cloud_base_url().map_err(|e| Fail::new("AXINFRA_CLOUD", e.to_string()))?;
+    let grant = ci_login::exchange(request, &base, &project, env, &audience, cloud_fail).await?;
+    let sandbox = SandboxClient::new(&base, grant.credential()).map_err(cloud_fail)?;
+    let reference = EnvironmentRef::new(project, env).map_err(cloud_fail)?;
     Ok((sandbox, reference))
 }
 
@@ -498,10 +520,23 @@ pub(super) async fn show(start: &Path, named: Option<&str>, args: &CloudArgs, re
             let key = infra_sandbox::sigv4::AccessKey::new(c.aws.access_key_id.expose().to_owned(), c.aws.secret_access_key.expose().to_owned());
             let penv = p.emulated(&env)?;
             let region = super::infra_sandbox::aws_region(p.plan(), penv);
-            let t = eng::hosted_target(&p, &env, &c.endpoint, &region, &key)?;
+            let creds = eng::HostedCredentials { aws: &key, gcp: Some((c.gcp.token.expose(), c.gcp.expires_at.as_str())) };
+            let t = eng::hosted_target(&p, &env, &c.endpoint, &region, &creds)?;
+            drop(creds);
+            drop(key);
             drop(c);
             let names = eng::hosted_physical_names(&p, &env, &t).await?;
+            drop(t);
             let phys = names.get(&id).cloned().ok_or_else(|| Fail::new("AXINFRA_SANDBOX_INSPECT", format!("{id} has no physical name in `{env}`")))?;
+            // The instance's read-only views read its AWS engine only; a GCP resource is named
+            // (so it can be read with `env --cloud`'s token) but not shown.
+            if resource_provider_kind(p.plan(), &id) == Some(ProviderKind::Gcp) {
+                return Err(Fail::new(
+                    "AXINFRA_SANDBOX_INSPECT",
+                    format!("{id} is a GCP resource (`{phys}` in the hosted sandbox); hosted sandbox views show AWS buckets, queues, collections and mail"),
+                )
+                .data(json!({"resource": id, "physicalName": phys, "provider": "gcp", "cloud": true})));
+            }
             let view = match (kind, &req.object) {
                 (ResourceKind::Bucket, None) => {
                     q.push(("bucket", phys.clone()));
@@ -590,6 +625,12 @@ pub(super) async fn show(start: &Path, named: Option<&str>, args: &CloudArgs, re
     j["cloud"] = json!(true);
     j["startRetries"] = json!(starting);
     Ok(Done::ok(j, human))
+}
+
+/// The provider kind of the plan resource `id` (`<kind>.<name>`).
+fn resource_provider_kind(plan: &infra_model::plan::Plan, id: &str) -> Option<ProviderKind> {
+    let r = plan.resources.iter().find(|r| r.id == id)?;
+    plan.provider(&r.provider).map(|x| x.kind)
 }
 
 #[cfg(test)]

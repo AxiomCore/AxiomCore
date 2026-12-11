@@ -117,6 +117,7 @@ emulator behaved as the cloud is expected to. See
 Emulator runs: AWS emulator 2026-12-08, local Workers runtime 2026-12-10, GCP emulator 2026-12-08. No run against a real cloud account has been published, so every row is Experimental.
 
 {/* END GENERATED infra-matrix */}
+| [Environment instances](/infrastructure/instances) (`instances: template(...)`, `--instance`, expiry, cap, `instance list`, `extend` and `sweep`, and the destroy listing check) and [cost estimates](/infrastructure/cost-estimates) (`axiom infra plan` cost table and `cost.json`) | Experimental | Not yet released in any Axiom CLI. Verified on cloud emulators and test fakes only; **no instance has run against a real AWS account, Google Cloud project or Axiom Cloud account**. Cost estimates use pinned price lists read on December 10, 2026; Axiom Cloud prices are not final. [Pull-request previews in CI](/infrastructure/ci-previews) (`axiom infra ci run`, `comment` and `render`) are verified with a fake GitHub API and a fake OIDC token service only, never in a real GitHub Actions workflow |
 
 ## Backend and schema inputs
 

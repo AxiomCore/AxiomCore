@@ -67,6 +67,16 @@ impl LiveEnv {
         self.vars.get(name).filter(|v| !v.is_empty()).cloned()
     }
 
+    /// This environment without `names` (a CI run's withheld variables).
+    pub fn without(&self, names: &[&str]) -> Self {
+        Self { vars: self.vars.iter().filter(|(k, _)| !names.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect() }
+    }
+
+    /// The names of the non-empty variables (never the values).
+    pub fn var_names(&self) -> Vec<String> {
+        self.names().map(str::to_owned).collect()
+    }
+
     fn names(&self) -> impl Iterator<Item = &str> {
         self.vars.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.as_str())
     }

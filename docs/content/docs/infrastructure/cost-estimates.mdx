@@ -1,0 +1,202 @@
+---
+title: Cost estimates
+description: Read the monthly cost estimate that axiom infra plan prints, what it prices and leaves out, how emulated environments are priced, and the dated price lists it uses.
+pageType: reference
+---
+
+`axiom infra plan` prints an estimate of what the environment costs per month
+before and after the change set. The estimate covers fixed costs only, such
+as database instance hours, a managed key or a stored secret. Usage-based
+charges are listed by name and left out. It is an estimate, not a bill.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Cost estimates are Experimental and are not in any released Axiom CLI yet.
+They have been verified on local cloud emulators and test fakes only. The
+prices come from dated, pinned price lists compiled into the CLI, so the
+estimate never calls the network and never reads a credential.
+</StatusNote>
+
+## Read the estimate
+
+`plan` prints the estimate after the change set:
+
+```bash title="Terminal: infra/"
+axiom infra plan --env preview --instance pr-9 --out change.json
+```
+
+```text title="Output: cost section (emulated template with a secret, a key and a bucket)"
+Estimated monthly cost (USD, month, LiveEquivalentEstimate):
+  Note: priced at default region (emulated)
+  resource                                           before            after            delta
+  bucket.uploads                                   0.000000         0.000000         0.000000
+  encryptionKey.data                               0.000000         1.000000         1.000000
+  secret.apiKey                                    0.000000         0.400000         0.400000
+  total                                            0.000000         1.400000         1.400000
+  Excludes usage-based charges: apiCalls, egress, requests, rotatedKeyVersions, storage
+```
+
+- `before` prices the resources as they are in state, `after` as the change
+  set leaves them, and `delta` is the difference. A new resource has no
+  `before`; a deleted one has no `after`.
+- A line marked `(unpriced)` could not be priced. Its amounts are zero and
+  the JSON gives the reason in `note`.
+- A resource that is free and has nothing excluded is left out of the table.
+- Amounts are US dollars with six decimal places.
+
+With `--out`, `plan` also writes the report as `cost.json` beside the change
+set, readable by its owner only. The change set's `costSha256` is the
+SHA-256 of `cost.json`, so a reviewer can tell which estimate belongs to
+which change set. With `--json`, the report is in the `cost` field.
+
+`--no-cost` on `plan` or `apply` skips the estimate: no table, no
+`cost.json` and no `costSha256`.
+
+## What is priced
+
+Each line prices one resource of the change set. Resources the project only
+reads, such as `external` resources, get no line.
+
+| Kind | AWS | Google Cloud |
+| --- | --- | --- |
+| `sqlDatabase` | RDS for PostgreSQL instance hours by `size` (`dev` db.t4g.micro, `small` db.m7g.large, `medium` db.m7g.xlarge, `large` db.m7g.2xlarge, `xlarge` db.m7g.4xlarge), Single-AZ or Multi-AZ by `highAvailability`, plus gp3 storage per GiB-month | Cloud SQL Enterprise vCPU and memory hours, plus SSD storage per GiB-month; high availability uses the HA rates |
+| `workload` (container) | Fargate (Linux, ARM) vCPU and memory hours at the minimum instance count | Cloud Run idle rate for the minimum instances (vCPU and memory) |
+| `workload` (function) | Nothing fixed | Cloud Run idle rate for the minimum instances |
+| `encryptionKey` | One KMS customer managed key per month | One Cloud KMS key version per month, software or HSM protection |
+| `secret` | One Secrets Manager secret per month | One Secret Manager active version per month |
+| `network` | NAT gateway hours and its public IPv4 address; a regional NAT per zone-hour; nothing with no NAT | Nothing fixed |
+| `bucket`, `queue`, `topic`, `hostname` | Nothing fixed (`0.000000`) | Nothing fixed (`0.000000`) |
+
+On Cloudflare, a project with any Worker workload adds one line,
+`workload.$workersPlan`, for the Workers Paid plan base charge (5 USD per
+month). Cloudflare buckets, collections, queues and databases have no fixed
+charge.
+
+A container workload is priced from its vCPU and memory. When the plan does
+not carry a size for a workload, its line is unpriced with the note
+`property "cpu" has no value`.
+
+## What is not priced
+
+**Usage-based charges.** Each line lists the charges it leaves out in
+`excluded`, and the table prints them all on its last line. They include
+requests, operations, egress, storage growth, API calls, NAT data
+processing, rotated key versions, backup storage, active Cloud Run time and
+scale-out beyond the minimum instances.
+
+**Unpriced resources.** These lines are `unpriced`, never guessed:
+
+- a `cache`;
+- a kind with no price rule, such as `collection`, `scheduler`, `notify` or
+  the workload identities on AWS and Google Cloud, and `ingress`, `site`,
+  `registry` and `identity` outside Axiom Cloud;
+- Cloud NAT gateway hours and IP addresses on Google Cloud, which grow with
+  use;
+- a region the price list does not cover;
+- a provider with no price list.
+
+**Free tiers, discounts and commitments.** The lists hold on-demand prices
+only. No free tier, trial, committed-use discount or reserved price is
+applied, so the estimate can be higher than a bill.
+
+### Known limits
+
+- Provider options that change the machine, such as an edition, tier or
+  instance class, are priced as the resource's `size`.
+- Fargate prices are for ARM tasks. An x86 task costs about 20% more.
+- A busy Cloud Run minimum instance costs more than the idle rate the
+  estimate uses.
+- A Google Cloud HSM key is priced as a symmetric key; asymmetric HSM keys
+  cost more.
+- A Secret Manager secret is priced for one replica location.
+
+## Regions
+
+| Provider | Regions in the price list |
+| --- | --- |
+| AWS | `ap-south-1`, `eu-west-1`, `us-east-1` |
+| Google Cloud | `asia-south1`, `europe-west1`, `us-central1` |
+| Cloudflare, Axiom Cloud | `global` |
+
+A live environment is priced at the `region` of its provider settings. A
+region outside this table makes every line of that provider `unpriced`.
+
+## Emulated environments
+
+An emulated environment is priced as if it were live, so you can see the cost
+of a change in the sandbox before you apply it anywhere. The report says
+`"basis": "liveEquivalentEstimate"` and `"mode": "emulated"`.
+
+An emulated environment cannot set a region (`AIN222`). Its resources are
+therefore priced at the provider's default region: `us-east-1` on AWS,
+`us-central1` on Google Cloud and `global` for every other provider. The
+report then carries `"note": "priced at default region (emulated)"`, the
+table prints the same note, and each price list priced this way has
+`"defaultRegion": true`. A live environment is never priced at a default
+region.
+
+## Price lists
+
+The CLI carries one price list per provider. Each list records where its
+prices came from and when they were read:
+
+| Provider | Sources | Read | Published in the list |
+| --- | --- | --- | --- |
+| AWS | The AWS Price List bulk API offer files for AWS Secrets Manager, Amazon EC2 (NAT gateway), Amazon ECS (Fargate), Amazon RDS, Amazon Route 53, Amazon VPC and AWS KMS | December 10, 2026 | `2026-12-10T21:15:00Z` |
+| Google Cloud | The Cloud DNS, Cloud KMS, Cloud Run, Secret Manager and Cloud SQL pricing pages | December 10, 2026 | `2026-12-10T21:15:00Z` |
+| Cloudflare | The Workers pricing page | December 10, 2026 | `2026-12-10T21:15:00Z` |
+| Axiom Cloud | The AxiomCore pricing page | December 10, 2026 | `2026-12-10T21:15:00Z` |
+
+Every AWS, Google Cloud and Cloudflare price was checked a second time,
+independently, against the provider's source. The
+exact source URLs and read times are in each list's `sources`. The report's
+`priceLists` names each list used, with its provider, region, `publishedAt`
+and `sha256`.
+
+A price list published more than 180 days before the plan is marked
+`"stale": true`, and `plan` prints a note:
+
+```text title="Output: stale price list note"
+cost: the aws price list for us-east-1 (published 2026-12-10T21:15:00Z) is more than 180 days old; the estimate may be out of date
+```
+
+A stale list is a warning, never a failure. Use a newer Axiom CLI for newer
+prices.
+
+### Axiom Cloud prices are not final
+
+Axiom Cloud resources (`workload`, `sqlDatabase`, `secret`, `site` and
+`identity`) are priced at `0.000000`, because they are included in the Free
+and Pro plans, with `overage` excluded. This price is **not final**. The
+table adds a line that names these resources:
+
+```text title="Output"
+  Not final: workload.api (Axiom Cloud prices are not final; these lines show the current included-in-plan price of 0.000000)
+```
+
+With `--json`, `cost.notFinal` lists the same resources.
+
+## Report format
+
+`cost.json` uses the format `axiom-infrastructure-cost/v1`:
+
+| Field | Meaning |
+| --- | --- |
+| `format` | `axiom-infrastructure-cost/v1`. |
+| `namespace`, `environment`, `instance` | What was priced. `instance` is present for an [environment instance](/infrastructure/instances). |
+| `mode` | `live` or `emulated`. |
+| `basis` | `liveEquivalentEstimate` for an emulated environment. |
+| `note` | `priced at default region (emulated)`, when that rule applied. |
+| `currency`, `period` | `USD` and `month`. |
+| `changeSha256` | The change set this estimate belongs to. |
+| `priceLists` | One entry per provider and region: `provider`, `region`, `publishedAt`, `sha256`, and `defaultRegion` or `stale` when they apply. |
+| `resources` | One line per resource: `resource`, `provider`, `status` (`priced`, `unpriced` or `free`), `before`, `after`, `delta`, `components` (each SKU, quantity and amount), `excluded`, and `note` for an unpriced line. |
+| `total` | `before`, `after` and `delta`. |
+
+The same plan and price lists always give the same bytes.
+
+## Related
+
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Environment instances](/infrastructure/instances)
+- [Live environments](/infrastructure/live-environments)
+- [Sandbox](/infrastructure/sandbox)

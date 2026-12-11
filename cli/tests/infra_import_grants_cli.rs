@@ -89,6 +89,7 @@ fn record() -> Vec<u8> {
             sources: grants.iter().map(|g| GrantSource { grant: g.clone(), origin: GrantOrigin::Managed, at: "actions.upload".into() }).collect(),
             grants,
             incomplete: vec![],
+            put_conditions: Default::default(),
         },
         cloud_grants: vec![
             cloud("files.get", "storage.objects.get", None),

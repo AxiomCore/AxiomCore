@@ -142,6 +142,12 @@ pub enum InfraAction {
         /// Re-read every resource from the cloud before comparing.
         #[arg(long)]
         refresh: bool,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
+        /// Skip the cost estimate (no cost.json, no costSha256).
+        #[arg(long)]
+        no_cost: bool,
         #[command(flatten)]
         driven: super::infra_driven::DrivenFlags,
         /// Add what the change breaks for the project's consumers (backends,
@@ -165,6 +171,16 @@ pub enum InfraAction {
         /// A change set written by `plan --out`.
         #[arg(long, value_name = "FILE")]
         plan: Option<PathBuf>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
+        /// How long a new instance lives (`12h`, `3d`; default and ceiling the
+        /// template's maxAge). On a later apply, moves the expiry within that ceiling.
+        #[arg(long, value_name = "DURATION", requires = "instance")]
+        expires: Option<String>,
+        /// Skip the cost estimate.
+        #[arg(long)]
+        no_cost: bool,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
         /// Keep polling rows that are waiting (a certificate awaiting DNS
@@ -173,6 +189,11 @@ pub enum InfraAction {
         /// Without it, apply exits 0 with a "waiting" summary.
         #[arg(long)]
         wait: bool,
+        /// How long --wait waits, in minutes (default: the provider's limit,
+        /// 72 hours on AWS, 24 hours elsewhere). Rows still waiting then stay
+        /// waiting; the apply succeeds.
+        #[arg(long, value_name = "MINUTES", requires = "wait")]
+        wait_minutes: Option<u64>,
         #[command(flatten)]
         driven: super::infra_driven::DrivenFlags,
     },
@@ -184,15 +205,24 @@ pub enum InfraAction {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
     /// Delete every resource of an environment (Experimental).
     ///
     /// Resources with `removal: RemovalPolicy.retain` are left in the cloud
-    /// and reported.
+    /// and reported. An environment instance is destroyed completely
+    /// (retain does not apply), then every provider is listed for anything
+    /// the instance still owns; its state is removed only when nothing is
+    /// left (otherwise AXINFRA_INSTANCE_LEFTOVER, exit 1).
     Destroy {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
         #[command(flatten)]
@@ -203,6 +233,9 @@ pub enum InfraAction {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
     /// Print the DNS records an environment needs published by hand (Experimental).
     ///
@@ -221,6 +254,9 @@ pub enum InfraAction {
         /// Only this environment.
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Environment instance of an instance template (`pr-12`); required for a template.
+        #[arg(long, value_name = "NAME")]
+        instance: Option<String>,
     },
     /// Approve a saved change set of a protected environment by its hash (Experimental).
     ///
@@ -298,6 +334,25 @@ pub enum InfraAction {
     /// protection. Every step only reads the cloud. `--rollback` backs out;
     /// `--release` hands an adopted resource back to Terraform.
     Adopt(super::infra_adopt::AdoptArgs),
+    /// List, extend and sweep the instances of an instance template (Experimental).
+    ///
+    /// An instance is created by `apply --env <template> --instance <name>
+    /// [--expires <duration>]` and destroyed by `destroy --instance <name>`.
+    /// After its expiry only `destroy`, `instance extend`, `status` and
+    /// `instance list` work on it.
+    Instance {
+        #[command(subcommand)]
+        action: super::infra_instance::InstanceAction,
+    },
+    /// Review infrastructure changes on pull requests from CI (Experimental).
+    ///
+    /// `ci run` reads the GitHub event and applies, destroys, plans or
+    /// sweeps the pull request's instance; `ci comment` posts its one
+    /// comment; `ci render` shows a saved change set as that comment.
+    Ci {
+        #[command(subcommand)]
+        action: super::infra_ci::CiAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -342,7 +397,16 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
         | InfraAction::Dns { .. }
         | InfraAction::Status { .. } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
-            super::infra_engine::run(&start, engine_command(&args.action), args.json).await
+            let (command, opts) = engine_command(&args.action);
+            super::infra_engine::run_with(&start, command, &opts, args.json).await
+        }
+        InfraAction::Instance { action } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_instance::run(&start, action, args.json).await
+        }
+        InfraAction::Ci { action } => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_ci::run(&start, action, args.json).await
         }
         InfraAction::Adopt(adopt) => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -459,30 +523,37 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::State { .. }
         | InfraAction::Logs(_)
         | InfraAction::Sandbox { .. }
+        | InfraAction::Instance { .. }
+        | InfraAction::Ci { .. }
         | InfraAction::Impact(_) => bail!("internal: the engine commands run through `handle`"),
     }
 }
 
 /// The engine command of an engine `InfraAction`.
-fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_> {
-    use super::infra_engine::EngineCommand;
+fn engine_command(action: &InfraAction) -> (super::infra_engine::EngineCommand<'_>, super::infra_engine::EngineOpts) {
+    use super::infra_engine::{EngineCommand, EngineOpts};
+    let opts = |instance: &Option<String>| EngineOpts { instance: instance.clone(), ..EngineOpts::default() };
     match action {
-        InfraAction::Plan { env, out, refresh, driven, impact, impact_from } => EngineCommand::Plan {
-            env: env.as_deref(),
-            out: out.as_deref(),
-            refresh: *refresh,
-            driven,
-            impact: *impact || impact_from.is_some(),
-            impact_from: impact_from.as_deref(),
-        },
-        InfraAction::Apply { env, plan, allow, wait, driven } => {
-            EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait, driven }
-        }
-        InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
-        InfraAction::Destroy { env, allow, driven } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow, driven },
-        InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },
-        InfraAction::Dns { env } => EngineCommand::Dns { env: env.as_deref() },
-        InfraAction::Status { env } => EngineCommand::Status { env: env.as_deref() },
+        InfraAction::Plan { env, out, refresh, driven, instance, no_cost, impact, impact_from } => (
+            EngineCommand::Plan {
+                env: env.as_deref(),
+                out: out.as_deref(),
+                refresh: *refresh,
+                driven,
+                impact: *impact || impact_from.is_some(),
+                impact_from: impact_from.as_deref(),
+            },
+            EngineOpts { cost: !*no_cost, ..opts(instance) },
+        ),
+        InfraAction::Apply { env, plan, allow, wait, wait_minutes, driven, instance, expires, no_cost } => (
+            EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait, driven },
+            EngineOpts { expires: expires.clone(), cost: !*no_cost, wait_minutes: *wait_minutes, ..opts(instance) },
+        ),
+        InfraAction::Drift { env, instance } => (EngineCommand::Drift { env: env.as_deref() }, opts(instance)),
+        InfraAction::Destroy { env, allow, driven, instance } => (EngineCommand::Destroy { env: env.as_deref(), allow: *allow, driven }, opts(instance)),
+        InfraAction::Outputs { env, instance } => (EngineCommand::Outputs { env: env.as_deref() }, opts(instance)),
+        InfraAction::Dns { env } => (EngineCommand::Dns { env: env.as_deref() }, EngineOpts::default()),
+        InfraAction::Status { env, instance } => (EngineCommand::Status { env: env.as_deref() }, opts(instance)),
         InfraAction::Check
         | InfraAction::Build { .. }
         | InfraAction::Fmt { .. }
@@ -497,6 +568,8 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::State { .. }
         | InfraAction::Logs(_)
         | InfraAction::Sandbox { .. }
+        | InfraAction::Instance { .. }
+        | InfraAction::Ci { .. }
         | InfraAction::Impact(_) => unreachable!("not an engine command"),
     }
 }

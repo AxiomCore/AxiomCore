@@ -84,6 +84,7 @@ applies only an [approved](/infrastructure/approvals) saved change set. See
 | --- | --- |
 | `--env <NAME>` | The environment. Defaults to the single emulated environment; a live environment is always named. |
 | `--project <DIR>` | The infrastructure project folder, or any folder inside it. Defaults to the current directory. |
+| `--instance <NAME>` | An instance of an instance template, for `plan`, `apply`, `destroy`, `drift`, `outputs` and `status`. Required for a template and refused for any other environment (`AIN228`). See [Environment instances](/infrastructure/instances). |
 | `--json` | Print one JSON object on stdout instead of text. |
 
 With `--json`, every command prints one object with `command`, `ok` and
@@ -114,6 +115,7 @@ sandbox or the cloud and changes nothing there.
 | --- | --- |
 | `--out <FILE>` | Write the change set to this file, for `apply --plan`. The file is readable by its owner only. |
 | `--refresh` | Read every resource from the sandbox or cloud again before comparing, instead of trusting state. A change made by hand is planned back to the declaration only with `--refresh`; see [Changes made by hand](/infrastructure/external-resources#changes-made-by-hand). |
+| `--no-cost` | Skip the cost estimate: no cost table, no `cost.json` and no `costSha256` in the change set. |
 
 ```bash title="Terminal: infra/"
 axiom infra plan --env sandbox --out change.json
@@ -164,6 +166,12 @@ the long build. See [Base images](/infrastructure/registry-and-images#base-image
 
 A second `plan` after a complete apply prints only `noop` and `read` lines.
 
+After the change set, `plan` prints an estimated monthly cost, and with
+`--out` it also writes `cost.json` beside the change set (the output above
+leaves that section out). The estimate covers fixed costs only and uses
+pinned price lists, with no network call. See
+[Cost estimates](/infrastructure/cost-estimates).
+
 ### Plan output as JSON
 
 ```json title="Output: axiom infra plan --json (excerpt)"
@@ -210,6 +218,8 @@ A second `plan` after a complete apply prints only `noop` and `read` lines.
 | `planSha256` | The digest of the compiled plan the change set was computed from. |
 | `stateSerial` | The state serial the change set was computed against. |
 | `out` | The `--out` path, when given. |
+| `cost` | The cost estimate, in the `axiom-infrastructure-cost/v1` format. See [Cost estimates](/infrastructure/cost-estimates#report-format). |
+| `costOut` | The path of `cost.json`, when `--out` is given. |
 
 ## axiom infra apply
 
@@ -225,6 +235,9 @@ Create, update and delete resources so the environment matches the project.
 | `--allow-authority-increase` | Allow a workload's authority to widen. |
 | `--strict-flags` | Require each flagged risk's `--allow-*` switch even though emulated environments approve it automatically. |
 | `--wait` | Keep polling rows that are waiting, such as a certificate awaiting DNS validation, until they finish or the provider's limit passes, then apply the rows blocked on them. See [Waiting for validation](/infrastructure/ingress-and-domains#waiting-for-validation). |
+| `--wait-minutes <MINUTES>` | With `--wait`: how long to wait, in minutes. Default: the provider's limit (72 hours on AWS, 24 hours elsewhere). Rows still waiting then stay waiting; the apply succeeds. |
+| `--expires <DURATION>` | With `--instance`: how long a new instance lives, such as `12h` or `3d`. The default and the ceiling are the template's `maxAge`. On a later apply, moves the expiry within that ceiling. See [Expiry](/infrastructure/instances#expiry). |
+| `--no-cost` | Skip the cost estimate when `apply` plans now. |
 
 In a protected live environment, `apply` needs `--plan` with an approved
 change set, and the `--allow-*` switches are ignored with a warning. See
@@ -322,6 +335,25 @@ no switch overrides it. `apply` exits with status 4 and
 If the command is stopped part way, the next `apply` finishes the work and
 leaves exactly one of each resource. Until then, `drift` exits with status 3
 and `status` reports that an apply was interrupted.
+
+### Resources awaiting validation
+
+Some resources exist but cannot be used until something outside Axiom
+confirms them. For example, a Vercel domain stays unverified until its DNS
+record is in place. `apply` records such a resource as
+`awaitingValidation`, not as done, and does not call the resources that
+depend on it: they are reported as `blocked` and keep `blockedBy` in state.
+The apply still succeeds, and its output names what awaits validation.
+
+- `status` lists the resources awaiting validation, and the resources
+  blocked by them.
+- `drift` reports them and exits with status 3.
+- The next `plan` and `apply` check each one again. Once it is validated,
+  the resources waiting on it are applied.
+- `apply --wait` keeps checking (every 5 seconds, slowing to every 30) until each one is
+  validated, then applies the resources waiting on them in the same run.
+  After `--wait-minutes`, a resource that is still waiting stays
+  `awaitingValidation` and the apply still succeeds.
 
 An `apply` holds the sandbox lock, so `axiom infra sandbox up`, `reset`,
 `down` and `destroy` wait for it to finish, and it waits for them.
@@ -459,6 +491,12 @@ axiom infra destroy --env sandbox
 `AXINFRA_CHANGE_PROTECTED`. When no state row is left, the outputs file is
 removed.
 
+With `--instance`, `destroy` deletes every resource of the instance, even
+`retain` ones, then lists the provider to prove that nothing is left. The
+instance's state is removed only when the listing is empty; otherwise the
+command fails with `AXINFRA_INSTANCE_LEFTOVER`. See
+[Destroy an instance](/infrastructure/instances#destroy-an-instance).
+
 `destroy` deletes the resources but leaves the sandbox running. To stop it
 and remove its data, use [`axiom infra sandbox destroy`](/infrastructure/sandbox#axiom-infra-sandbox-destroy).
 
@@ -468,6 +506,8 @@ and remove its data, use [`axiom infra sandbox destroy`](/infrastructure/sandbox
 | --- | --- |
 | `.axiom/infrastructure/state/` | The state of each emulated environment: one row per resource with its physical name, status and attributes. Live environments keep state in their [state store](/infrastructure/state-stores). |
 | `.axiom/infrastructure/<env>/outputs.json` | The outputs of the last complete apply. |
+| `.axiom/infrastructure/<env>/<instance>/outputs.json` | The outputs of an [environment instance](/infrastructure/instances). |
+| `cost.json`, beside the `--out` file | The cost estimate of that change set. |
 | `.axiom/infrastructure/.sandbox/<env>/` | The environment's sandbox. See [Sandbox files](/infrastructure/sandbox#files). |
 
 Keep `.axiom/` out of version control: it holds state, outputs and the
@@ -480,5 +520,7 @@ sandbox's keys.
 - [Sandbox](/infrastructure/sandbox)
 - [Local development](/infrastructure/local-development)
 - [Environments](/infrastructure/environments)
+- [Environment instances](/infrastructure/instances)
+- [Cost estimates](/infrastructure/cost-estimates)
 - [Commands](/infrastructure/cli)
 - [Error codes](/reference/error-codes#infrastructure-engine-and-sandbox-codes-axinfra)

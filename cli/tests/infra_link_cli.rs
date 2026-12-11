@@ -993,4 +993,104 @@ fn hosted_link_without_a_live_sandbox_stays_ain372() {
     let out = axiom(&shop.infra(), &["infra", "link", "--env", "sandbox", "--json"], &env);
     assert!(out.status.success(), "{}", text(&out));
     assert!(cloud.seen.lock().unwrap().is_empty(), "{:?}", cloud.seen.lock().unwrap());
+// ------------------------------------------------ DRV-IAM-01 put conditions
+
+/// shop-full's backend reduced to one managed action that writes `files`
+/// (bound to `bucket.uploads`) only if absent; the other bound resources
+/// are declared and never called.
+pub const DRV_IAM_BACKEND: &str = r#"project(id: "shop.backend", version: "1.0.0")
+use infrastructure Infra from "infra"
+
+model Upload { key: String body: Bytes }
+model FileRef { key: String }
+model ObjectDelete { key: String ifVersion: String? }
+model ItemKey { pk: String sk: String? }
+model ItemDelete { key: Models.ItemKey ifVersion: String? }
+model Order { orderId: String }
+model OrderSend { body: Models.Order attributes: Map<String, String>? deduplicationId: String? }
+model OrderSent { messageId: String }
+
+resource files(from: Infra.Buckets.uploads)
+resource avatars(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
+}
+resource sessions(lifetime: ProviderLifetime.application) {
+  operation delete(input: Models.ItemDelete, output: Void, effect: EffectKind.delete)
+}
+resource orders(lifetime: ProviderLifetime.application) {
+  operation send(input: Models.OrderSend, output: Models.OrderSent, effect: EffectKind.publish)
+}
+
+action upload(kind: ActionKind.command, input: Models.Upload, output: Models.FileRef) {
+  errors(Failures.forbidden, Failures.invalidKey, Failures.preconditionFailed, Failures.throttled, Failures.tooLarge, Failures.unavailable)
+  managed {
+    let stored = await Resources.files.put(input: {key: Input.key, body: Input.body, condition: {ifAbsent: true}})
+    return {key: stored.key}
+  }
+}
+"#;
+
+/// shop-full's infrastructure without `bind(resource: "files")`: the
+/// DRV-IAM backend imports `files` with `from:`, which a bind would
+/// contradict (AIN325).
+pub fn drv_iam_infra() -> String {
+    let infra = fixture("infrastructure/imports/valid/shop-full/main.acore");
+    let without = infra.replace("  bind(resource: \"files\", to: Buckets.uploads)\n", "");
+    assert_ne!(without, infra, "shop-full no longer binds files");
+    without
+}
+
+/// DRV-IAM-01 through the CLI: the compiler's call site reaches the link
+/// record (`authorityRequest.putConditions`), whose cloud grants are what
+/// `infra plan`/`apply` hand the engine (`WorkloadAuthority::from_link`):
+/// exactly PutObject plus the read-back pair on `bucket.uploads`, nothing
+/// on any other bucket, no delete.
+#[test]
+fn drv_iam_01_link_carries_the_call_site_put_conditions() {
+    let shop = Shop::new(&drv_iam_infra(), DRV_IAM_BACKEND);
+    // --dry-run links what is already built (AIN302): link once first.
+    let first = shop.link(&["--env", "sandbox"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let dry = shop.link(&["--env", "sandbox", "--dry-run", "--json"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let doc: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let record = &doc["links"][0]["record"];
+    assert_eq!(record["workload"], "workload.api");
+    assert_eq!(record["authorityRequest"]["grants"], serde_json::json!(["files.put"]));
+    assert_eq!(record["authorityRequest"]["putConditions"], serde_json::json!({"files.put": "ifAbsentOnly"}));
+    let cloud: Vec<(String, String)> = record["cloudGrants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["action"].as_str().unwrap().to_owned(), c["logicalTarget"].as_str().unwrap().to_owned()))
+        .collect();
+    assert_eq!(
+        cloud,
+        [
+            ("s3:GetObject".to_owned(), "bucket.uploads/*".to_owned()),
+            ("s3:ListBucket".to_owned(), "bucket.uploads".to_owned()),
+            ("s3:PutObject".to_owned(), "bucket.uploads/*".to_owned()),
+        ]
+    );
+    let human = shop.link(&["--env", "sandbox", "--dry-run"]);
+    assert!(human.status.success(), "{}", text(&human));
+    assert!(String::from_utf8_lossy(&human.stdout).contains("put conditions: files.put (ifAbsentOnly)"), "{}", text(&human));
+    // The written record carries it too.
+    let bytes = std::fs::read(shop.generated().join("sandbox/api/link.json")).unwrap();
+    let r = axiom_lib::infrastructure::link::LinkRecord::from_canonical_bytes(&bytes).unwrap();
+    assert_eq!(r.authority_request.put_conditions.len(), 1);
+    // Without the condition the put is an overwrite: PutObject only.
+    let plain = Shop::new(
+        &drv_iam_infra(),
+        &DRV_IAM_BACKEND.replace(", condition: {ifAbsent: true}", ""),
+    );
+    let first = plain.link(&["--env", "sandbox"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let dry = plain.link(&["--env", "sandbox", "--dry-run", "--json"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let doc: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let record = &doc["links"][0]["record"];
+    assert!(record["authorityRequest"].get("putConditions").is_none(), "{record}");
+    let actions: Vec<&str> = record["cloudGrants"].as_array().unwrap().iter().map(|c| c["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["s3:PutObject"]);
 }

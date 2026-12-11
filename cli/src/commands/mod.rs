@@ -46,6 +46,8 @@ pub mod infra_logs;
 pub mod infra_cloudflare;
 pub mod worker_run;
 pub mod infra_engine;
+pub mod infra_instance;
+pub mod infra_ci;
 pub mod infra_credentials;
 pub mod infra_approve;
 pub mod infra_state;
@@ -55,6 +57,7 @@ pub mod infra_sandbox;
 pub mod infra_sandbox_cloud;
 // IF17 (SP-3, SP-8): SaaS provider credentials, bindings and liveOnly rows.
 pub mod infra_saas;
+pub mod infra_ci_login;
 pub mod infra_seed;
 pub mod engine_manifest;
 pub mod infra_metric_pump;

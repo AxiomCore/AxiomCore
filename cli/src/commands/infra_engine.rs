@@ -489,6 +489,8 @@ impl LinkInputs {
                 timeout_seconds: Some(link.timeout_ms.div_ceil(1000) as u32),
                 architecture: Some(if aws { infra_functions::lambda_architecture(link.target) } else { infra_model::catalog::function_row::GCP_ARCHITECTURE }.to_owned()),
                 environment: link.inputs.as_ref().map(|i| function_environment(i, target, &link.workload)).transpose()?,
+                // GCP push retry policy (DC12-10); Lambda's runtime delays retries itself.
+                delivery_backoff: (!aws).then(|| link.delivery_backoff.clone()),
             };
             if let Some(d) = self.derived.as_mut().and_then(|ds| ds.iter_mut().find(|d| d.workload == link.workload)) {
                 d.function = Some(function);

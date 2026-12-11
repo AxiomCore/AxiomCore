@@ -491,10 +491,19 @@ impl Project {
     }
 
     /// Producer outputs for every project this environment imports from
-    /// (`[packages.<alias>]` of kind infrastructure): the producer's
-    /// `outputs.json` for the same environment. Aliases the plan does not
-    /// read are skipped by the engine.
-    pub(super) fn imports(&self, env: &str) -> std::result::Result<Vec<ImportedOutputs>, Fail> {
+    /// (`[packages.<alias>]` of kind infrastructure), part 50 §7.2:
+    /// * environment `E`: the producer's `E` outputs;
+    /// * instance `E~i`: the producer's `E~i` outputs
+    ///   (`<producer>/.axiom/infrastructure/<E>/<i>/outputs.json`);
+    /// * when the producer has none of those and `E` maps the alias with
+    ///   `importing Alias(environment: "m")`, the producer's `m` outputs.
+    ///
+    /// An alias with no document is left out; the engine refuses it only when
+    /// the plan reads it (`AIN227` for an unmapped instance, else
+    /// `AXINFRA_CHANGE_UNRESOLVED`). Aliases the plan does not read are
+    /// skipped by the engine.
+    pub(super) fn imports(&self, env: &str, instance: Option<&str>) -> std::result::Result<Vec<ImportedOutputs>, Fail> {
+        let mapping = self.plan().environments.iter().find(|e| e.name == env);
         let mut out = Vec::new();
         for (alias, package) in &self.infra.manifest.packages {
             if package.kind != axiom_lib::package::PackageKind::Infrastructure {
@@ -502,8 +511,13 @@ impl Project {
             }
             let artifact = if package.artifact.is_absolute() { package.artifact.clone() } else { self.root().join(&package.artifact) };
             let Some(producer) = infra_link::owning_root(artifact.parent().unwrap_or(&artifact)) else { continue };
-            let dir = infra_link::environment_dir(&producer, env, None);
-            if let Some(outputs) = infra_link::read_outputs(&dir).map_err(Fail::cli)? {
+            let mut found = infra_link::read_outputs(&infra_link::environment_dir(&producer, env, instance)).map_err(Fail::cli)?;
+            if found.is_none() {
+                if let Some(mapped) = mapping.and_then(|e| e.importing_environment(alias)) {
+                    found = infra_link::read_outputs(&infra_link::environment_dir(&producer, mapped, None)).map_err(Fail::cli)?;
+                }
+            }
+            if let Some(outputs) = found {
                 out.push(ImportedOutputs { alias: alias.clone(), outputs });
             }
         }
@@ -1396,7 +1410,7 @@ pub(super) fn live_json(bound: &Bound) -> Value {
 
 async fn cmd_plan(p: &Project, env: &str, sel: &Sel, out: Option<&Path>, refresh: bool) -> Res {
     let bound = engine_target(p, env).await?;
-    let imports = p.imports(env)?;
+    let imports = p.imports(env, sel.inst())?;
     let inputs = p.link_inputs(env).await?;
     check_gcp_role_budget(p, env, sel.inst(), &bound, inputs.authority.as_deref()).await?;
     let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, &inputs, sel).await?;
@@ -1488,7 +1502,7 @@ pub(super) async fn cmd_apply_sel(p: &Project, env: &str, sel: &Sel, change_file
         None => None,
     };
     let plan_doc = p.plan();
-    let imports = p.imports(env)?;
+    let imports = p.imports(env, sel.inst())?;
     let cx = EnvContext::new(plan_doc, env, sel.inst())?;
     let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let (change, notes) = match change_file {
@@ -1572,7 +1586,7 @@ pub(super) async fn cmd_apply_sel(p: &Project, env: &str, sel: &Sel, change_file
     }
     // Producer outputs are read again just before apply: the engine refuses
     // a change set whose imports moved since it was planned.
-    let imports = p.imports(env)?;
+    let imports = p.imports(env, sel.inst())?;
     // E-D79: the writer lock records the operation.
     let locking = WithOperation { inner: store.as_dyn(), operation: if destroy { "destroy" } else { "apply" } };
     let mut req = ApplyRequest::new(plan_doc, &change, &approved, &locking);

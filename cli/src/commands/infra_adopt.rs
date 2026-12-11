@@ -80,7 +80,7 @@ pub(super) async fn adopt(start: &Path, args: &AdoptArgs<'_>) -> Res {
     }
     let bound = eng::engine_target(&p, &env).await?;
     let store = bound.store.as_dyn();
-    let imports = p.imports(&env)?;
+    let imports = p.imports(&env, None)?;
     let inputs = p.link_inputs(&env).await?;
     let cx = EnvContext::new(p.plan(), &env, None)?;
     let state = p.state(&cx, store)?;

@@ -1386,7 +1386,7 @@ pub async fn plan_mode_links(infra: &InfraProject, environment: &str, instance: 
         // Plan mode links the plan being planned: the outputs on disk are the
         // last apply's, of the previous plan by definition, so they are not
         // read (a source edit would otherwise refuse with AIN311 "stale").
-        records.push(link_job_with(&job, None)?.output.record);
+        records.push(link_job_with(&job, None, &HostedEgress::default())?.output.record);
         let Some(provider) = function else { continue };
         let backend = &built[alias];
         let architecture = host_function::default_architecture(provider);

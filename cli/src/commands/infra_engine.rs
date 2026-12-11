@@ -4147,6 +4147,8 @@ mod tests {
         let domain =
             status_row(&cx, "native.domain", infra_model::ResourceKind::Native, ("provider.web", ProviderKind::Vercel), ResourceStatus::AwaitingValidation);
         state.resources = vec![blocked, domain];
+        // IF9 M-D51: a row with `blockedBy` needs the v2 state format.
+        state.seal_format();
         let store = p.store().unwrap_or_else(|f| panic!("{}", f.message));
         store.lock(&cx.env_key, "test").unwrap().commit(&mut state).unwrap();
 

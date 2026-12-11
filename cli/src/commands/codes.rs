@@ -68,7 +68,30 @@ pub const CLI_CODES: &[&str] = &[
     "AXINFRA_STATE_STORE_UNAVAILABLE",
     // IF18: the per-sandbox MCP server (part 80 errata, 11 Dec).
     "AXINFRA_MCP_CLOUD",
-    "AXINFRA_MCP_REQUEST",
+    "AXINFRA_MCP_REQUEST",    // Raised outside a registry module: provider drivers (infra-aws, infra-gcp,
+    // infra-cloudflare), the state store (infra-state), the reachability check
+    // (AIN289; AIN287/AIN290 are registered, not raised yet) and CLI commands.
+    "AIN205",
+    "AIN287",
+    "AIN289",
+    "AIN290",
+    "AXINFRA_BUILD_FAILED",
+    "AXINFRA_BUILD_UNAVAILABLE",
+    "AXINFRA_CHANGE_FOREIGN_RECORD",
+    "AXINFRA_CI_CREDENTIAL_UNSUPPORTED",
+    "AXINFRA_DNS_MANUAL",
+    "AXINFRA_GCP_BUILD_MACHINE_TYPE",
+    "AXINFRA_GCP_REGISTRY_MISSING",
+    "AXINFRA_LOGS_AXIOMCLOUD",
+    "AXINFRA_LOGS_NONE",
+    "AXINFRA_LOGS_UNSUPPORTED",
+    "AXINFRA_LOGS_WORKLOAD",
+    "AXINFRA_STATE_ENVELOPE",
+    "AXINFRA_STATE_KMS",
+    "AXINFRA_STATE_MISSING",
+    "AXINFRA_STATE_ROLLBACK",
+    "AXINFRA_STATE_STORE_UNSAFE",
+    "AXINFRA_WORKER_LOOPBACK",
 ];
 
 fn diagnostics() -> Vec<&'static str> {

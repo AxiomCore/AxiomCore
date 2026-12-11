@@ -2320,6 +2320,588 @@
       ]
     },
     {
+      "provider": "cloudflare",
+      "emulatorVersion": "1.20260915.1",
+      "finishedAt": "2026-12-10T21:48:02Z",
+      "totals": {
+        "cases": 71,
+        "pass": 37,
+        "fail": 0,
+        "expectedToDiffer": 3,
+        "skipped": 31
+      },
+      "cases": [
+        {
+          "id": "BKT-HEAD-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "`head(\"a\")` on an empty bucket is null"
+        },
+        {
+          "id": "BKT-HEAD-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(bindingAuthority)",
+          "outcome": "skipped",
+          "expected": "`head` of a missing key with only the derived set is null, never forbidden"
+        },
+        {
+          "id": "BKT-PUT-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put 1 KiB with type and metadata; head and get return equal bytes, type and metadata; version non-empty"
+        },
+        {
+          "id": "BKT-PUT-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put of exactly 720 896 B raw succeeds; request JSON ≤ 1 MiB"
+        },
+        {
+          "id": "BKT-PUT-03",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put of 720 897 B is tooLarge, rejected by the adapter before any network call"
+        },
+        {
+          "id": "BKT-PUT-04",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put(ifAbsent) on an existing key is preconditionFailed"
+        },
+        {
+          "id": "BKT-PUT-05",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put(B, ifVersion v) succeeds with v2 ≠ v; put(C, ifVersion v) is preconditionFailed"
+        },
+        {
+          "id": "BKT-PUT-09",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "identical rewrite succeeds; version may or may not change; no other field changed"
+        },
+        {
+          "id": "BKT-PUT-10",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(faultInjection)",
+          "outcome": "skipped",
+          "expected": "409 ConditionalRequestConflict from proxy: put retried once internally; store restarts multipart"
+        },
+        {
+          "id": "BKT-PUT-11",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(faultInjection)",
+          "outcome": "skipped",
+          "expected": "dropped response, derived set only: success through read-back; read-back HEAD not forbidden"
+        },
+        {
+          "id": "BKT-PUT-06",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(faultInjection)",
+          "outcome": "skipped",
+          "expected": "proxy drops first response: success through read-back; exactly one object"
+        },
+        {
+          "id": "BKT-PUT-07",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(bindingAuthority)",
+          "outcome": "skipped",
+          "expected": "unconditional overwrite without delete permission is forbidden (GCP)"
+        },
+        {
+          "id": "BKT-PUT-08",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "uppercase metadata key / non-ASCII value / > 2 KB is invalidInput before any network call"
+        },
+        {
+          "id": "BKT-GET-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(workersGetCeiling)",
+          "outcome": "skipped",
+          "expected": "get of a 6 029 312 B object succeeds; response ≤ 8 MiB"
+        },
+        {
+          "id": "BKT-GET-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(workersGetCeiling)",
+          "outcome": "skipped",
+          "expected": "get of a 6 029 313 B object is tooLarge without streaming the body"
+        },
+        {
+          "id": "BKT-GET-03",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "Workers target: get of 721 KiB is tooLarge"
+        },
+        {
+          "id": "BKT-STORE-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(multipart)",
+          "outcome": "pass",
+          "expected": "streamed 70 MiB upload through multipart; object equal by hash; S3 uses multipart"
+        },
+        {
+          "id": "BKT-STORE-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(multipart)",
+          "outcome": "pass",
+          "expected": "proxy fails part 3: upload aborted, no object, indeterminate or unavailable"
+        },
+        {
+          "id": "BKT-DEL-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "delete of a missing key succeeds"
+        },
+        {
+          "id": "BKT-DEL-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(conditionalWrites)",
+          "outcome": "pass",
+          "expected": "delete(ifVersion: wrong) is preconditionFailed; object still present"
+        },
+        {
+          "id": "BKT-DEL-03",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(conditionalWrites)",
+          "outcome": "pass",
+          "expected": "delete(ifVersion: v) of a missing key is preconditionFailed"
+        },
+        {
+          "id": "BKT-LIST-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "list(delimiter) over a, a/b, a/c, b, é, z: objects a, b, z, é in UTF-8 byte order; prefix a/"
+        },
+        {
+          "id": "BKT-LIST-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "2 500 keys paged by 1000: 1000, 1000, 500; no duplicates; no cursor at the end"
+        },
+        {
+          "id": "BKT-LIST-03",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put then immediate list: the new key is present"
+        },
+        {
+          "id": "BKT-SIGN-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(presignedUrls)",
+          "outcome": "pass",
+          "expected": "signedReadUrl(60); unauthenticated GET is 200 with the same bytes"
+        },
+        {
+          "id": "BKT-SIGN-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(presignedUrls)",
+          "outcome": "pass",
+          "expected": "tampered signature: GET is 403"
+        },
+        {
+          "id": "BKT-SIGN-03",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(presignedUrls)",
+          "outcome": "pass",
+          "expected": "past expiresAt: GET is 403"
+        },
+        {
+          "id": "BKT-SIGN-04",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(presignedUrls)",
+          "outcome": "pass",
+          "expected": "credentials expiring in 5 min: expiresAt ≤ credential expiry"
+        },
+        {
+          "id": "BKT-SIGN-05",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(presignedUrls)",
+          "outcome": "pass",
+          "expected": "signedWriteUrl(len n, type t); PUT with the returned headers is 200; object length n"
+        },
+        {
+          "id": "BKT-SIGN-06",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "refused(presignedUrls)",
+          "outcome": "pass",
+          "expected": "PUT a different length or content type to that URL is 403"
+        },
+        {
+          "id": "BKT-ERR-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(faultInjection)",
+          "outcome": "skipped",
+          "expected": "proxy 503 SlowDown / 429 twice: head succeeds after retries; outbound_attempts = 3"
+        },
+        {
+          "id": "BKT-ERR-02",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(faultInjection)",
+          "outcome": "skipped",
+          "expected": "proxy times out after sending on put: indeterminate surfaced"
+        },
+        {
+          "id": "BKT-ERR-03",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(realThrottling)",
+          "outcome": "skipped",
+          "expected": "real throttling under burst writes: throttled, never indeterminate"
+        },
+        {
+          "id": "BKT-AUTH-01",
+          "group": "bucket/v1",
+          "kind": "bucket",
+          "marker": "unsupported(bindingAuthority)",
+          "outcome": "skipped",
+          "expected": "workload identity without s3:PutObject: put is forbidden"
+        },
+        {
+          "id": "QUE-SEND-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "x(K-Q3)",
+          "outcome": "expected-to-differ",
+          "expected": "consumer receives the body, its attributes and axiom-trace"
+        },
+        {
+          "id": "QUE-SEND-02",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "x(K-Q2)",
+          "outcome": "expected-to-differ",
+          "expected": "body + attributes = 262 144 B accepted; 262 145 B tooLarge from the adapter"
+        },
+        {
+          "id": "QUE-SEND-03",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "9 user attributes: invalidInput"
+        },
+        {
+          "id": "QUE-SEND-04",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "attribute key googFoo or GOOG-x: invalidInput before any network call"
+        },
+        {
+          "id": "QUE-BATCH-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "sendBatch of 10: 10 results with message ids"
+        },
+        {
+          "id": "QUE-BATCH-02",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(faultInjection; K-Q1)",
+          "outcome": "skipped",
+          "expected": "proxy fails entry 4 (AWS) or whole request (GCP): result shape identical"
+        },
+        {
+          "id": "QUE-DUP-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(faultInjection)",
+          "outcome": "skipped",
+          "expected": "dropped response, send(dedupId) retried: handler runs once"
+        },
+        {
+          "id": "QUE-ORDER-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "send 100 in order: consumer gets all 100 (order not asserted)"
+        },
+        {
+          "id": "DLV-LEASE-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "lease 10 s, claim, no completion: redelivered after about 10 s; attempt count ≥ 2"
+        },
+        {
+          "id": "DLV-LEASE-02",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "lease 10 s, renewed at 8 s to 20 s: no redelivery before 20 s"
+        },
+        {
+          "id": "DLV-RETRY-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "complete with Retry{delay: 30 s}: redelivered no earlier than 30 s"
+        },
+        {
+          "id": "DLV-RETRY-02",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "delivery v2 link with job backoff ceiling 900 s on a cloud queue: link-time refusal"
+        },
+        {
+          "id": "DLV-RETRY-03",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "deadLetter(after: 5): retries count against the budget; in the DLQ after the 5th delivery"
+        },
+        {
+          "id": "DLV-RETRY-04",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "delivery v2 link, retry policy allowing 5 attempts with deadLetter(after: 5): link-time refusal"
+        },
+        {
+          "id": "DLV-DEAD-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "handler always fails crash-style: after 5 deliveries the message is in the DLQ; record store shows dead"
+        },
+        {
+          "id": "DLV-DEAD-02",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "complete(Dead): in the DLQ at once; original gone"
+        },
+        {
+          "id": "DLV-DEAD-03",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "retention 10m, DLQ retention 20m: present until original send + 20 min"
+        },
+        {
+          "id": "DLV-REDRIVE-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "redrive(id) of a dead task: re-enqueued; DLQ copy acknowledged; handler runs once"
+        },
+        {
+          "id": "DLV-CANCEL-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "cancel(id) then claim: completed without running"
+        },
+        {
+          "id": "DLV-LATE-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(queueConsumer)",
+          "outcome": "skipped",
+          "expected": "complete after the lease expired: no double execution visible"
+        },
+        {
+          "id": "QUE-SUB-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(gcpOnly)",
+          "outcome": "skipped",
+          "expected": "GCP: every subscription in S_q never expires"
+        },
+        {
+          "id": "QUE-AUTH-01",
+          "group": "queue/v1",
+          "kind": "queue",
+          "marker": "unsupported(bindingAuthority)",
+          "outcome": "skipped",
+          "expected": "workload without send authority: send is forbidden"
+        },
+        {
+          "id": "COL-GET-01",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "get of a missing key: null"
+        },
+        {
+          "id": "COL-PUT-01",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put then get: body round-trips byte-exactly (30-digit decimal, 25-level nesting)"
+        },
+        {
+          "id": "COL-PUT-02",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "body 393 216 B accepted; 393 217 B tooLarge"
+        },
+        {
+          "id": "COL-PUT-03",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "refused(conditionalWrites)",
+          "outcome": "pass",
+          "expected": "put(ifAbsent) on an existing key: preconditionFailed"
+        },
+        {
+          "id": "COL-PUT-04",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "refused(conditionalWrites)",
+          "outcome": "pass",
+          "expected": "put(ifVersion: v) twice: second preconditionFailed"
+        },
+        {
+          "id": "COL-PUT-05",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "refused(conditionalWrites)",
+          "outcome": "pass",
+          "expected": "proxy drops the response on put(ifAbsent): success through read-back"
+        },
+        {
+          "id": "COL-DEL-01",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "delete of a missing key succeeds"
+        },
+        {
+          "id": "COL-Q-01",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "x(K5)",
+          "outcome": "expected-to-differ",
+          "expected": "skPrefix a → [a, ab]; range [a, b) → [a, ab]; descending → [é, b, ab, a]"
+        },
+        {
+          "id": "COL-Q-03",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "skFrom a, skTo k, limit 10 to exhaustion: exactly a..j once each"
+        },
+        {
+          "id": "COL-Q-02",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "unsupported(workersResponseCeiling)",
+          "outcome": "skipped",
+          "expected": "250 items of 300 KiB, limit 100: pages under 8 MiB; every item once"
+        },
+        {
+          "id": "COL-TTL-01",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "put(expiresAt: now + 2 s), wait 3 s: get null and query filters it"
+        },
+        {
+          "id": "COL-TTL-02",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "run",
+          "outcome": "pass",
+          "expected": "as above, then read the physical item: present or absent, recorded"
+        },
+        {
+          "id": "COL-AUTH-01",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "unsupported(bindingAuthority)",
+          "outcome": "skipped",
+          "expected": "workload bound to collection A: get on B is forbidden"
+        },
+        {
+          "id": "COL-AUTH-02",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "unsupported(gcpOnly)",
+          "outcome": "skipped",
+          "expected": "GCP shared database: grant covers A and B; get on B succeeds"
+        },
+        {
+          "id": "COL-LIM-01",
+          "group": "collection/v1",
+          "kind": "collection",
+          "marker": "unsupported(gcpOnly)",
+          "outcome": "skipped",
+          "expected": "GCP project with 80 Firestore databases: warning naming the limit"
+        }
+      ]
+    },
+    {
       "provider": "gcp",
       "emulatorVersion": "0.14.0",
       "finishedAt": "2026-12-08T13:54:37Z",

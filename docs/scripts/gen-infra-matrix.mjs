@@ -31,6 +31,22 @@ const END = '{/* END GENERATED infra-matrix */}';
 const PROVIDERS = {
   'floci-aws': { id: 'aws', name: 'AWS', emulator: 'AWS emulator' },
   'floci-gcp': { id: 'gcp', name: 'Google Cloud', emulator: 'GCP emulator' },
+  'local-workers': { id: 'cloudflare', name: 'Cloudflare', emulator: 'local Workers runtime' },
+};
+
+// Capabilities a Worker binding refuses or a local Workers run cannot test
+// (markers `refused(<cap>)` and `unsupported(<cap>)`), in public words.
+export const CAPABILITIES = {
+  queueConsumer: 'a queue consumer is not part of this run',
+  presignedUrls: 'a Worker binding has no presigned URLs',
+  conditionalWrites: 'a Worker binding has no conditional writes',
+  multipart: 'a Worker binding has no multipart uploads',
+  faultInjection: 'faults cannot be injected into the local Workers runtime',
+  bindingAuthority: 'the local Workers runtime does not enforce binding authority',
+  gcpOnly: 'the case applies to Google Cloud only',
+  workersGetCeiling: 'a Worker reads objects up to a size ceiling',
+  workersResponseCeiling: 'a Worker response has a size ceiling',
+  realThrottling: 'the local runtime has no throttling or quotas',
 };
 
 // Known differences between the emulators and the clouds, in public words.
@@ -111,6 +127,9 @@ function gapText(marker) {
   const ids = [...String(marker).matchAll(/G\d+/g)].map((m) => m[0]);
   const texts = ids.map((id) => GAPS[id]).filter(Boolean);
   if (/static keys/.test(marker)) texts.push('the sandbox uses static keys');
+  for (const m of String(marker).matchAll(/(?:refused|unsupported)\(([A-Za-z]+)/g)) {
+    if (CAPABILITIES[m[1]]) texts.push(CAPABILITIES[m[1]]);
+  }
   return texts.join('; ');
 }
 
@@ -123,7 +142,7 @@ export function cell(c) {
     case 'pass': return 'Same';
     case 'expected-to-differ': return `Differs${suffix}`;
     case 'fail': return 'Fails';
-    default: return String(c.marker).startsWith('na') ? `Not applicable${suffix}` : `Not run${suffix}`;
+    default: return /^(na|refused|unsupported\(gcpOnly)/.test(String(c.marker)) ? `Not applicable${suffix}` : `Not run${suffix}`;
   }
 }
 
@@ -178,7 +197,7 @@ export function renderFidelity(snapshot) {
   const out = [
     '---',
     'title: Sandbox fidelity',
-    'description: How closely the local AWS and GCP emulators behave like the clouds, case by case, from the emulator conformance runs.',
+    'description: How closely the local AWS and GCP emulators and the local Workers runtime behave like the clouds, case by case, from the conformance runs.',
     'pageType: reference',
     '---',
     '',

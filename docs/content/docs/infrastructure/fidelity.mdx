@@ -1,6 +1,6 @@
 ---
 title: Sandbox fidelity
-description: How closely the local AWS and GCP emulators behave like the clouds, case by case, from the emulator conformance runs.
+description: How closely the local AWS and GCP emulators and the local Workers runtime behave like the clouds, case by case, from the conformance runs.
 pageType: reference
 ---
 
@@ -32,339 +32,340 @@ account has been published yet, so every kind and target stays Experimental.
 | Emulator | Version | Finished | Cases | Passed | Failed | Differs | Skipped |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | AWS emulator | 2.6.0 | 2026-12-08 | 288 | 202 | 3 | 3 | 80 |
+| local Workers runtime | 1.20260915.1 | 2026-12-10 | 71 | 37 | 0 | 3 | 31 |
 | GCP emulator | 0.14.0 | 2026-12-08 | 243 | 14 | 1 | 0 | 228 |
 
 ## Buckets (`bucket/v1`)
 
-| Case | Expected behaviour | AWS emulator | GCP emulator |
-| --- | --- | --- | --- |
-| `BKT-AUTH-01` | workload identity without s3:PutObject: put is forbidden | Same | Not run: the emulator does not enforce access checks |
-| `BKT-DEL-01` | delete of a missing key succeeds | Same | Not run |
-| `BKT-DEL-02` | delete(ifVersion: wrong) is preconditionFailed; object still present | Same | Not run |
-| `BKT-DEL-03` | delete(ifVersion: v) of a missing key is preconditionFailed | Same | Not run |
-| `BKT-ERR-01` | proxy 503 SlowDown / 429 twice: head succeeds after retries; outbound_attempts = 3 | Same | Fails |
-| `BKT-ERR-01/provider` | proxy answers HEAD with 503 SlowDown, then 429, before the provider; the third attempt is forwarded and is 200: 3 outbound attempts in the proxy log | Same | Not in the run |
-| `BKT-ERR-02` | proxy times out after sending on put: indeterminate surfaced | Same | Same |
-| `BKT-ERR-02/provider` | proxy forwards an unconditional put and holds the answer past the client's timeout: the client times out; the object exists (the request took effect, so only indeterminate is correct) | Same | Not in the run |
-| `BKT-ERR-03` | real throttling under burst writes: throttled, never indeterminate | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `BKT-GET-01` | get of a 6 029 312 B object succeeds; response ≤ 8 MiB | Same | Not run |
-| `BKT-GET-02` | get of a 6 029 313 B object is tooLarge without streaming the body | Same | Same |
-| `BKT-GET-03` | Workers target: get of 721 KiB is tooLarge | Not applicable | Not applicable |
-| `BKT-HEAD-01` | `head("a")` on an empty bucket is null | Same | Not run |
-| `BKT-HEAD-02` | `head` of a missing key with only the derived set is null, never forbidden | Same | Not run: the emulator does not enforce access checks |
-| `BKT-LIST-01` | list(delimiter) over a, a/b, a/c, b, é, z: objects a, b, z, é in UTF-8 byte order; prefix a/ | Same | Not run |
-| `BKT-LIST-02` | 2 500 keys paged by 1000: 1000, 1000, 500; no duplicates; no cursor at the end | Same | Not run |
-| `BKT-LIST-03` | put then immediate list: the new key is present | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `BKT-PUT-01` | put 1 KiB with type and metadata; head and get return equal bytes, type and metadata; version non-empty | Same | Not run |
-| `BKT-PUT-02` | put of exactly 720 896 B raw succeeds; request JSON ≤ 1 MiB | Same | Same |
-| `BKT-PUT-02/provider` | S3 accepts a 720 896 B object and returns it whole | Same | Not in the run |
-| `BKT-PUT-03` | put of 720 897 B is tooLarge, rejected by the adapter before any network call | Same | Same |
-| `BKT-PUT-04` | put(ifAbsent) on an existing key is preconditionFailed | Same | Not run |
-| `BKT-PUT-05` | put(B, ifVersion v) succeeds with v2 ≠ v; put(C, ifVersion v) is preconditionFailed | Same | Not run |
-| `BKT-PUT-06` | proxy drops first response: success through read-back; exactly one object | Same | Same |
-| `BKT-PUT-06/provider` | proxy forwards put(ifAbsent) and drops the answer: no answer reaches the client; read-back HEAD finds the object; exactly one object under the key | Same | Not in the run |
-| `BKT-PUT-07` | unconditional overwrite without delete permission is forbidden (GCP) | Not applicable: the emulator does not enforce access checks | Not run: the emulator does not enforce access checks |
-| `BKT-PUT-08` | uppercase metadata key / non-ASCII value / \> 2 KB is invalidInput before any network call | Same | Same |
-| `BKT-PUT-09` | identical rewrite succeeds; version may or may not change; no other field changed | Same | Not run |
-| `BKT-PUT-10` | 409 ConditionalRequestConflict from proxy: put retried once internally; store restarts multipart | Fails | Not applicable |
-| `BKT-PUT-10/provider` | proxy answers the first conditional put, and the first conditional CompleteMultipartUpload, with 409 ConditionalRequestConflict before the provider: nothing applied; the re-put succeeds; the multipart upload restarted from CreateMultipartUpload succeeds | Same | Not in the run |
-| `BKT-PUT-11` | dropped response, derived set only: success through read-back; read-back HEAD not forbidden | Same | Not run: the emulator does not enforce access checks |
-| `BKT-PUT-11/provider` | derived set only (PutObject + GetObject + ListBucket): proxy drops the answer to put(ifAbsent); read-back HEAD with the same identity is 200, not forbidden | Same | Not in the run |
-| `BKT-SIGN-01` | signedReadUrl(60); unauthenticated GET is 200 with the same bytes | Same | Not run |
-| `BKT-SIGN-02` | tampered signature: GET is 403 | Same | Not run: the emulator accepts presigned URLs without a valid signature when checks are off |
-| `BKT-SIGN-03` | past expiresAt: GET is 403 | Same | Not run: the emulator accepts presigned URLs without a valid signature when checks are off |
-| `BKT-SIGN-04` | credentials expiring in 5 min: expiresAt ≤ credential expiry | Not applicable: the sandbox uses static keys | Not applicable |
-| `BKT-SIGN-05` | signedWriteUrl(len n, type t); PUT with the returned headers is 200; object length n | Same | Not run |
-| `BKT-SIGN-06` | PUT a different length or content type to that URL is 403 | Same | Not run: the emulator accepts presigned URLs without a valid signature when checks are off |
-| `BKT-STORE-01` | streamed 70 MiB upload through multipart; object equal by hash; S3 uses multipart | Same | Not run |
-| `BKT-STORE-02` | proxy fails part 3: upload aborted, no object, indeterminate or unavailable | Same | Same |
-| `BKT-STORE-02/provider` | proxy fails part 3 with 500 before the provider: after AbortMultipartUpload there is no object and no open upload | Same | Not in the run |
+| Case | Expected behaviour | AWS emulator | local Workers runtime | GCP emulator |
+| --- | --- | --- | --- | --- |
+| `BKT-AUTH-01` | workload identity without s3:PutObject: put is forbidden | Same | Not run: the local Workers runtime does not enforce binding authority | Not run: the emulator does not enforce access checks |
+| `BKT-DEL-01` | delete of a missing key succeeds | Same | Same | Not run |
+| `BKT-DEL-02` | delete(ifVersion: wrong) is preconditionFailed; object still present | Same | Same | Not run |
+| `BKT-DEL-03` | delete(ifVersion: v) of a missing key is preconditionFailed | Same | Same | Not run |
+| `BKT-ERR-01` | proxy 503 SlowDown / 429 twice: head succeeds after retries; outbound_attempts = 3 | Same | Not run: faults cannot be injected into the local Workers runtime | Fails |
+| `BKT-ERR-01/provider` | proxy answers HEAD with 503 SlowDown, then 429, before the provider; the third attempt is forwarded and is 200: 3 outbound attempts in the proxy log | Same | Not in the run | Not in the run |
+| `BKT-ERR-02` | proxy times out after sending on put: indeterminate surfaced | Same | Not run: faults cannot be injected into the local Workers runtime | Same |
+| `BKT-ERR-02/provider` | proxy forwards an unconditional put and holds the answer past the client's timeout: the client times out; the object exists (the request took effect, so only indeterminate is correct) | Same | Not in the run | Not in the run |
+| `BKT-ERR-03` | real throttling under burst writes: throttled, never indeterminate | Not applicable: the emulator has no throttling or quotas | Not run: the local runtime has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
+| `BKT-GET-01` | get of a 6 029 312 B object succeeds; response ≤ 8 MiB | Same | Not run: a Worker reads objects up to a size ceiling | Not run |
+| `BKT-GET-02` | get of a 6 029 313 B object is tooLarge without streaming the body | Same | Not run: a Worker reads objects up to a size ceiling | Same |
+| `BKT-GET-03` | Workers target: get of 721 KiB is tooLarge | Not applicable | Same | Not applicable |
+| `BKT-HEAD-01` | `head("a")` on an empty bucket is null | Same | Same | Not run |
+| `BKT-HEAD-02` | `head` of a missing key with only the derived set is null, never forbidden | Same | Not run: the local Workers runtime does not enforce binding authority | Not run: the emulator does not enforce access checks |
+| `BKT-LIST-01` | list(delimiter) over a, a/b, a/c, b, é, z: objects a, b, z, é in UTF-8 byte order; prefix a/ | Same | Same | Not run |
+| `BKT-LIST-02` | 2 500 keys paged by 1000: 1000, 1000, 500; no duplicates; no cursor at the end | Same | Same | Not run |
+| `BKT-LIST-03` | put then immediate list: the new key is present | Same | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `BKT-PUT-01` | put 1 KiB with type and metadata; head and get return equal bytes, type and metadata; version non-empty | Same | Same | Not run |
+| `BKT-PUT-02` | put of exactly 720 896 B raw succeeds; request JSON ≤ 1 MiB | Same | Same | Same |
+| `BKT-PUT-02/provider` | S3 accepts a 720 896 B object and returns it whole | Same | Not in the run | Not in the run |
+| `BKT-PUT-03` | put of 720 897 B is tooLarge, rejected by the adapter before any network call | Same | Same | Same |
+| `BKT-PUT-04` | put(ifAbsent) on an existing key is preconditionFailed | Same | Same | Not run |
+| `BKT-PUT-05` | put(B, ifVersion v) succeeds with v2 ≠ v; put(C, ifVersion v) is preconditionFailed | Same | Same | Not run |
+| `BKT-PUT-06` | proxy drops first response: success through read-back; exactly one object | Same | Not run: faults cannot be injected into the local Workers runtime | Same |
+| `BKT-PUT-06/provider` | proxy forwards put(ifAbsent) and drops the answer: no answer reaches the client; read-back HEAD finds the object; exactly one object under the key | Same | Not in the run | Not in the run |
+| `BKT-PUT-07` | unconditional overwrite without delete permission is forbidden (GCP) | Not applicable: the emulator does not enforce access checks | Not run: the local Workers runtime does not enforce binding authority | Not run: the emulator does not enforce access checks |
+| `BKT-PUT-08` | uppercase metadata key / non-ASCII value / \> 2 KB is invalidInput before any network call | Same | Same | Same |
+| `BKT-PUT-09` | identical rewrite succeeds; version may or may not change; no other field changed | Same | Same | Not run |
+| `BKT-PUT-10` | 409 ConditionalRequestConflict from proxy: put retried once internally; store restarts multipart | Fails | Not run: faults cannot be injected into the local Workers runtime | Not applicable |
+| `BKT-PUT-10/provider` | proxy answers the first conditional put, and the first conditional CompleteMultipartUpload, with 409 ConditionalRequestConflict before the provider: nothing applied; the re-put succeeds; the multipart upload restarted from CreateMultipartUpload succeeds | Same | Not in the run | Not in the run |
+| `BKT-PUT-11` | dropped response, derived set only: success through read-back; read-back HEAD not forbidden | Same | Not run: faults cannot be injected into the local Workers runtime | Not run: the emulator does not enforce access checks |
+| `BKT-PUT-11/provider` | derived set only (PutObject + GetObject + ListBucket): proxy drops the answer to put(ifAbsent); read-back HEAD with the same identity is 200, not forbidden | Same | Not in the run | Not in the run |
+| `BKT-SIGN-01` | signedReadUrl(60); unauthenticated GET is 200 with the same bytes | Same | Same | Not run |
+| `BKT-SIGN-02` | tampered signature: GET is 403 | Same | Same | Not run: the emulator accepts presigned URLs without a valid signature when checks are off |
+| `BKT-SIGN-03` | past expiresAt: GET is 403 | Same | Same | Not run: the emulator accepts presigned URLs without a valid signature when checks are off |
+| `BKT-SIGN-04` | credentials expiring in 5 min: expiresAt ≤ credential expiry | Not applicable: the sandbox uses static keys | Same | Not applicable |
+| `BKT-SIGN-05` | signedWriteUrl(len n, type t); PUT with the returned headers is 200; object length n | Same | Same | Not run |
+| `BKT-SIGN-06` | PUT a different length or content type to that URL is 403 | Same | Same | Not run: the emulator accepts presigned URLs without a valid signature when checks are off |
+| `BKT-STORE-01` | streamed 70 MiB upload through multipart; object equal by hash; S3 uses multipart | Same | Same | Not run |
+| `BKT-STORE-02` | proxy fails part 3: upload aborted, no object, indeterminate or unavailable | Same | Same | Same |
+| `BKT-STORE-02/provider` | proxy fails part 3 with 500 before the provider: after AbortMultipartUpload there is no object and no open upload | Same | Not in the run | Not in the run |
 
 ## Caches (`cache/v1`)
 
-| Case | Expected behaviour | AWS emulator | GCP emulator |
-| --- | --- | --- | --- |
-| `CCH-01` | set(k, v, 60 s), get: v | Not run: the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
-| `CCH-02` | set(ifAbsent) on an existing key: stored false | Not run: the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
-| `CCH-03` | set(ttl 1 s), wait 1.5 s, get: null | Not run: the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
-| `CCH-04` | increment(by 5, ttl 60 s) twice: 5, 10; TTL set once | Not run: the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
-| `CCH-05` | increment on "abc": notInteger | Not run: the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
-| `CCH-06` | value 512 KiB + 1: tooLarge | Not run: the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
-| `CCH-07` | connection held past token lifetime keeps working | Not applicable: the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
-| `CCH-08` | identity without connect permission: forbidden at connect | Not applicable: the emulator does not enforce access checks; the managed cache needs Docker, which the sandbox does not run | Not applicable: the GCP emulator has no managed cache service |
+| Case | Expected behaviour | AWS emulator | local Workers runtime | GCP emulator |
+| --- | --- | --- | --- | --- |
+| `CCH-01` | set(k, v, 60 s), get: v | Not run: the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `CCH-02` | set(ifAbsent) on an existing key: stored false | Not run: the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `CCH-03` | set(ttl 1 s), wait 1.5 s, get: null | Not run: the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `CCH-04` | increment(by 5, ttl 60 s) twice: 5, 10; TTL set once | Not run: the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `CCH-05` | increment on "abc": notInteger | Not run: the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `CCH-06` | value 512 KiB + 1: tooLarge | Not run: the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `CCH-07` | connection held past token lifetime keeps working | Not applicable: the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `CCH-08` | identity without connect permission: forbidden at connect | Not applicable: the emulator does not enforce access checks; the managed cache needs Docker, which the sandbox does not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
 
 ## Collections (`collection/v1`)
 
-| Case | Expected behaviour | AWS emulator | GCP emulator |
-| --- | --- | --- | --- |
-| `COL-AUTH-01` | workload bound to collection A: get on B is forbidden | Same | Not run: the emulator does not enforce access checks |
-| `COL-AUTH-02` | GCP shared database: grant covers A and B; get on B succeeds | Not applicable | Not run: the emulator does not enforce access checks |
-| `COL-DEL-01` | delete of a missing key succeeds | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-GET-01` | get of a missing key: null | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-LIM-01` | GCP project with 80 Firestore databases: warning naming the limit | Not applicable | Not run |
-| `COL-PUT-01` | put then get: body round-trips byte-exactly (30-digit decimal, 25-level nesting) | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-PUT-02` | body 393 216 B accepted; 393 217 B tooLarge | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-PUT-02/provider` | DynamoDB accepts an item whose body is 393 216 B | Same | Not in the run |
-| `COL-PUT-03` | put(ifAbsent) on an existing key: preconditionFailed | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-PUT-04` | put(ifVersion: v) twice: second preconditionFailed | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-PUT-05` | proxy drops the response on put(ifAbsent): success through read-back | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-PUT-05/provider` | proxy drops the answer to put(ifAbsent): GetItem read-back returns the item with the version token written | Same | Not in the run |
-| `COL-Q-01` | skPrefix a → [a, ab]; range [a, b) → [a, ab]; descending → [é, b, ab, a] | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-Q-01/provider` | raw Query: begins_with → [a, ab]; BETWEEN a and b → [a, ab, b] (adapter drops b); descending → [é, b, ab, a] | Same | Not in the run |
-| `COL-Q-02` | 250 items of 300 KiB, limit 100: pages under 8 MiB; every item once | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-Q-03` | skFrom a, skTo k, limit 10 to exhaustion: exactly a..j once each | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-Q-03/provider` | raw paged Query BETWEEN a and k, limit 10: a..k each once (adapter drops k) | Same | Not in the run |
-| `COL-TTL-01` | put(expiresAt: now + 2 s), wait 3 s: get null and query filters it | Same | Not run: the GCP emulator serves Firestore over gRPC only |
-| `COL-TTL-02` | as above, then read the physical item: present or absent, recorded | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| Case | Expected behaviour | AWS emulator | local Workers runtime | GCP emulator |
+| --- | --- | --- | --- | --- |
+| `COL-AUTH-01` | workload bound to collection A: get on B is forbidden | Same | Not run: the local Workers runtime does not enforce binding authority | Not run: the emulator does not enforce access checks |
+| `COL-AUTH-02` | GCP shared database: grant covers A and B; get on B succeeds | Not applicable | Not applicable: the case applies to Google Cloud only | Not run: the emulator does not enforce access checks |
+| `COL-DEL-01` | delete of a missing key succeeds | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-GET-01` | get of a missing key: null | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-LIM-01` | GCP project with 80 Firestore databases: warning naming the limit | Not applicable | Not applicable: the case applies to Google Cloud only | Not run |
+| `COL-PUT-01` | put then get: body round-trips byte-exactly (30-digit decimal, 25-level nesting) | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-PUT-02` | body 393 216 B accepted; 393 217 B tooLarge | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-PUT-02/provider` | DynamoDB accepts an item whose body is 393 216 B | Same | Not in the run | Not in the run |
+| `COL-PUT-03` | put(ifAbsent) on an existing key: preconditionFailed | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-PUT-04` | put(ifVersion: v) twice: second preconditionFailed | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-PUT-05` | proxy drops the response on put(ifAbsent): success through read-back | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-PUT-05/provider` | proxy drops the answer to put(ifAbsent): GetItem read-back returns the item with the version token written | Same | Not in the run | Not in the run |
+| `COL-Q-01` | skPrefix a → [a, ab]; range [a, b) → [a, ab]; descending → [é, b, ab, a] | Same | Differs | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-Q-01/provider` | raw Query: begins_with → [a, ab]; BETWEEN a and b → [a, ab, b] (adapter drops b); descending → [é, b, ab, a] | Same | Not in the run | Not in the run |
+| `COL-Q-02` | 250 items of 300 KiB, limit 100: pages under 8 MiB; every item once | Same | Not run: a Worker response has a size ceiling | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-Q-03` | skFrom a, skTo k, limit 10 to exhaustion: exactly a..j once each | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-Q-03/provider` | raw paged Query BETWEEN a and k, limit 10: a..k each once (adapter drops k) | Same | Not in the run | Not in the run |
+| `COL-TTL-01` | put(expiresAt: now + 2 s), wait 3 s: get null and query filters it | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
+| `COL-TTL-02` | as above, then read the physical item: present or absent, recorded | Same | Same | Not run: the GCP emulator serves Firestore over gRPC only |
 
 ## Queues (`queue/v1`)
 
-| Case | Expected behaviour | AWS emulator | GCP emulator |
-| --- | --- | --- | --- |
-| `DLV-CANCEL-01` | cancel(id) then claim: completed without running | Not run | Not run |
-| `DLV-DEAD-01` | handler always fails crash-style: after 5 deliveries the message is in the DLQ; record store shows dead | Not run | Not run: feature presence is still being established |
-| `DLV-DEAD-01/provider` | after 5 crash-style deliveries the message is in the DLQ | Same | Not in the run |
-| `DLV-DEAD-02` | complete(Dead): in the DLQ at once; original gone | Not run | Not run |
-| `DLV-DEAD-03` | retention 10m, DLQ retention 20m: present until original send + 20 min | Not run | Not run: feature presence is still being established |
-| `DLV-LATE-01` | complete after the lease expired: no double execution visible | Not run | Not run |
-| `DLV-LEASE-01` | lease 10 s, claim, no completion: redelivered after about 10 s; attempt count ≥ 2 | Same | Not run |
-| `DLV-LEASE-02` | lease 10 s, renewed at 8 s to 20 s: no redelivery before 20 s | Same | Not run |
-| `DLV-REDRIVE-01` | redrive(id) of a dead task: re-enqueued; DLQ copy acknowledged; handler runs once | Not run | Not run |
-| `DLV-RETRY-01` | complete with Retry\{delay: 30 s\}: redelivered no earlier than 30 s | Same | Not run |
-| `DLV-RETRY-02` | delivery v2 link with job backoff ceiling 900 s on a cloud queue: link-time refusal | Not run | Not run |
-| `DLV-RETRY-03` | deadLetter(after: 5): retries count against the budget; in the DLQ after the 5th delivery | Not run | Not run: feature presence is still being established |
-| `DLV-RETRY-03/provider` | visibility changes count as receives: in the DLQ after the 5th delivery (1 s delays instead of 10 s) | Same | Not in the run |
-| `DLV-RETRY-04` | delivery v2 link, retry policy allowing 5 attempts with deadLetter(after: 5): link-time refusal | Not run | Not run |
-| `QUE-AUTH-01` | workload without send authority: send is forbidden | Same | Not run: the emulator does not enforce access checks |
-| `QUE-BATCH-01` | sendBatch of 10: 10 results with message ids | Same | Not run |
-| `QUE-BATCH-02` | proxy fails entry 4 (AWS) or whole request (GCP): result shape identical | Same | Same |
-| `QUE-BATCH-02/provider` | proxy fails entry 4 of sendBatch (the provider never sees it): the answer has 9 successful and 1 failed (Id e3); the queue holds exactly the 9 others | Same | Not in the run |
-| `QUE-DUP-01` | dropped response, send(dedupId) retried: handler runs once | Same | Same |
-| `QUE-DUP-01/provider` | proxy drops the answer to send(dedupId) on a FIFO queue; the resend with the same deduplication id succeeds; the queue delivers the message exactly once | Same | Not in the run |
-| `QUE-ORDER-01` | send 100 in order: consumer gets all 100 (order not asserted) | Same | Not run |
-| `QUE-SEND-01` | consumer receives the body, its attributes and axiom-trace | Same | Same |
-| `QUE-SEND-01/provider` | SQS delivers the body and every message attribute (axiom-trace sent explicitly) | Same | Not in the run |
-| `QUE-SEND-02` | body + attributes = 262 144 B accepted; 262 145 B tooLarge from the adapter | Same | Same |
-| `QUE-SEND-02/provider` | SQS accepts a 262 144 B body | Same | Not in the run |
-| `QUE-SEND-03` | 9 user attributes: invalidInput | Same | Same |
-| `QUE-SEND-04` | attribute key googFoo or GOOG-x: invalidInput before any network call | Same | Same |
-| `QUE-SUB-01` | GCP: every subscription in S_q never expires | Not applicable | Not run |
+| Case | Expected behaviour | AWS emulator | local Workers runtime | GCP emulator |
+| --- | --- | --- | --- | --- |
+| `DLV-CANCEL-01` | cancel(id) then claim: completed without running | Not run | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-DEAD-01` | handler always fails crash-style: after 5 deliveries the message is in the DLQ; record store shows dead | Not run | Not run: a queue consumer is not part of this run | Not run: feature presence is still being established |
+| `DLV-DEAD-01/provider` | after 5 crash-style deliveries the message is in the DLQ | Same | Not in the run | Not in the run |
+| `DLV-DEAD-02` | complete(Dead): in the DLQ at once; original gone | Not run | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-DEAD-03` | retention 10m, DLQ retention 20m: present until original send + 20 min | Not run | Not run: a queue consumer is not part of this run | Not run: feature presence is still being established |
+| `DLV-LATE-01` | complete after the lease expired: no double execution visible | Not run | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-LEASE-01` | lease 10 s, claim, no completion: redelivered after about 10 s; attempt count ≥ 2 | Same | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-LEASE-02` | lease 10 s, renewed at 8 s to 20 s: no redelivery before 20 s | Same | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-REDRIVE-01` | redrive(id) of a dead task: re-enqueued; DLQ copy acknowledged; handler runs once | Not run | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-RETRY-01` | complete with Retry\{delay: 30 s\}: redelivered no earlier than 30 s | Same | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-RETRY-02` | delivery v2 link with job backoff ceiling 900 s on a cloud queue: link-time refusal | Not run | Not run: a queue consumer is not part of this run | Not run |
+| `DLV-RETRY-03` | deadLetter(after: 5): retries count against the budget; in the DLQ after the 5th delivery | Not run | Not run: a queue consumer is not part of this run | Not run: feature presence is still being established |
+| `DLV-RETRY-03/provider` | visibility changes count as receives: in the DLQ after the 5th delivery (1 s delays instead of 10 s) | Same | Not in the run | Not in the run |
+| `DLV-RETRY-04` | delivery v2 link, retry policy allowing 5 attempts with deadLetter(after: 5): link-time refusal | Not run | Not run: a queue consumer is not part of this run | Not run |
+| `QUE-AUTH-01` | workload without send authority: send is forbidden | Same | Not run: the local Workers runtime does not enforce binding authority | Not run: the emulator does not enforce access checks |
+| `QUE-BATCH-01` | sendBatch of 10: 10 results with message ids | Same | Same | Not run |
+| `QUE-BATCH-02` | proxy fails entry 4 (AWS) or whole request (GCP): result shape identical | Same | Not run: faults cannot be injected into the local Workers runtime | Same |
+| `QUE-BATCH-02/provider` | proxy fails entry 4 of sendBatch (the provider never sees it): the answer has 9 successful and 1 failed (Id e3); the queue holds exactly the 9 others | Same | Not in the run | Not in the run |
+| `QUE-DUP-01` | dropped response, send(dedupId) retried: handler runs once | Same | Not run: faults cannot be injected into the local Workers runtime | Same |
+| `QUE-DUP-01/provider` | proxy drops the answer to send(dedupId) on a FIFO queue; the resend with the same deduplication id succeeds; the queue delivers the message exactly once | Same | Not in the run | Not in the run |
+| `QUE-ORDER-01` | send 100 in order: consumer gets all 100 (order not asserted) | Same | Same | Not run |
+| `QUE-SEND-01` | consumer receives the body, its attributes and axiom-trace | Same | Differs | Same |
+| `QUE-SEND-01/provider` | SQS delivers the body and every message attribute (axiom-trace sent explicitly) | Same | Not in the run | Not in the run |
+| `QUE-SEND-02` | body + attributes = 262 144 B accepted; 262 145 B tooLarge from the adapter | Same | Differs | Same |
+| `QUE-SEND-02/provider` | SQS accepts a 262 144 B body | Same | Not in the run | Not in the run |
+| `QUE-SEND-03` | 9 user attributes: invalidInput | Same | Same | Same |
+| `QUE-SEND-04` | attribute key googFoo or GOOG-x: invalidInput before any network call | Same | Same | Same |
+| `QUE-SUB-01` | GCP: every subscription in S_q never expires | Not applicable | Not applicable: the case applies to Google Cloud only | Not run |
 
 ## Topics (`topic/v1`)
 
-| Case | Expected behaviour | AWS emulator | GCP emulator |
-| --- | --- | --- | --- |
-| `NTF-01` | notify(bucket, created, Q); put("x y"): one ObjectEvent created with key "x y"; no s3:TestEvent | Not run | Not run |
-| `NTF-02` | overwrite then delete: created, created, deleted | Not run | Not run |
-| `NTF-03` | service-agent / queue-policy grant removed: no delivery; probe reports unhealthy wiring | Not run: the emulator does not check destination resource policies | Not run: the emulator does not check destination resource policies |
-| `NTF-04` | 50 puts: 50 created events (deduplicated by eventId) | Not run | Not run |
-| `TOP-PUB-01` | topic → 2 queues: both receive body and attributes (raw delivery on AWS) | Same | Not run |
-| `TOP-PUB-02` | publish with no subscriptions, then subscribe: nothing delivered for the earlier message | Same | Not run |
-| `TOP-PUB-03` | 262 145 B publish: tooLarge | Same | Same |
-| `TOP-SUB-01` | queue with direct sends plus subscription: consumer receives both | Same | Not run |
-| `TOP-SUB-02` | remove the subscription: no further fan-out; direct sends unaffected | Same | Not run |
-| `TOP-SUB-03` | destination policy missing: publish not delivered on AWS | Differs: the emulator does not check destination resource policies | Not applicable |
+| Case | Expected behaviour | AWS emulator | local Workers runtime | GCP emulator |
+| --- | --- | --- | --- | --- |
+| `NTF-01` | notify(bucket, created, Q); put("x y"): one ObjectEvent created with key "x y"; no s3:TestEvent | Not run | Not in the run | Not run |
+| `NTF-02` | overwrite then delete: created, created, deleted | Not run | Not in the run | Not run |
+| `NTF-03` | service-agent / queue-policy grant removed: no delivery; probe reports unhealthy wiring | Not run: the emulator does not check destination resource policies | Not in the run | Not run: the emulator does not check destination resource policies |
+| `NTF-04` | 50 puts: 50 created events (deduplicated by eventId) | Not run | Not in the run | Not run |
+| `TOP-PUB-01` | topic → 2 queues: both receive body and attributes (raw delivery on AWS) | Same | Not in the run | Not run |
+| `TOP-PUB-02` | publish with no subscriptions, then subscribe: nothing delivered for the earlier message | Same | Not in the run | Not run |
+| `TOP-PUB-03` | 262 145 B publish: tooLarge | Same | Not in the run | Same |
+| `TOP-SUB-01` | queue with direct sends plus subscription: consumer receives both | Same | Not in the run | Not run |
+| `TOP-SUB-02` | remove the subscription: no further fan-out; direct sends unaffected | Same | Not in the run | Not run |
+| `TOP-SUB-03` | destination policy missing: publish not delivered on AWS | Differs: the emulator does not check destination resource policies | Not in the run | Not applicable |
 
 ## Provider drivers (create, update, delete, drift and errors)
 
-| Case | Kind | Expected behaviour | AWS emulator | GCP emulator |
-| --- | --- | --- | --- | --- |
-| `DRV-CRASH-01` | `bucket` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not run |
-| `DRV-CRASH-01` | `cache` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Not run | Not run |
-| `DRV-CRASH-01` | `collection` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not run |
-| `DRV-CRASH-01` | `encryptionKey` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not run |
-| `DRV-CRASH-01` | `parameter` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Not run | Not run |
-| `DRV-CRASH-01` | `queue` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not run |
-| `DRV-CRASH-01` | `secret` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not run |
-| `DRV-CRASH-01` | `subscription` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not run |
-| `DRV-CRASH-01` | `topic` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not run |
-| `DRV-CRASH-02` | `cache` | kill during a long-running create; re-run resumes by polling; no second create | Not run: the emulator finishes asynchronous work at once, with no eventual consistency | Not run: the GCP emulator serves Firestore over gRPC only |
-| `DRV-CRASH-02` | `collection` | kill during a long-running create; re-run resumes by polling; no second create | Differs: the emulator finishes asynchronous work at once, with no eventual consistency | Not run: the GCP emulator serves Firestore over gRPC only |
-| `DRV-CREATE-01` | `bucket` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not run |
-| `DRV-CREATE-01` | `cache` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Not run | Not run |
-| `DRV-CREATE-01` | `collection` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not run |
-| `DRV-CREATE-01` | `encryptionKey` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not run |
-| `DRV-CREATE-01` | `parameter` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Not run | Not run |
-| `DRV-CREATE-01` | `queue` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not run |
-| `DRV-CREATE-01` | `secret` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not run |
-| `DRV-CREATE-01` | `subscription` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not run |
-| `DRV-CREATE-01` | `topic` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not run |
-| `DRV-DEL-01` | `bucket` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not run |
-| `DRV-DEL-01` | `cache` | delete twice: Gone (or Scheduled for key/secret), then Gone | Not run | Not run |
-| `DRV-DEL-01` | `collection` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not run |
-| `DRV-DEL-01` | `encryptionKey` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not run |
-| `DRV-DEL-01` | `parameter` | delete twice: Gone (or Scheduled for key/secret), then Gone | Not run | Not run |
-| `DRV-DEL-01` | `queue` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not run |
-| `DRV-DEL-01` | `secret` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not run |
-| `DRV-DEL-01` | `subscription` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not run |
-| `DRV-DEL-01` | `topic` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not run |
-| `DRV-DEL-02` | `bucket` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not run |
-| `DRV-DEL-02` | `cache` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Not run | Not run |
-| `DRV-DEL-02` | `collection` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not run |
-| `DRV-DEL-02` | `encryptionKey` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not run |
-| `DRV-DEL-02` | `parameter` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Not run | Not run |
-| `DRV-DEL-02` | `queue` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not run |
-| `DRV-DEL-02` | `secret` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not run |
-| `DRV-DEL-02` | `subscription` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not run |
-| `DRV-DEL-02` | `topic` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not run |
-| `DRV-DEL-03` | `bucket` | bucket not empty: dependencyViolation; topic with subscriptions: our sub-resources removed first | Same | Not run |
-| `DRV-DEL-03` | `topic` | bucket not empty: dependencyViolation; topic with subscriptions: our sub-resources removed first | Same | Not run |
-| `DRV-DEL-04` | `queue` | SQS just deleted, same name re-created: inProgress (QueueDeletedRecently), then success | Differs: the emulator finishes asynchronous work at once, with no eventual consistency | Not applicable |
-| `DRV-ERR-01` | `bucket` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Fails | Not run |
-| `DRV-ERR-01` | `cache` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Not run | Not run |
-| `DRV-ERR-01` | `collection` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not run |
-| `DRV-ERR-01` | `encryptionKey` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not run |
-| `DRV-ERR-01` | `parameter` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Not run | Not run |
-| `DRV-ERR-01` | `queue` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not run |
-| `DRV-ERR-01` | `secret` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not run |
-| `DRV-ERR-01` | `subscription` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not run |
-| `DRV-ERR-01` | `topic` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not run |
-| `DRV-ERR-02` | `bucket` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `cache` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `collection` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `encryptionKey` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `parameter` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `queue` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `secret` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `subscription` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-02` | `topic` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not applicable: the emulator has no throttling or quotas |
-| `DRV-ERR-03` | `bucket` | read right after create: transient notFound absorbed within 60 s | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `cache` | read right after create: transient notFound absorbed within 60 s | Not run: the emulator finishes asynchronous work at once, with no eventual consistency | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `collection` | read right after create: transient notFound absorbed within 60 s | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `encryptionKey` | read right after create: transient notFound absorbed within 60 s | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `parameter` | read right after create: transient notFound absorbed within 60 s | Not run: the emulator finishes asynchronous work at once, with no eventual consistency | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `queue` | read right after create: transient notFound absorbed within 60 s | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `secret` | read right after create: transient notFound absorbed within 60 s | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `subscription` | read right after create: transient notFound absorbed within 60 s | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-ERR-03` | `topic` | read right after create: transient notFound absorbed within 60 s | Same | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
-| `DRV-IAM-01` | `bucket` | role derived for files.put ifAbsent only: exactly PutObject, GetObject, ListBucket; delete forbidden | Not run: the emulator does not enforce access checks | Not run: the emulator does not enforce access checks |
-| `DRV-IAM-02` | `bucket` | unconditional puts: AWS exactly s3:PutObject | Not run | Not run |
-| `DRV-IAM-03` | `bucket` | two workloads, same permission set (GCP): one custom role, two bindings | Not applicable | Not run |
-| `DRV-LIST-01` | `bucket` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not run |
-| `DRV-LIST-01` | `cache` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Not run | Not run |
-| `DRV-LIST-01` | `collection` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not run |
-| `DRV-LIST-01` | `encryptionKey` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not run |
-| `DRV-LIST-01` | `parameter` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Not run | Not run |
-| `DRV-LIST-01` | `queue` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not run |
-| `DRV-LIST-01` | `secret` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not run |
-| `DRV-LIST-01` | `subscription` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not run |
-| `DRV-LIST-01` | `topic` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not run |
-| `DRV-NAME-01` | `bucket` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not run |
-| `DRV-NAME-01` | `cache` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Not run | Not run |
-| `DRV-NAME-01` | `collection` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not run |
-| `DRV-NAME-01` | `encryptionKey` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not run |
-| `DRV-NAME-01` | `parameter` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Not run | Not run |
-| `DRV-NAME-01` | `queue` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not run |
-| `DRV-NAME-01` | `secret` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not run |
-| `DRV-NAME-01` | `subscription` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Not run | Not run |
-| `DRV-NAME-01` | `topic` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not run |
-| `DRV-NAME-02` | `bucket` | bucket name held by a foreign account: alreadyExists with a hint; no retry | Not applicable | Not applicable |
-| `DRV-PROBE-01` | `bucket` | probe: Healthy | Same | Not run |
-| `DRV-PROBE-01` | `cache` | probe: Healthy | Not run | Not run |
-| `DRV-PROBE-01` | `collection` | probe: Healthy | Same | Not run |
-| `DRV-PROBE-01` | `encryptionKey` | probe: Healthy | Same | Not run |
-| `DRV-PROBE-01` | `parameter` | probe: Healthy | Not run | Not run |
-| `DRV-PROBE-01` | `queue` | probe: Healthy | Same | Not run |
-| `DRV-PROBE-01` | `secret` | probe: Healthy | Same | Not run |
-| `DRV-PROBE-01` | `subscription` | probe: Healthy | Same | Not run |
-| `DRV-PROBE-01` | `topic` | probe: Healthy | Same | Not run |
-| `DRV-PROBE-02` | `cache` | cache on the emulator without Docker: Unhealthy; plan fails with needsDocker | Not run | Not applicable: the GCP emulator has no managed cache service |
-| `DRV-READ-01` | `bucket` | read of an absent resource: Absent | Same | Not run |
-| `DRV-READ-01` | `cache` | read of an absent resource: Absent | Not run | Not run |
-| `DRV-READ-01` | `collection` | read of an absent resource: Absent | Same | Not run |
-| `DRV-READ-01` | `encryptionKey` | read of an absent resource: Absent | Same | Not run |
-| `DRV-READ-01` | `parameter` | read of an absent resource: Absent | Not run | Not run |
-| `DRV-READ-01` | `queue` | read of an absent resource: Absent | Same | Not run |
-| `DRV-READ-01` | `secret` | read of an absent resource: Absent | Same | Not run |
-| `DRV-READ-01` | `subscription` | read of an absent resource: Absent | Same | Not run |
-| `DRV-READ-01` | `topic` | read of an absent resource: Absent | Same | Not run |
-| `DRV-READ-02` | `bucket` | read: Owned, properties equal to desired | Same | Not run |
-| `DRV-READ-02` | `cache` | read: Owned, properties equal to desired | Not run | Not run |
-| `DRV-READ-02` | `collection` | read: Owned, properties equal to desired | Same | Not run |
-| `DRV-READ-02` | `encryptionKey` | read: Owned, properties equal to desired | Same | Not run |
-| `DRV-READ-02` | `parameter` | read: Owned, properties equal to desired | Not run | Not run |
-| `DRV-READ-02` | `queue` | read: Owned, properties equal to desired | Same | Not run |
-| `DRV-READ-02` | `secret` | read: Owned, properties equal to desired | Same | Not run |
-| `DRV-READ-02` | `subscription` | read: Owned, properties equal to desired | Same | Not run |
-| `DRV-READ-02` | `topic` | read: Owned, properties equal to desired | Same | Not run |
-| `DRV-READ-03` | `bucket` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not run |
-| `DRV-READ-03` | `cache` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Not run | Not run |
-| `DRV-READ-03` | `collection` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not run |
-| `DRV-READ-03` | `encryptionKey` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not run |
-| `DRV-READ-03` | `parameter` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Not run | Not run |
-| `DRV-READ-03` | `queue` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not run |
-| `DRV-READ-03` | `secret` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not run |
-| `DRV-READ-03` | `subscription` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not run |
-| `DRV-READ-03` | `topic` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not run |
-| `DRV-RECON-02` | `bucket` | reconcile again: zero mutating calls | Same | Not run |
-| `DRV-RECON-02` | `cache` | reconcile again: zero mutating calls | Not run | Not run |
-| `DRV-RECON-02` | `collection` | reconcile again: zero mutating calls | Same | Not run |
-| `DRV-RECON-02` | `encryptionKey` | reconcile again: zero mutating calls | Same | Not run |
-| `DRV-RECON-02` | `parameter` | reconcile again: zero mutating calls | Not run | Not run |
-| `DRV-RECON-02` | `queue` | reconcile again: zero mutating calls | Same | Not run |
-| `DRV-RECON-02` | `secret` | reconcile again: zero mutating calls | Same | Not run |
-| `DRV-RECON-02` | `subscription` | reconcile again: zero mutating calls | Same | Not run |
-| `DRV-RECON-02` | `topic` | reconcile again: zero mutating calls | Same | Not run |
-| `DRV-REP` | `bucket` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not run |
-| `DRV-REP` | `cache` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not run |
-| `DRV-REP` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not run |
-| `DRV-REP` | `encryptionKey` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not run |
-| `DRV-REP` | `parameter` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not run |
-| `DRV-REP` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not run |
-| `DRV-REP` | `secret` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not run |
-| `DRV-REP` | `subscription` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not run |
-| `DRV-REP` | `topic` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not run |
-| `DRV-REP-key` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-name` | `bucket` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-name` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-name` | `encryptionKey` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-name` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-name` | `secret` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-name` | `topic` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-ordering` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-queue` | `subscription` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-region` | `bucket` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run |
-| `DRV-REP-region` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run |
-| `DRV-REP-region` | `encryptionKey` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run |
-| `DRV-REP-region` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run |
-| `DRV-REP-region` | `secret` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run |
-| `DRV-REP-region` | `topic` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run |
-| `DRV-REP-sort` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-REP-topic` | `subscription` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run |
-| `DRV-UPD` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not run |
-| `DRV-UPD` | `cache` | change the U property; plan says update; same instance and name; property observed changed | Not run | Not run |
-| `DRV-UPD` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not run |
-| `DRV-UPD` | `encryptionKey` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not run |
-| `DRV-UPD` | `parameter` | change the U property; plan says update; same instance and name; property observed changed | Not run | Not run |
-| `DRV-UPD` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not run |
-| `DRV-UPD` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not run |
-| `DRV-UPD` | `subscription` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not run |
-| `DRV-UPD` | `topic` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not run |
-| `DRV-UPD-access` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-cors` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-deadLetter` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-deletionProtection` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-encryption` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-encryption` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-encryption` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-encryption` | `topic` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-expire` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-expiry` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-labels` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-labels` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-labels` | `encryptionKey` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-labels` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-labels` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-labels` | `topic` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-options.delay` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-options.tieringAfter` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-options.transferAcceleration` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-purpose` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-recovery` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-retention` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-rotation` | `encryptionKey` | change the U property; plan says update; same instance and name; property observed changed | Fails | Not in the run |
-| `DRV-UPD-versioning` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
-| `DRV-UPD-visibility` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run |
+| Case | Kind | Expected behaviour | AWS emulator | local Workers runtime | GCP emulator |
+| --- | --- | --- | --- | --- | --- |
+| `DRV-CRASH-01` | `bucket` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not in the run | Not run |
+| `DRV-CRASH-01` | `cache` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Not run | Not in the run | Not run |
+| `DRV-CRASH-01` | `collection` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not in the run | Not run |
+| `DRV-CRASH-01` | `encryptionKey` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not in the run | Not run |
+| `DRV-CRASH-01` | `parameter` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Not run | Not in the run | Not run |
+| `DRV-CRASH-01` | `queue` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not in the run | Not run |
+| `DRV-CRASH-01` | `secret` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not in the run | Not run |
+| `DRV-CRASH-01` | `subscription` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not in the run | Not run |
+| `DRV-CRASH-01` | `topic` | kill after the create call, before tagging; re-run: claimed (row creating); tags added; no duplicate | Same | Not in the run | Not run |
+| `DRV-CRASH-02` | `cache` | kill during a long-running create; re-run resumes by polling; no second create | Not run: the emulator finishes asynchronous work at once, with no eventual consistency | Not in the run | Not run: the GCP emulator serves Firestore over gRPC only |
+| `DRV-CRASH-02` | `collection` | kill during a long-running create; re-run resumes by polling; no second create | Differs: the emulator finishes asynchronous work at once, with no eventual consistency | Not in the run | Not run: the GCP emulator serves Firestore over gRPC only |
+| `DRV-CREATE-01` | `bucket` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not in the run | Not run |
+| `DRV-CREATE-01` | `cache` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Not run | Not in the run | Not run |
+| `DRV-CREATE-01` | `collection` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not in the run | Not run |
+| `DRV-CREATE-01` | `encryptionKey` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not in the run | Not run |
+| `DRV-CREATE-01` | `parameter` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Not run | Not in the run | Not run |
+| `DRV-CREATE-01` | `queue` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not in the run | Not run |
+| `DRV-CREATE-01` | `secret` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not in the run | Not run |
+| `DRV-CREATE-01` | `subscription` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not in the run | Not run |
+| `DRV-CREATE-01` | `topic` | reconcile creates it; all six ownership keys present; catalog attributes; name obeys §6.2 | Same | Not in the run | Not run |
+| `DRV-DEL-01` | `bucket` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not in the run | Not run |
+| `DRV-DEL-01` | `cache` | delete twice: Gone (or Scheduled for key/secret), then Gone | Not run | Not in the run | Not run |
+| `DRV-DEL-01` | `collection` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not in the run | Not run |
+| `DRV-DEL-01` | `encryptionKey` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not in the run | Not run |
+| `DRV-DEL-01` | `parameter` | delete twice: Gone (or Scheduled for key/secret), then Gone | Not run | Not in the run | Not run |
+| `DRV-DEL-01` | `queue` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not in the run | Not run |
+| `DRV-DEL-01` | `secret` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not in the run | Not run |
+| `DRV-DEL-01` | `subscription` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not in the run | Not run |
+| `DRV-DEL-01` | `topic` | delete twice: Gone (or Scheduled for key/secret), then Gone | Same | Not in the run | Not run |
+| `DRV-DEL-02` | `bucket` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not in the run | Not run |
+| `DRV-DEL-02` | `cache` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Not run | Not in the run | Not run |
+| `DRV-DEL-02` | `collection` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not in the run | Not run |
+| `DRV-DEL-02` | `encryptionKey` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not in the run | Not run |
+| `DRV-DEL-02` | `parameter` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Not run | Not in the run | Not run |
+| `DRV-DEL-02` | `queue` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not in the run | Not run |
+| `DRV-DEL-02` | `secret` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not in the run | Not run |
+| `DRV-DEL-02` | `subscription` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not in the run | Not run |
+| `DRV-DEL-02` | `topic` | removal retain, removed from source, applied: resource left in place; row removed; tags kept | Same | Not in the run | Not run |
+| `DRV-DEL-03` | `bucket` | bucket not empty: dependencyViolation; topic with subscriptions: our sub-resources removed first | Same | Not in the run | Not run |
+| `DRV-DEL-03` | `topic` | bucket not empty: dependencyViolation; topic with subscriptions: our sub-resources removed first | Same | Not in the run | Not run |
+| `DRV-DEL-04` | `queue` | SQS just deleted, same name re-created: inProgress (QueueDeletedRecently), then success | Differs: the emulator finishes asynchronous work at once, with no eventual consistency | Not in the run | Not applicable |
+| `DRV-ERR-01` | `bucket` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Fails | Not in the run | Not run |
+| `DRV-ERR-01` | `cache` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Not run | Not in the run | Not run |
+| `DRV-ERR-01` | `collection` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not in the run | Not run |
+| `DRV-ERR-01` | `encryptionKey` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not in the run | Not run |
+| `DRV-ERR-01` | `parameter` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Not run | Not in the run | Not run |
+| `DRV-ERR-01` | `queue` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not in the run | Not run |
+| `DRV-ERR-01` | `secret` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not in the run | Not run |
+| `DRV-ERR-01` | `subscription` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not in the run | Not run |
+| `DRV-ERR-01` | `topic` | proxy injects each §5.2 code: mapped category equals the table; retries follow §5.3 | Same | Not in the run | Not run |
+| `DRV-ERR-02` | `bucket` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `cache` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `collection` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `encryptionKey` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `parameter` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `queue` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `secret` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `subscription` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-02` | `topic` | real throttling under parallel creates: throttled, then success | Not applicable: the emulator has no throttling or quotas | Not in the run | Not applicable: the emulator has no throttling or quotas |
+| `DRV-ERR-03` | `bucket` | read right after create: transient notFound absorbed within 60 s | Same | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `cache` | read right after create: transient notFound absorbed within 60 s | Not run: the emulator finishes asynchronous work at once, with no eventual consistency | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `collection` | read right after create: transient notFound absorbed within 60 s | Same | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `encryptionKey` | read right after create: transient notFound absorbed within 60 s | Same | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `parameter` | read right after create: transient notFound absorbed within 60 s | Not run: the emulator finishes asynchronous work at once, with no eventual consistency | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `queue` | read right after create: transient notFound absorbed within 60 s | Same | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `secret` | read right after create: transient notFound absorbed within 60 s | Same | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `subscription` | read right after create: transient notFound absorbed within 60 s | Same | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-ERR-03` | `topic` | read right after create: transient notFound absorbed within 60 s | Same | Not in the run | Not run: the emulator finishes asynchronous work at once, with no eventual consistency |
+| `DRV-IAM-01` | `bucket` | role derived for files.put ifAbsent only: exactly PutObject, GetObject, ListBucket; delete forbidden | Not run: the emulator does not enforce access checks | Not in the run | Not run: the emulator does not enforce access checks |
+| `DRV-IAM-02` | `bucket` | unconditional puts: AWS exactly s3:PutObject | Not run | Not in the run | Not run |
+| `DRV-IAM-03` | `bucket` | two workloads, same permission set (GCP): one custom role, two bindings | Not applicable | Not in the run | Not run |
+| `DRV-LIST-01` | `bucket` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not in the run | Not run |
+| `DRV-LIST-01` | `cache` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Not run | Not in the run | Not run |
+| `DRV-LIST-01` | `collection` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not in the run | Not run |
+| `DRV-LIST-01` | `encryptionKey` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not in the run | Not run |
+| `DRV-LIST-01` | `parameter` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Not run | Not in the run | Not run |
+| `DRV-LIST-01` | `queue` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not in the run | Not run |
+| `DRV-LIST-01` | `secret` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not in the run | Not run |
+| `DRV-LIST-01` | `subscription` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not in the run | Not run |
+| `DRV-LIST-01` | `topic` | two environments: list(env A) returns only A's resource; foreign untagged never listed | Same | Not in the run | Not run |
+| `DRV-NAME-01` | `bucket` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not in the run | Not run |
+| `DRV-NAME-01` | `cache` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Not run | Not in the run | Not run |
+| `DRV-NAME-01` | `collection` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not in the run | Not run |
+| `DRV-NAME-01` | `encryptionKey` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not in the run | Not run |
+| `DRV-NAME-01` | `parameter` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Not run | Not in the run | Not run |
+| `DRV-NAME-01` | `queue` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not in the run | Not run |
+| `DRV-NAME-01` | `secret` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not in the run | Not run |
+| `DRV-NAME-01` | `subscription` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Not run | Not in the run | Not run |
+| `DRV-NAME-01` | `topic` | project + name making a 120-character base: name ≤ limit, ends -\<hash8\>, deterministic | Same | Not in the run | Not run |
+| `DRV-NAME-02` | `bucket` | bucket name held by a foreign account: alreadyExists with a hint; no retry | Not applicable | Not in the run | Not applicable |
+| `DRV-PROBE-01` | `bucket` | probe: Healthy | Same | Not in the run | Not run |
+| `DRV-PROBE-01` | `cache` | probe: Healthy | Not run | Not in the run | Not run |
+| `DRV-PROBE-01` | `collection` | probe: Healthy | Same | Not in the run | Not run |
+| `DRV-PROBE-01` | `encryptionKey` | probe: Healthy | Same | Not in the run | Not run |
+| `DRV-PROBE-01` | `parameter` | probe: Healthy | Not run | Not in the run | Not run |
+| `DRV-PROBE-01` | `queue` | probe: Healthy | Same | Not in the run | Not run |
+| `DRV-PROBE-01` | `secret` | probe: Healthy | Same | Not in the run | Not run |
+| `DRV-PROBE-01` | `subscription` | probe: Healthy | Same | Not in the run | Not run |
+| `DRV-PROBE-01` | `topic` | probe: Healthy | Same | Not in the run | Not run |
+| `DRV-PROBE-02` | `cache` | cache on the emulator without Docker: Unhealthy; plan fails with needsDocker | Not run | Not in the run | Not applicable: the GCP emulator has no managed cache service |
+| `DRV-READ-01` | `bucket` | read of an absent resource: Absent | Same | Not in the run | Not run |
+| `DRV-READ-01` | `cache` | read of an absent resource: Absent | Not run | Not in the run | Not run |
+| `DRV-READ-01` | `collection` | read of an absent resource: Absent | Same | Not in the run | Not run |
+| `DRV-READ-01` | `encryptionKey` | read of an absent resource: Absent | Same | Not in the run | Not run |
+| `DRV-READ-01` | `parameter` | read of an absent resource: Absent | Not run | Not in the run | Not run |
+| `DRV-READ-01` | `queue` | read of an absent resource: Absent | Same | Not in the run | Not run |
+| `DRV-READ-01` | `secret` | read of an absent resource: Absent | Same | Not in the run | Not run |
+| `DRV-READ-01` | `subscription` | read of an absent resource: Absent | Same | Not in the run | Not run |
+| `DRV-READ-01` | `topic` | read of an absent resource: Absent | Same | Not in the run | Not run |
+| `DRV-READ-02` | `bucket` | read: Owned, properties equal to desired | Same | Not in the run | Not run |
+| `DRV-READ-02` | `cache` | read: Owned, properties equal to desired | Not run | Not in the run | Not run |
+| `DRV-READ-02` | `collection` | read: Owned, properties equal to desired | Same | Not in the run | Not run |
+| `DRV-READ-02` | `encryptionKey` | read: Owned, properties equal to desired | Same | Not in the run | Not run |
+| `DRV-READ-02` | `parameter` | read: Owned, properties equal to desired | Not run | Not in the run | Not run |
+| `DRV-READ-02` | `queue` | read: Owned, properties equal to desired | Same | Not in the run | Not run |
+| `DRV-READ-02` | `secret` | read: Owned, properties equal to desired | Same | Not in the run | Not run |
+| `DRV-READ-02` | `subscription` | read: Owned, properties equal to desired | Same | Not in the run | Not run |
+| `DRV-READ-02` | `topic` | read: Owned, properties equal to desired | Same | Not in the run | Not run |
+| `DRV-READ-03` | `bucket` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not in the run | Not run |
+| `DRV-READ-03` | `cache` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Not run | Not in the run | Not run |
+| `DRV-READ-03` | `collection` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not in the run | Not run |
+| `DRV-READ-03` | `encryptionKey` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not in the run | Not run |
+| `DRV-READ-03` | `parameter` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Not run | Not in the run | Not run |
+| `DRV-READ-03` | `queue` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not in the run | Not run |
+| `DRV-READ-03` | `secret` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not in the run | Not run |
+| `DRV-READ-03` | `subscription` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not in the run | Not run |
+| `DRV-READ-03` | `topic` | same name created out of band without our tags (or another project's): Unowned; reconcile refuses alreadyExists; nothing modified | Same | Not in the run | Not run |
+| `DRV-RECON-02` | `bucket` | reconcile again: zero mutating calls | Same | Not in the run | Not run |
+| `DRV-RECON-02` | `cache` | reconcile again: zero mutating calls | Not run | Not in the run | Not run |
+| `DRV-RECON-02` | `collection` | reconcile again: zero mutating calls | Same | Not in the run | Not run |
+| `DRV-RECON-02` | `encryptionKey` | reconcile again: zero mutating calls | Same | Not in the run | Not run |
+| `DRV-RECON-02` | `parameter` | reconcile again: zero mutating calls | Not run | Not in the run | Not run |
+| `DRV-RECON-02` | `queue` | reconcile again: zero mutating calls | Same | Not in the run | Not run |
+| `DRV-RECON-02` | `secret` | reconcile again: zero mutating calls | Same | Not in the run | Not run |
+| `DRV-RECON-02` | `subscription` | reconcile again: zero mutating calls | Same | Not in the run | Not run |
+| `DRV-RECON-02` | `topic` | reconcile again: zero mutating calls | Same | Not in the run | Not run |
+| `DRV-REP` | `bucket` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not in the run | Not run |
+| `DRV-REP` | `cache` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not run |
+| `DRV-REP` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not in the run | Not run |
+| `DRV-REP` | `encryptionKey` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not in the run | Not run |
+| `DRV-REP` | `parameter` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not run |
+| `DRV-REP` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not in the run | Not run |
+| `DRV-REP` | `secret` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not in the run | Not run |
+| `DRV-REP` | `subscription` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not in the run | Not run |
+| `DRV-REP` | `topic` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not in the run | Not in the run | Not run |
+| `DRV-REP-key` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-name` | `bucket` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-name` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-name` | `encryptionKey` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-name` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-name` | `secret` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-name` | `topic` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-ordering` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-queue` | `subscription` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-region` | `bucket` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not in the run |
+| `DRV-REP-region` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not in the run |
+| `DRV-REP-region` | `encryptionKey` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not in the run |
+| `DRV-REP-region` | `queue` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not in the run |
+| `DRV-REP-region` | `secret` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not in the run |
+| `DRV-REP-region` | `topic` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Not run | Not in the run | Not in the run |
+| `DRV-REP-sort` | `collection` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-REP-topic` | `subscription` | change the R property; plan says replace; new instance created, old deleted (unless delete-first) | Same | Not in the run | Not in the run |
+| `DRV-UPD` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not in the run | Not run |
+| `DRV-UPD` | `cache` | change the U property; plan says update; same instance and name; property observed changed | Not run | Not in the run | Not run |
+| `DRV-UPD` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not in the run | Not run |
+| `DRV-UPD` | `encryptionKey` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not in the run | Not run |
+| `DRV-UPD` | `parameter` | change the U property; plan says update; same instance and name; property observed changed | Not run | Not in the run | Not run |
+| `DRV-UPD` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not in the run | Not run |
+| `DRV-UPD` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not in the run | Not run |
+| `DRV-UPD` | `subscription` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not in the run | Not run |
+| `DRV-UPD` | `topic` | change the U property; plan says update; same instance and name; property observed changed | Not in the run | Not in the run | Not run |
+| `DRV-UPD-access` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-cors` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-deadLetter` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-deletionProtection` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-encryption` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-encryption` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-encryption` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-encryption` | `topic` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-expire` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-expiry` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-labels` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-labels` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-labels` | `encryptionKey` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-labels` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-labels` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-labels` | `topic` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-options.delay` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-options.tieringAfter` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-options.transferAcceleration` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-purpose` | `secret` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-recovery` | `collection` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-retention` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-rotation` | `encryptionKey` | change the U property; plan says update; same instance and name; property observed changed | Fails | Not in the run | Not in the run |
+| `DRV-UPD-versioning` | `bucket` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
+| `DRV-UPD-visibility` | `queue` | change the U property; plan says update; same instance and name; property observed changed | Same | Not in the run | Not in the run |
 
 ## Next steps
 

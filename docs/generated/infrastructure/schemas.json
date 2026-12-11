@@ -78,7 +78,7 @@
         },
         {
           "name": "target",
-          "type": "`\"development\"`, `\"localPostgres\"`, `\"hosted\"`",
+          "type": "one of several shapes",
           "required": true
         },
         {

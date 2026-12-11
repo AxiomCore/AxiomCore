@@ -166,6 +166,78 @@ pub fn workload_digests(root: &Path, plan: &Plan, env: &str) -> Result<BTreeMap<
     Ok(out)
 }
 
+/// INT10-FIX (C10-25): `site.<s>` → `bundleSha256` of each `axiomCloud`
+/// site whose hand-off folder is present: the manifest digest of the bundle
+/// [`folder_bundles`] offers the driver, so the engine's site row names
+/// exactly the bundle the driver can upload (a new build is a new digest,
+/// hence one redeploy; the same build is a no-op).
+pub fn site_digests(root: &Path, plan: &Plan, env: &str) -> Result<BTreeMap<String, String>, Fail> {
+    let mut out = BTreeMap::new();
+    for r in plan.resources.iter().filter(|r| r.kind == ResourceKind::Site && plan.provider(&r.provider).map(|p| p.kind) == Some(ProviderKind::AxiomCloud)) {
+        let dir = bundle_dir(root, env, &r.id);
+        if dir.is_dir() {
+            let b = deploy_bundle::frontend(&dir, deploy_bundle::Spa::Auto).map_err(|e| Fail::new("AXINFRA_CLI", format!("{}: {e:#}", r.id)))?;
+            out.insert(r.id.clone(), b.manifest_sha256);
+        }
+    }
+    Ok(out)
+}
+
+/// INT10-FIX (C10-25): the link step's hand-off of each `axiomCloud` site:
+/// the frontend's built output (`dist`, `build` or `out` of the project the
+/// site names) copied into [`bundle_dir`], replacing what was there.
+/// Symbolic links are refused, as for a site's content digest. A frontend
+/// with no build output is reported and skipped (the apply then asks for
+/// the link step). Returns `(site, folder or why skipped, written)`.
+pub fn write_site_bundles(infra_root: &Path, plan: &Plan, projects: &BTreeMap<String, PathBuf>, env: &str) -> anyhow::Result<Vec<(String, String, bool)>> {
+    use anyhow::Context as _;
+    let mut out = Vec::new();
+    for r in plan.resources.iter().filter(|r| r.kind == ResourceKind::Site && plan.provider(&r.provider).map(|p| p.kind) == Some(ProviderKind::AxiomCloud)) {
+        let Some(TypedValue::String(alias)) = r.property("frontend") else { continue };
+        let Some(project) = projects.get(alias) else {
+            out.push((r.id.clone(), format!("frontend `{alias}` is not a [projects.<alias>] entry"), false));
+            continue;
+        };
+        let Ok(built) = deploy_bundle::default_frontend_dir(project) else {
+            out.push((r.id.clone(), format!("no build output in {} (dist/, build/ or out/); build the frontend, then link again", project.display()), false));
+            continue;
+        };
+        let dest = bundle_dir(infra_root, env, &r.id);
+        let parent = dest.parent().context("hand-off folder has no parent")?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        let staging = parent.join(format!(".{}.tmp", r.id));
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging).with_context(|| format!("remove {}", staging.display()))?;
+        }
+        copy_tree(&built, &staging)?;
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).with_context(|| format!("remove {}", dest.display()))?;
+        }
+        std::fs::rename(&staging, &dest).with_context(|| format!("move {} to {}", staging.display(), dest.display()))?;
+        out.push((r.id.clone(), dest.display().to_string(), true));
+    }
+    Ok(out)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    std::fs::create_dir_all(to).with_context(|| format!("create {}", to.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        if ty.is_symlink() {
+            anyhow::bail!("{}: a site's built output may not contain symbolic links", path.display());
+        } else if ty.is_dir() {
+            copy_tree(&path, &target)?;
+        } else if ty.is_file() {
+            std::fs::copy(&path, &target).with_context(|| format!("copy {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The environment's `project:` setting of `provider` (a string, or a
 /// parameter with a value in this environment).
 fn project_setting(penv: &PlanEnvironment, provider: &str) -> Option<String> {

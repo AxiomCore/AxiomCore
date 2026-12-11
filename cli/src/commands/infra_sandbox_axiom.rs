@@ -344,7 +344,7 @@ pub fn binding(root: &Path, plan: &Plan, penv: &PlanEnvironment, provider: &str,
     let bundles = super::infra_axiom::folder_bundles(root, plan, &penv.name)?;
     let driver = AxiomCloudDriver::over_http_with(Some(&state.url), Arc::new(PlaneToken(cloud.token_file())), Arc::new(bundles), DriverConfig::for_plan(plan))
         .map_err(|e| Fail::new(e.provider_code.clone(), e.message.clone()))?;
-    let routed = Arc::new(LocalRouted::new(Arc::new(driver), local));
+    let routed = Arc::new(LocalRouted::new(Arc::new(driver), local).with_plane(cloud));
     let b = ProviderBinding::from_plan(plan, penv, provider, routed, Some(state.url.clone()), "auto", &state.project)?;
     Ok(ProviderBinding { account: state.project.clone(), ..b })
 }
@@ -357,13 +357,34 @@ pub struct LocalRouted {
     cloud: Arc<dyn Driver>,
     local: Arc<LocalDriver>,
     kinds: Vec<ResourceKind>,
+    /// INT10-FIX (C10-25): the plane whose cluster holds the `sqlDatabase`
+    /// a `migration` row migrates.
+    plane: Option<Arc<LocalCloud>>,
 }
 
 impl LocalRouted {
     pub fn new(cloud: Arc<dyn Driver>, local: Arc<LocalDriver>) -> Self {
         let mut kinds: Vec<ResourceKind> = cloud.kinds().to_vec();
         kinds.extend(LOCAL_ENGINE_KINDS.iter().copied().filter(|k| !kinds.contains(k)).collect::<Vec<_>>());
-        Self { cloud, local, kinds }
+        Self { cloud, local, kinds, plane: None }
+    }
+
+    /// With the plane whose project database the migration runner migrates.
+    pub fn with_plane(mut self, plane: LocalCloud) -> Self {
+        self.plane = Some(Arc::new(plane));
+        self
+    }
+
+    /// INT10-FIX (C10-25): the plane's placement of this environment's
+    /// database, as the migration runner's target.
+    fn plane_database(plane: &LocalCloud, ctx: &Ctx) -> DriverResult<super::infra_sandbox_local::LocalDatabase> {
+        let fail = |m: String| infra_model::driver::DriverError::new(infra_model::driver::ErrorCategory::Validation, super::infra_sandbox_local::MIGRATION_FAILED, m);
+        let env = infra_axiomcloud::scope::env_slug(&ctx.ownership.environment)?;
+        let db = plane
+            .project_database(&env)
+            .map_err(|e| fail(format!("the local Axiom Cloud's database of `{env}`: {}", e.message)))?
+            .ok_or_else(|| fail(format!("the local Axiom Cloud has no ready database for `{env}` yet; apply its sqlDatabase first")))?;
+        Ok(super::infra_sandbox_local::LocalDatabase { dir: plane.spec().sandbox_dir.clone(), port: db.port, database: db.database, user: Some(db.user) })
     }
 
     fn pick_kind(&self, kind: ResourceKind) -> &dyn Driver {
@@ -418,7 +439,16 @@ impl Driver for LocalRouted {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        self.pick_kind(desired.kind).reconcile(ctx, desired, observed)
+        match (&self.plane, desired.kind) {
+            (Some(plane), ResourceKind::Migration) => {
+                let plane = plane.clone();
+                Box::pin(async move {
+                    let db = Self::plane_database(&plane, ctx)?;
+                    self.local.reconcile_migration_on(ctx, desired, observed, db).await
+                })
+            }
+            _ => self.pick_kind(desired.kind).reconcile(ctx, desired, observed),
+        }
     }
 
     fn delete<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, ctx: &'life1 Ctx, identity: &'life2 Identity, removal: DeleteRemoval) -> Fut<'async_trait, Deleted>

@@ -1342,10 +1342,20 @@ pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::res
     // IF10 (DC10-15): an axiomCloud workload's release digest is its
     // container input's manifest digest (the hand-off folder).
     // (Never an image digest: without a hand-off folder, state keeps its value.)
+    let handed = super::infra_axiom::workload_digests(p.root(), plan, env)?;
+    // INT10-FIX (C10-25): in the local Axiom Cloud sandbox the workload is
+    // `localEngine` (`axiom serve`) and has no hand-off folder; its release
+    // digest is the one an aws/gcp container workload gets (package context,
+    // else the backend artifact pinned in the projects lock), so a backend
+    // change is exactly one rollout there too.
+    let plane_sandbox = super::infra_sandbox_axiom::exists(p.root(), env);
     for w in super::infra_axiom::axiom_workloads(plan) {
-        r.digests.remove(&w);
+        let local = r.digests.remove(&w);
+        if let (true, false, Some(d)) = (plane_sandbox, handed.contains_key(&w), local) {
+            r.digests.insert(w, d);
+        }
     }
-    for (w, d) in super::infra_axiom::workload_digests(p.root(), plan, env)? {
+    for (w, d) in handed {
         r.digests.insert(w, d);
     }
     for res in plan.resources.iter().filter(|x| x.kind == infra_model::ResourceKind::SqlDatabase) {
@@ -1363,6 +1373,11 @@ pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::res
         let Some(reference) = p.infra.manifest.projects.get(alias) else { continue };
         let Ok(dir) = super::deploy_bundle::default_frontend_dir(&p.root().join(&reference.path)) else { continue };
         r.sites.insert(res.id.clone(), content_sha256(&dir)?);
+    }
+    // INT10-FIX (C10-25): an `axiomCloud` site's digest is its hand-off
+    // bundle's manifest digest (written by the link step).
+    for (site, sha) in super::infra_axiom::site_digests(p.root(), plan, env)? {
+        r.sites.insert(site, sha);
     }
     Ok((!(r.digests.is_empty() && r.schemas.is_empty() && r.sites.is_empty())).then_some(r))
 }

@@ -416,6 +416,76 @@ fn relative(from: &Path, to: &Path) -> String {
     }
 }
 
+/// The approved authority of a live environment's last apply, beside its
+/// `outputs.json` (written by `axiom infra apply`; IF8 DC8-1, part 50 §4.2).
+pub const APPROVED_FILE: &str = "approved.json";
+/// `approved.json`'s format.
+pub const APPROVED_FORMAT: &str = "axiom-infrastructure-approved/v1";
+
+/// `approved.json`: the `approvedAuthority` rows of the state a live apply
+/// left, so a live link needs no credential. The cloud identities enforce
+/// the same set; this file only stops a link from writing a deployment
+/// that asks for more (`AIN350`).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovedFile {
+    pub format: String,
+    pub namespace: String,
+    pub environment: String,
+    pub state: infra_model::change::StateSerialRef,
+    pub approved_authority: Vec<infra_model::state::ApprovedAuthority>,
+}
+
+/// The approved set of a live environment, `None` when no live apply wrote one.
+pub fn read_approved(env_dir: &Path) -> Result<Option<ApprovedFile>> {
+    let path = env_dir.join(APPROVED_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let f: ApprovedFile = serde_json::from_slice(&bytes).map_err(|e| anyhow!("AIN311: {}: {e}", path.display()))?;
+            if f.format != APPROVED_FORMAT {
+                bail!("AIN311: {}: format `{}` is not {APPROVED_FORMAT}", path.display(), f.format);
+            }
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!("AIN311: {}: {e}", path.display())),
+    }
+}
+
+/// A live link needs the outputs and approved authority of a live apply.
+fn require_live_approval(infra: &InfraProject, environment: &str, instance: Option<&str>) -> Result<()> {
+    let dir = environment_dir(&infra.root, environment, instance);
+    if read_approved(&dir)?.is_none() || !dir.join("outputs.json").is_file() {
+        bail!(
+            "AIN350: `{environment}` is a live environment with no applied authority yet; run `axiom infra apply --env {environment}` first (or use --dry-run to see the derivation)"
+        );
+    }
+    Ok(())
+}
+
+/// The link step's approval of a live workload: the approved set from
+/// `approved.json`. A workload with no approved row gets an empty set, so
+/// every grant it asks for is `AIN350`.
+fn live_approval(infra: &InfraProject, environment: &str, instance: Option<&str>, workload: &WorkloadSelector<'_>) -> Result<Approval> {
+    let dir = environment_dir(&infra.root, environment, instance);
+    let Some(file) = read_approved(&dir)? else {
+        bail!("AIN350: `{environment}` has no applied authority yet; run `axiom infra apply --env {environment}` first");
+    };
+    let mut state = infra_model::state::State::empty(&file.namespace, &file.environment, Mode::Live, file.state.lineage.clone());
+    state.approved_authority = file.approved_authority;
+    let id = match workload {
+        WorkloadSelector::Declared(id) => (*id).to_owned(),
+        WorkloadSelector::ImplicitDev { .. } => IMPLICIT_DEV_WORKLOAD.to_owned(),
+    };
+    let short = id.strip_prefix("workload.").unwrap_or(&id).to_owned();
+    let found = infra_engine::link_approval(&state, &id).or_else(|| infra_engine::link_approval(&state, &short));
+    Ok(found.unwrap_or_else(|| Approval::Approved {
+        set: Default::default(),
+        change_sha256: Sha256Digest::of(b""),
+        method: axiom_lib::infrastructure::link::ApprovalMethod::Hash,
+    }))
+}
+
 /// One link to perform.
 pub struct LinkJob<'a> {
     pub infra: &'a InfraProject,
@@ -494,7 +564,13 @@ fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>) -> Result<Linked>
         siblings: &siblings,
         outputs,
         target: job.target,
-        approval: if job.plan_mode { Approval::PlanMode } else { Approval::Auto },
+        approval: if job.plan_mode {
+            Approval::PlanMode
+        } else if is_emulated(&job.infra.plan, job.environment) {
+            Approval::Auto
+        } else {
+            live_approval(job.infra, job.environment, job.instance, &job.workload)?
+        },
         previous: previous.as_ref(),
     };
     let output = match link::link(&input) {
@@ -608,7 +684,7 @@ impl DevSession {
         let environment = select_environment(&infra.plan, named, "--environment")?;
         if !is_emulated(&infra.plan, &environment) {
             bail!(
-                "AIN112: `axiom run` links emulated environments only; `{environment}` is live, and linking a live environment is available in a later release"
+                "AIN231: `{environment}` is a live environment; `axiom run` links emulated environments only (running a backend locally against a live account is not supported)"
             );
         }
         infra::build(&compiled, None, None)?;
@@ -834,8 +910,10 @@ pub fn server_import(contract: &Path) -> Result<Option<BackendImport>> {
 pub fn server_deployment(import: BackendImport, options: &ServerDeployment<'_>) -> Result<()> {
     let infra = load_infra(&import.infra_root, false)?;
     let environment = select_environment(&infra.plan, options.environment, "--environment")?;
+    // A live environment links against the authority its last apply
+    // approved (IF8 DC8-1); nothing is written when there is none.
     if !is_emulated(&infra.plan, &environment) {
-        bail!("AIN112: `{environment}` is a live environment; linking a live environment is available in a later release");
+        require_live_approval(&infra, &environment, None)?;
     }
     let alias = backend_alias(&infra, &import.backend_root)?;
     let backend = read_backend(&import.backend_root, &import.backend_root, options.contract, options.plan, Some(&import))?;
@@ -915,8 +993,11 @@ pub async fn infra_link(
     let (infra, compiled) = compile_infra(&root)?;
     let environment = select_environment(&infra.plan, environment, "--env")?;
     let emulated = is_emulated(&infra.plan, &environment);
+    // A live link (IF8 DC8-1) writes files from the outputs and the approved
+    // authority of the last live apply; without them it refuses before the
+    // build is written, so the tree is unchanged.
     if !emulated && !dry_run {
-        bail!("AIN112: `{environment}` is a live environment; linking a live environment is available in a later release (use --dry-run to see the derivation)");
+        require_live_approval(&infra, &environment, instance)?;
     }
     if !dry_run {
         infra::build(&compiled, None, None)?;

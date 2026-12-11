@@ -319,6 +319,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",
+ "http 1.4.0",
  "indicatif",
  "infra-aws",
  "infra-engine",
@@ -327,6 +328,7 @@ dependencies = [
  "infra-saas",
  "infra-sandbox",
  "infra-signers",
+ "infra-state",
  "lazy_static",
  "libc",
  "logos",
@@ -2902,6 +2904,24 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "infra-state"
+version = "0.0.1"
+dependencies = [
+ "axiom-cloud",
+ "base64 0.22.1",
+ "http 1.4.0",
+ "infra-engine",
+ "infra-model",
+ "infra-signers",
+ "reqwest 0.12.28",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
  "zeroize",
 ]
 

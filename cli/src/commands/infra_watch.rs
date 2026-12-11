@@ -342,6 +342,14 @@ impl Watch {
         let _ = std::fs::remove_file(&file);
         match applied {
             Ok(_) => {
+                // DC8-20: the workload users follow the applied grants
+                // (policy updated in place; the running backend's key stays).
+                if self.uses_aws {
+                    if let Err(f) = sbx::refresh_workload_keys(p, &self.env).await {
+                        self.fail(&f);
+                        return Round::Failed;
+                    }
+                }
                 let lines = d.lines();
                 println!("[{}] applied {} change(s)", clock(), pending(change));
                 for line in &lines {

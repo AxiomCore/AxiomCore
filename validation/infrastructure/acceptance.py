@@ -436,13 +436,17 @@ def sandbox_stage(runner: Runner, work: Path, timeout: int, result: dict) -> dic
         # Retained local databases keep their data folder by design; it lives in
         # the project copy, which this script removes. Anything else is a leak.
         # `sandbox destroy` also retires the environment's state to
-        # `state/<env>.state.json.retired-<n>`, a record kept on purpose.
+        # `state/<env>.state.json.retired-<n>`, a record kept on purpose, and
+        # M10 `apply` relinks workloads into `<env>/<workload>/*.{json,toml}`.
         retained = [f for f in files if f.parts[:2] == ("local-engine", "sqlDatabase")]
         retired = [f for f in files if len(f.parts) == 2 and f.parts[0] == "state"
                    and re.fullmatch(r"dev\.state\.json\.retired-\d+", f.parts[1])]
-        left = [str(f) for f in files if f not in retained and f not in retired]
+        relinked = [f for f in files if len(f.parts) == 3 and f.parts[0] == "dev"
+                    and f.parts[2] in {"deployment.json", "link.json", "outputs.json", "secrets.toml"}]
+        left = [str(f) for f in files if f not in retained and f not in retired and f not in relinked]
         result["retainedDataFolders"] = sorted({str(Path(*f.parts[:3])) for f in retained})
         result["retiredStateFiles"] = len(retired)
+        result["relinkedWorkloadFiles"] = sorted(str(f) for f in relinked)
         if left:
             raise Failure(f"`sandbox destroy` left files behind: {left[:20]}")
         if (sandbox_root / "dev").exists():

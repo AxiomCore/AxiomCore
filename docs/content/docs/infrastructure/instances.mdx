@@ -1,0 +1,313 @@
+---
+title: Environment instances
+description: Run several short-lived copies of one environment, such as one per pull request, from an instance template with an expiry, a cap and a cleanup check that lists the provider.
+pageType: reference
+---
+
+An instance template is an environment that you never apply on its own.
+Instead, you apply named **instances** of it, such as `pr-12` and `pr-13`,
+side by side. Each instance has its own resources, its own state and its own
+outputs, an expiry date, and a destroy that proves nothing was left behind.
+Use instances for preview environments: one per pull request or branch.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Environment instances are Experimental and are not in any released Axiom CLI
+yet. They have been verified on local cloud emulators and test fakes only,
+never on a real AWS account, Google Cloud project or Axiom Cloud account.
+Instances of an emulated template run in the local
+[sandbox](/infrastructure/sandbox); instances of a live template follow
+[Live environments](/infrastructure/live-environments).
+</StatusNote>
+
+## Declare an instance template
+
+Add `instances: template(...)` to an environment. The template can be
+emulated or live.
+
+```acore title="Acore excerpt: infra/main.acore"
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+provider cloud(kind: ProviderKind.aws, default: true)
+
+bucket uploads(access: BucketAccess.private, removal: RemovalPolicy.retain)
+queue orders(visibility: 30s, retention: 4d)
+secret apiKey(purpose: SecretPurpose.signRequest)
+bucket audit(name: $"shop-audit-{Environment.name}")
+
+environment sandbox(mode: EnvironmentMode.emulated)
+
+environment preview(mode: EnvironmentMode.emulated, instances: template(maxAge: 3d, max: 5))
+```
+
+A live template sets its provider settings like any live environment:
+
+```acore title="Acore excerpt: a live template"
+parameter account(type: String)
+
+environment preview(mode: EnvironmentMode.live, instances: template(maxAge: 7d, max: 20)) {
+  parameter account(value: "210987654321")
+  provider cloud(region: "ap-south-1", account: Parameters.account)
+}
+```
+
+| `template` argument | Type | Default | Range | Meaning |
+| --- | --- | --- | --- | --- |
+| `maxAge` | `Duration` | `7d` | `1h` to `30d`, whole hours | How long an instance lives. It is the default and the ceiling for `apply --expires`. |
+| `max` | `Int32` | `10` | `1` to `100` | How many instances of the template can exist at once. |
+
+`template()` with no arguments uses both defaults. The template adds nothing
+to the public contract: the contract and package are the same with or
+without it.
+
+The compiler checks every resource the project creates against each template:
+
+| Rule | Code |
+| --- | --- |
+| A template is never `protected`, live or emulated. | `AIN224` |
+| An explicit `name:` includes `{Environment.name}`, so two instances never share a name. `name: "acme-shop-uploads"` is refused; `name: $"shop-audit-{Environment.name}"` is accepted. | `AIN229` |
+| No resource has `removal: RemovalPolicy.protect`, because instances are always destroyed. | `AIN230` |
+| No `encryptionKey` on a `gcp` provider, because Cloud KMS keys can never be deleted. | `AIN230` |
+| `maxAge` is whole hours and in range; `max` is in range. | `AIN125` |
+| `template` takes `maxAge` and `max` only. | `AIN121` |
+| `instances:` takes `template(...)`, not a number or another call. | `AIN123` |
+
+Imported, `external` and Terraform-owned resources are not created by the
+project, so these rules skip them.
+
+```text title="Output: axiom infra check (a template that breaks three rules)"
+main.acore:6:16: error[AIN229]: Constant explicit `name:` "acme-shop-uploads" on bucket uploads in instance template preview; include `{Environment.name}`
+main.acore:7:31: error[AIN230]: `removal: protect` on collection sessions is not allowed in instance template preview; instances are always destroyed
+main.acore:9:81: error[AIN125]: `instances.maxAge` must be whole hours (or is below its 1h granularity)
+axiom infra: infrastructure check failed: 3 errors (AIN229, AIN230, AIN125), 0 warnings
+```
+
+## Instance names and where they live
+
+An instance name is 1 to 20 characters of lower-case letters, digits and
+hyphens, starting with a letter (`^[a-z][a-z0-9-]{0,19}$`). Use `pr-<number>`
+for a pull request. Any other name is refused with
+`AXINFRA_INSTANCE_REQUIRED`.
+
+| What | For instance `pr-12` of template `preview` |
+| --- | --- |
+| Environment key, shown in messages | `preview~pr-12` |
+| `{Environment.name}` in a `name:` | `preview-pr-12` |
+| Generated physical names | `<project>-<resource>-preview-pr-12-<suffix>`, such as `shop-infra-uploads-preview-pr-12-vhicph3t` |
+| Local state file (emulated templates) | `.axiom/infrastructure/state/preview~pr-12.state.json` |
+| Bucket [state store](/infrastructure/state-stores) object (live templates) | `<prefix><namespace>/preview.pr-12.state` |
+| Outputs file | `.axiom/infrastructure/preview/pr-12/outputs.json` |
+
+Each instance has its own state document and its own writer lock, so
+commands on two instances never wait for each other. The Axiom Cloud state
+store keeps one document per instance as well; the hosted state service is
+Coming soon.
+
+All instances of an emulated template share the template's sandbox. Start it
+once with `axiom infra sandbox up --env preview`. `axiom infra sandbox reset`,
+`down` and `destroy` on the template also remove each instance's state.
+
+## Create or update an instance
+
+`apply` with `--instance` creates the instance the first time and updates it
+after that. `plan` takes the same flag.
+
+```bash title="Terminal: infra/"
+axiom infra plan --env preview --instance pr-12
+axiom infra apply --env preview --instance pr-12 --expires 2d
+```
+
+The change set of an instance carries one note:
+
+```text title="Output: plan note"
+preview~pr-12 is an environment instance: every resource is destroyed on removal, overriding retain
+```
+
+In an instance, every resource is destroyed when it is removed, even one
+declared with `removal: RemovalPolicy.retain`. Nothing in an instance
+outlives it.
+
+A template always needs `--instance`, and `--instance` works only on a
+template. Both mistakes are `AIN228`, raised before any sandbox, credential or
+state store is read:
+
+```text title="Output: AIN228"
+axiom infra: AIN228: preview is an instance template; pass --instance
+axiom infra: AIN228: --instance pr-1 given for sandbox, which is not an instance template
+```
+
+A live template's instances are never protected (`AIN224`), so their change
+sets never need an approval by hash. See [Approvals](/infrastructure/approvals).
+
+## Expiry
+
+The first apply of an instance sets two times in its state: `createdAt`, and
+`expiresAt = createdAt + d`. `d` is the `--expires` value, or the template's
+`maxAge` when you leave it out.
+
+| Rule | Code when broken |
+| --- | --- |
+| `--expires` is at most the template's `maxAge`. | `AXINFRA_INSTANCE_EXPIRY` |
+| A later apply keeps `expiresAt` unless you pass `--expires`, which then never moves it past `createdAt + maxAge` (or past the current expiry, if `instance extend` moved it further). To go further, use `instance extend`. | `AXINFRA_INSTANCE_EXPIRY` |
+| `--expires` is a duration such as `30m`, `12h`, `3d` or `1d12h`, and not zero. | `AXINFRA_CLI` |
+
+After `expiresAt`, only these commands work on the instance:
+`destroy --instance`, `instance extend`, `status` and `instance list`.
+`plan` and `apply` are refused, before any provider call:
+
+```text title="Output: plan on an expired instance"
+axiom infra: AXINFRA_INSTANCE_EXPIRED: instance preview~pr-3 expired at 2026-12-10T22:52:41Z; only destroy and extend are allowed
+```
+
+Expiry is the backstop for a preview whose pull request was never closed.
+Destroy instances you no longer need, and run
+[`instance sweep`](#sweep-expired-instances) on a schedule for the rest.
+
+## List instances
+
+```bash title="Terminal: infra/"
+axiom infra instance list --env preview
+```
+
+```text title="Output"
+Instances of `preview` (max 5, maxAge 72h):
+  preview~pr-12                serial 9    expires 2026-12-13T22:52:08Z
+  preview~pr-13                serial 4    expires 2026-12-13T23:10:41Z
+```
+
+`--expired` lists only the instances whose expiry has passed; they end with
+`(expired)`. `list` reads the state store only. It starts no sandbox, calls no
+provider and takes no lock. With `--json`, the object has `environment`,
+`template` (`maxAgeHours`, `max`), `now`, `count`, `expired` and
+`instances`, one `{key, environment, instance, serial, createdAt, expiresAt,
+expired}` per instance.
+
+## Extend an instance
+
+```bash title="Terminal: infra/"
+axiom infra instance extend --env preview --instance pr-12 --by 1d
+```
+
+```text title="Output"
+Extended preview~pr-12: expires 2026-12-14T22:52:08Z (was 2026-12-13T22:52:08Z)
+```
+
+`--by` is counted from the current expiry, or from now when the instance has
+already expired. `extend` works on an expired instance. It never moves the
+expiry past 30 days after `createdAt`:
+
+```text title="Output: past the 30-day ceiling"
+axiom infra: AXINFRA_INSTANCE_EXPIRY: extending preview~pr-5 to 2027-01-17T22:52:18Z would pass createdAt + 30d (2027-01-09T22:52:18Z); destroy it and apply a new instance
+```
+
+## Destroy an instance
+
+```bash title="Terminal: infra/"
+axiom infra destroy --env preview --instance pr-12 --allow-destroy
+```
+
+`destroy --instance` deletes every resource of the instance, including those
+declared `retain`. Then it runs a **list pass**: it asks the provider to list
+every resource kind its driver serves, scoped to this instance, until the
+listing ends. The pass catches a resource that was created but never
+recorded in state, for example because an apply was interrupted.
+
+- Anything the pass finds is deleted, then the listing runs again.
+- Only an empty listing removes the instance's state document and outputs.
+- A deletion the provider only schedules, such as an AWS KMS key waiting out
+  its deletion window, counts as gone and is reported with its date.
+
+```text title="Output: last line of a clean destroy"
+List pass: 11 listing(s); 0 resources left
+```
+
+When something is still there after the second listing, the command fails
+with exit status 1, names each resource, and keeps the state document:
+
+```text title="Output: a resource left behind"
+List pass: 11 listing(s); LEFT: bucket shop-infra-uploads-preview-pr-1-hssxcvhh
+axiom infra: AXINFRA_INSTANCE_LEFTOVER: preview~pr-1 is not empty after destroy; its state is kept, run destroy again: bucket shop-infra-uploads-preview-pr-1-hssxcvhh (provider.cloud)
+```
+
+Find out why the resource could not be deleted, such as a permission or a
+provider error, then run the same `destroy` again. It repeats the list pass.
+
+With `--json`, the result has `cleanup`: `listed` (each provider and kind),
+`deleted`, `scheduled` (with `until`), `leftover`, `error`, `clean` and
+`stateRemoved`.
+
+## Sweep expired instances
+
+```bash title="Terminal: infra/"
+axiom infra instance sweep --env preview --dry-run
+axiom infra instance sweep --env preview
+```
+
+`sweep` destroys every expired instance of the template in key order, each
+with the list pass. It stops at the first instance that fails or leaves a
+resource behind, and reports that instance's error code. It never prompts.
+
+`--dry-run` lists the expired instances and changes nothing. It reads the
+state store only and calls no provider:
+
+```text title="Output: dry run"
+Would destroy 2 expired instance(s) of `preview` (dry run; nothing changed):
+  preview~pr-3                 serial 9    expires 2026-12-10T22:52:41Z (expired)
+  preview~pr-4                 serial 9    expires 2026-12-10T22:52:42Z (expired)
+```
+
+With `--json`, the result has `expired`, `destroyed` (the environment keys),
+`stopped` (`{key, code, message}` or `null`) and, after a real sweep,
+`results` with each instance's `cleanup`.
+
+## The instance cap
+
+A template holds at most `max` instances. Before the first apply of a new
+instance, the command counts the instances in the state store. If the
+template is full, the new instance is refused before any provider call, and
+nothing is planned or applied:
+
+```text title="Output"
+axiom infra: AXINFRA_INSTANCE_CAP: preview~pr-6 would be instance 4 of a template with max 3; destroy one first (preview~pr-3, preview~pr-4, preview~pr-5); nothing was planned or applied
+```
+
+Expired instances still count until they are destroyed. Run
+`instance sweep`, or destroy an instance, to make room. Commands on an
+existing instance are never refused by the cap.
+
+The local, S3 and Cloud Storage state stores count the instances themselves.
+The Axiom Cloud state store also applies a cap per project on the server,
+with the same code; the hosted state service is Coming soon.
+
+## Commands and instances
+
+| Command | With `--instance` |
+| --- | --- |
+| `axiom infra plan` | Plans the instance. A new instance is checked against the cap. |
+| `axiom infra apply` | Creates or updates the instance. Takes `--expires`. |
+| `axiom infra destroy` | Destroys the instance and runs the list pass. |
+| `axiom infra drift` | Compares the instance with its state. |
+| `axiom infra outputs` | Prints the instance's outputs. |
+| `axiom infra status` | Shows the instance. On a template without `--instance`, lists its instances. |
+| `axiom infra instance list`, `extend`, `sweep` | Act on a template's instances. `--env` must name a template, or the command fails with `AIN228`. |
+
+## Pull-request previews in CI
+
+{/* CI-STUB: this section is a placeholder. It is replaced when the CI commands are documented. Keep the heading. */}
+
+<StatusNote status="coming-soon" title="Coming soon">
+Running one instance per pull request from CI, with a single pull-request
+comment that shows the change set, authority, risks and cost, is documented
+in a later update of this page.
+</StatusNote>
+
+{/* CI-STUB-END */}
+
+## Related
+
+- [Environments](/infrastructure/environments)
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Cost estimates](/infrastructure/cost-estimates)
+- [State stores](/infrastructure/state-stores)
+- [Sandbox](/infrastructure/sandbox)
+- [Error codes](/reference/error-codes#environment-instances)

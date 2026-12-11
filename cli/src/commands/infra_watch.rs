@@ -240,13 +240,13 @@ impl Watch {
             return;
         }
         let Ok(r) = eng::running(p, &self.env).await else { return };
-        match super::infra_seed::load(p, &self.env, r.record.endpoint(), &r.record.region, &r.deployer, &super::infra_seed::Scope::Changed).await {
+        match super::infra_seed::load(p, &self.env, None, r.record.endpoint(), &r.record.region, &r.deployer, &super::infra_seed::Scope::Changed).await {
             Ok(Some((report, text))) => {
                 if report["loaded"].as_array().is_some_and(|l| !l.is_empty()) {
                     if let Some(line) = text.lines().next() {
                         println!("[{}] {line}", clock());
                     }
-                    if let Err(f) = super::infra_seed::refresh_secret_versions(p, &self.env, r.record.endpoint(), &r.record.region, &r.deployer).await {
+                    if let Err(f) = super::infra_seed::refresh_secret_versions(p, &self.env, None, r.record.endpoint(), &r.record.region, &r.deployer).await {
                         self.fail(&f);
                     }
                 }

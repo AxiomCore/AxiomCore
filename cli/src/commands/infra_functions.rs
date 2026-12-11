@@ -34,7 +34,7 @@ use infra_model::enums::{ProviderKind, ResourceKind};
 use infra_model::value::TypedValue;
 use infra_sandbox::engine::ProviderKind as SbProvider;
 use infra_sandbox::fidelity::{ProbeOutcome, ResourceInput};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -149,7 +149,7 @@ pub(super) fn lambda_architecture(target: &str) -> &'static str {
 pub(super) fn realised(target: &Target, plan: &infra_model::plan::Plan, workload: &str) -> bool {
     let Some(w) = plan.workloads.iter().find(|w| w.id == workload) else { return false };
     let Some((provider, _)) = infra_engine::derived::workload_log_provider(plan, w) else { return false };
-    target.providers.get(provider).is_some_and(|b| b.driver.kinds().contains(&ResourceKind::Workload))
+    target.providers.get(provider).is_some_and(|b| b.driver.serves_functions())
 }
 
 /// Fidelity inputs for the function workloads the sandbox substitutes
@@ -187,19 +187,38 @@ pub(super) fn classes(inputs: &[ResourceInput]) -> Vec<(String, &'static str, Op
 }
 
 /// An AWS binding's driver with function rows switched on or off, which
-/// uploads a function's package right before its reconcile (DC12-11).
+/// routes `runtime: function` workloads to AWS Lambda (uploading the function
+/// package zip right before reconcile, DC12-11) while keeping container
+/// workloads on `inner` (`Routed` → `LocalDriver`, IF10).
 pub(super) struct FunctionHost {
     inner: Arc<dyn Driver>,
     aws: Arc<infra_aws::AwsDriver>,
     kinds: Vec<ResourceKind>,
+    functions: bool,
+    function_ids: BTreeSet<String>,
 }
 
 impl FunctionHost {
-    /// `inner` (the routed AWS driver), serving `workload` only when the
-    /// emulator runs Lambda (`functions`).
-    pub(super) fn new(inner: Arc<dyn Driver>, aws: Arc<infra_aws::AwsDriver>, functions: bool) -> Self {
-        let kinds = inner.kinds().iter().copied().filter(|k| functions || *k != ResourceKind::Workload).collect();
-        Self { inner, aws, kinds }
+    /// `inner` (the routed AWS driver), keeping `inner.kinds()` intact so
+    /// container workloads remain served while `serves_functions()` gates
+    /// function rows on whether the emulator runs Lambda (`functions`).
+    pub(super) fn new(inner: Arc<dyn Driver>, aws: Arc<infra_aws::AwsDriver>, functions: bool, function_ids: BTreeSet<String>) -> Self {
+        let kinds = inner.kinds().to_vec();
+        Self { inner, aws, kinds, functions, function_ids }
+    }
+
+    fn is_function_ctx(&self, ctx: &Ctx) -> bool {
+        self.functions && self.function_ids.contains(&ctx.ownership.logical_id)
+    }
+
+    fn is_function_props(&self, props: &Properties) -> bool {
+        self.functions && infra_model::catalog::function_row::is_function(props)
+    }
+
+    fn is_function_identity(&self, ctx: &Ctx, identity: &Identity) -> bool {
+        self.functions
+            && (self.function_ids.contains(&ctx.ownership.logical_id)
+                || identity.native_ids.get("arn").is_some_and(|a| a.contains(":function:")))
     }
 }
 
@@ -218,11 +237,45 @@ impl Driver for FunctionHost {
         self.inner.provider()
     }
 
+    fn rollout_ops(&self, ctx: &Ctx, identity: &Identity, desired: &Properties) -> Option<Box<dyn infra_model::rollout::RolloutOps>> {
+        if self.is_function_ctx(ctx) || self.is_function_props(desired) {
+            return None;
+        }
+        self.inner.rollout_ops(ctx, identity, desired)
+    }
+
     fn kinds(&self) -> &[ResourceKind] {
         &self.kinds
     }
 
+    fn serves_functions(&self) -> bool {
+        self.functions
+    }
+
+    fn serves_workload_identities(&self) -> bool {
+        self.inner.serves_workload_identities()
+    }
+
+    fn render_reachability(&self, kind: ResourceKind, old: &TypedValue, new: &TypedValue) -> DriverResult<Option<Vec<infra_model::change::Reachability>>> {
+        self.inner.render_reachability(kind, old, new)
+    }
+
+    fn foreign_identity(&self, ctx: &Ctx, kind: ResourceKind, physical_name: &str, declared: &Properties) -> Identity {
+        self.inner.foreign_identity(ctx, kind, physical_name, declared)
+    }
+
+    fn take_secret_output(&self, ownership: &infra_model::identity::Ownership) -> Option<infra_model::sink::SecretOutput> {
+        self.inner.take_secret_output(ownership)
+    }
+
+    fn secret_sink(&self) -> Option<&dyn infra_model::sink::SecretSink> {
+        self.inner.secret_sink()
+    }
+
     fn diff(&self, ctx: &Ctx, kind: ResourceKind, prior: &Properties, desired: &Properties) -> DriverResult<infra_model::driver::Diff> {
+        if kind == ResourceKind::Workload && (self.is_function_ctx(ctx) || self.is_function_props(desired) || self.is_function_props(prior)) {
+            return self.aws.diff(ctx, kind, prior, desired);
+        }
         self.inner.diff(ctx, kind, prior, desired)
     }
 
@@ -233,6 +286,9 @@ impl Driver for FunctionHost {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
+        if identity.kind == ResourceKind::Workload.as_str() && self.is_function_identity(ctx, identity) {
+            return self.aws.read(ctx, identity);
+        }
         self.inner.read(ctx, identity)
     }
 
@@ -248,9 +304,10 @@ impl Driver for FunctionHost {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
+        let is_fn = desired.kind == ResourceKind::Workload && (self.is_function_ctx(ctx) || self.is_function_props(&desired.properties));
         Box::pin(async move {
             let mut steps = Vec::new();
-            if desired.kind == ResourceKind::Workload {
+            if is_fn {
                 if let Some((bucket, sha)) = package_of(&desired.properties) {
                     if let Some(path) = packaged(&sha) {
                         let zip = tokio::fs::read(&path).await.map_err(|e| {
@@ -260,11 +317,12 @@ impl Driver for FunctionHost {
                         steps = upload;
                     }
                 }
+                let mut done = self.aws.reconcile(ctx, desired, observed).await?;
+                steps.append(&mut done.steps);
+                done.steps = steps;
+                return Ok(done);
             }
-            let mut done = self.inner.reconcile(ctx, desired, observed).await?;
-            steps.append(&mut done.steps);
-            done.steps = steps;
-            Ok(done)
+            self.inner.reconcile(ctx, desired, observed).await
         })
     }
 
@@ -275,6 +333,9 @@ impl Driver for FunctionHost {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
+        if identity.kind == ResourceKind::Workload.as_str() && self.is_function_identity(ctx, identity) {
+            return self.aws.delete(ctx, identity, removal);
+        }
         self.inner.delete(ctx, identity, removal)
     }
 
@@ -285,6 +346,21 @@ impl Driver for FunctionHost {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
+        if self.functions && scope.kind == Some(ResourceKind::Workload) && cursor.is_none() {
+            return Box::pin(async move {
+                let mut page = self.inner.list(ctx, scope, None).await?;
+                let aws_page = match self.aws.list(ctx, scope, None).await {
+                    Ok(p) => p,
+                    Err(e) if ctx.mode == infra_model::Mode::Emulated && e.category == ErrorCategory::Unsupported => {
+                        ListPage { items: Vec::new(), cursor: None }
+                    }
+                    Err(e) => return Err(e),
+                };
+                page.items.extend(aws_page.items);
+                page.cursor = aws_page.cursor;
+                Ok(page)
+            });
+        }
         self.inner.list(ctx, scope, cursor)
     }
 
@@ -301,6 +377,9 @@ impl Driver for FunctionHost {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
+        if identity.kind == ResourceKind::Workload.as_str() && self.is_function_identity(ctx, identity) {
+            return self.aws.probe(ctx, identity, attributes);
+        }
         self.inner.probe(ctx, identity, attributes)
     }
 }
@@ -341,5 +420,46 @@ mod tests {
             classes(&inputs),
             [("workload.api".to_owned(), "substituted", None), ("workload.web".to_owned(), "substituted", Some("unsupported"))]
         );
+    }
+
+    #[test]
+    fn function_host_preserves_workload_and_routes_containers_vs_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(super::super::infra_local::LocalDriver::new(dir.path()));
+        let creds = infra_signers::aws::AwsCredentials::from_static("test", "test").unwrap();
+        let aws = Arc::new(infra_aws::AwsDriver::new(infra_signers::aws::AwsIdentity::from_credentials(creds), infra_aws::AwsDriverConfig::default()));
+        let routed = Arc::new(super::super::infra_local::Routed::new(aws.clone(), local));
+        let fn_ids = BTreeSet::from(["workload.fn".to_owned()]);
+
+        let disabled = FunctionHost::new(routed.clone(), aws.clone(), false, fn_ids.clone());
+        assert!(disabled.kinds().contains(&ResourceKind::Workload), "container workloads stay in kinds()");
+        assert!(!disabled.serves_functions());
+        assert!(disabled.serves_workload_identities());
+
+        let enabled = FunctionHost::new(routed, aws, true, fn_ids);
+        assert!(enabled.kinds().contains(&ResourceKind::Workload));
+        assert!(enabled.serves_functions());
+        assert!(enabled.serves_workload_identities());
+
+        let make_ctx = |logical_id: &str| Ctx {
+            provider: ProviderKind::Aws,
+            mode: infra_model::Mode::Emulated,
+            account: "000000000000".into(),
+            region: "us-east-1".into(),
+            endpoint: Some("http://127.0.0.1:4566".into()),
+            ownership: infra_model::identity::Ownership {
+                project: "shop.infra".into(),
+                environment: "sandbox".into(),
+                logical_id: logical_id.into(),
+                instance_id: "ab12cd34".into(),
+            },
+            deadline_ms: 30_000,
+        };
+        let ctr_ctx = make_ctx("workload.api");
+        let fn_ctx = make_ctx("workload.fn");
+        let id = Identity::planned(ResourceKind::Workload, "shop-api-sandbox-ab12cd34");
+        assert!(enabled.rollout_ops(&ctr_ctx, &id, &Properties::new()).is_some(), "container workload gets rollout_ops");
+        assert!(enabled.rollout_ops(&fn_ctx, &id, &Properties::new()).is_none(), "function workload gets no container rollout_ops");
+        assert!(disabled.rollout_ops(&ctr_ctx, &id, &Properties::new()).is_some(), "container workload gets rollout_ops when functions disabled");
     }
 }

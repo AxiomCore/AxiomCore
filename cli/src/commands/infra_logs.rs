@@ -60,6 +60,9 @@ pub struct LogsArgs {
     /// Environment to read (default: the single emulated environment).
     #[arg(long = "env", value_name = "NAME")]
     pub env: Option<String>,
+    /// Instance name of a template environment (IF14).
+    #[arg(long = "instance", value_name = "NAME")]
+    pub instance: Option<String>,
     /// Workloads to show (`api` or `workload.api`); default: every workload.
     #[arg(value_name = "WORKLOAD")]
     pub workloads: Vec<String>,
@@ -358,9 +361,9 @@ fn fail_err(f: Fail) -> anyhow::Error {
 // ---------------------------------------------------------------------------
 // The command
 
-/// The `logGroup.*` rows of an environment: workload → (group, provider).
-fn log_rows(p: &Project, env: &str) -> Result<BTreeMap<String, (String, ProviderKind)>, Fail> {
-    let cx = infra_engine::EnvContext::new(p.plan(), env, None)?;
+/// The `logGroup.*` rows of an environment (or instance): workload → (group, provider).
+fn log_rows(p: &Project, env: &str, instance: Option<&str>) -> Result<BTreeMap<String, (String, ProviderKind)>, Fail> {
+    let cx = infra_engine::EnvContext::new(p.plan(), env, instance)?;
     use infra_engine::StateStore;
     let state = p.store()?.read(&cx.env_key)?;
     Ok(state
@@ -444,8 +447,8 @@ fn on_axiom_cloud(plan: &infra_model::plan::Plan, w: &infra_model::plan::PlanWor
 
 /// Readers for an emulated environment: the sandbox deployer key on Floci;
 /// the GCP emulator named by `AXIOM_INFRA_GCP_ENDPOINT`.
-async fn emulated_readers(p: &Project, env: &str, groups: Vec<(LogGroupRef, ProviderKind)>) -> Result<Vec<Reader>, Fail> {
-    let ownership = Ownership { project: p.plan().namespace.clone(), environment: env.into(), logical_id: "logs".into(), instance_id: "read".into() };
+async fn emulated_readers(p: &Project, env: &str, env_key: &str, groups: Vec<(LogGroupRef, ProviderKind)>) -> Result<Vec<Reader>, Fail> {
+    let ownership = Ownership { project: p.plan().namespace.clone(), environment: env_key.into(), logical_id: "logs".into(), instance_id: "read".into() };
     let (aws, other): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(_, k)| *k == ProviderKind::Aws);
     let mut readers = Vec::new();
     if !aws.is_empty() {
@@ -509,15 +512,16 @@ async fn execute(start: &Path, args: &LogsArgs, as_json: bool) -> Result<(), Fai
         // account guard, which this build does not have yet.
         return Err(Fail::new("AIN112", format!("`{env}` is a live environment; reading the logs of live environments is available in a later release")));
     }
+    let sel = p.select(&env, &eng::EngineOpts { instance: args.instance.clone(), ..Default::default() })?;
     let now = now_ms();
     let since = parse_when(&args.since, now)?;
     let until = args.until.as_deref().map(|u| parse_when(u, now)).transpose()?;
     if until.is_some_and(|u| u <= since) {
         return Err(Fail::new("AXINFRA_LOGS_ARGS", "--until is not after --since"));
     }
-    let rows = log_rows(&p, &env)?;
-    let groups = select_groups(&p.plan().namespace, &declared(p.plan()), &env, &rows, &args.workloads)?;
-    let readers = emulated_readers(&p, &env, groups).await?;
+    let rows = log_rows(&p, &env, sel.inst())?;
+    let groups = select_groups(&p.plan().namespace, &declared(p.plan()), &sel.key, &rows, &args.workloads)?;
+    let readers = emulated_readers(&p, &env, &sel.key, groups).await?;
     let filters = Filters { text: args.filter.clone(), event: args.event.clone(), severity: args.severity };
     if args.follow {
         let emit = |l: &LogLine| -> anyhow::Result<()> {
@@ -531,9 +535,13 @@ async fn execute(start: &Path, args: &LogsArgs, as_json: bool) -> Result<(), Fai
     }
     let lines = read_window(&readers, since, until, &filters, Some(args.limit as usize)).await?;
     let r = if as_json {
-        out_line(&json!({"environment": env, "since": rfc3339_ms(since), "until": until.map(rfc3339_ms), "lines": lines.iter().map(line_json).collect::<Vec<_>>()}).to_string())
+        let mut payload = json!({"environment": env, "since": rfc3339_ms(since), "until": until.map(rfc3339_ms), "lines": lines.iter().map(line_json).collect::<Vec<_>>()});
+        if let Some(inst) = sel.inst() {
+            payload["instance"] = json!(inst);
+        }
+        out_line(&payload.to_string())
     } else if lines.is_empty() {
-        eprintln!("No log lines for `{env}` since {}.", rfc3339_ms(since));
+        eprintln!("No log lines for `{}` since {}.", sel.key, rfc3339_ms(since));
         Ok(())
     } else {
         lines.iter().try_for_each(|l| out_line(&render(l)))
@@ -850,5 +858,68 @@ mod tests {
         );
         assert_eq!(forwarding_summary(&[s("api", "file", 0, true)]), "log forwarding: file only for api (0 dropped, 10 forwarded)");
         assert_eq!(forwarding_summary(&[s("api", "cloudwatchLogs", 0, false)]), "log forwarding: off (no backend running) (0 dropped, 10 forwarded)");
+    }
+
+    #[test]
+    fn logs_args_accepts_instance_and_reads_instance_state() {
+        use clap::Parser;
+        #[derive(Debug, Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            logs: LogsArgs,
+        }
+        let parsed = Wrap::try_parse_from(["logs", "--env", "preview", "--instance", "pr-1", "--since", "10m"]).unwrap();
+        assert_eq!(parsed.logs.env.as_deref(), Some("preview"));
+        assert_eq!(parsed.logs.instance.as_deref(), Some("pr-1"));
+        assert_eq!(parsed.logs.since, "10m");
+
+        // Instance state lookup reads `<env>~<instance>` and requires `--instance` for templates.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("main.acore"),
+            "project(id: \"t.infra\", version: \"1.0.0\")\nmodule t.infra\n\nprovider cloud(kind: ProviderKind.aws, default: true)\nbucket uploads(access: BucketAccess.private)\nenvironment preview(mode: EnvironmentMode.emulated, instances: template(maxAge: 7d, max: 5))\n",
+        )
+        .unwrap();
+        let p = Project::load(dir.path()).unwrap();
+        let err = log_rows(&p, "preview", None).unwrap_err();
+        assert_eq!(err.code, "AXINFRA_INSTANCE_REQUIRED", "{}", err.message);
+
+        // Write a minimal instance state with a logGroup row and verify `log_rows` finds it.
+        let cx = infra_engine::EnvContext::new(p.plan(), "preview", Some("pr-1")).unwrap();
+        let mut st = cx.fresh_state(infra_model::codec::Uuid::new_v4().unwrap(), Some(infra_model::codec::Timestamp::parse("2030-01-01T00:00:00Z").unwrap())).unwrap();
+        st.resources.push(infra_model::state::StateRow {
+            id: "logGroup.api".into(),
+            instance_id: "ab12cd34".into(),
+            kind: infra_model::ResourceKind::LogGroup,
+            provider: "provider.cloud".into(),
+            provider_kind: ProviderKind::Aws,
+            mode: Mode::Emulated,
+            status: infra_model::state::ResourceStatus::Ready,
+            physical_name: "ax-t-preview-pr-1-api".into(),
+            properties: Vec::new(),
+            attributes: Vec::new(),
+            sealed: None,
+            blocked_by: Vec::new(),
+            removal: infra_model::RemovalPolicy::Destroy,
+            serial: infra_model::codec::Dec(1),
+            ownership_tag: infra_model::identity::owner_hash("t.infra", &cx.env_key, "logGroup.api"),
+            native_ids: BTreeMap::new(),
+            replacement: None,
+            service_grants: Vec::new(),
+            members: Vec::new(),
+            writer: infra_model::state::RowWriter::Axiom,
+            adoption: None,
+        });
+        use infra_engine::StateStore;
+        let store = p.store().unwrap();
+        let mut lock = store.lock(&cx.env_key, "test").unwrap();
+        lock.commit(&mut st).unwrap();
+        drop(lock);
+
+        let rows = log_rows(&p, "preview", Some("pr-1")).unwrap();
+        assert_eq!(rows.get("api"), Some(&("ax-t-preview-pr-1-api".to_owned(), ProviderKind::Aws)));
+        let rows_pr2 = log_rows(&p, "preview", Some("pr-2")).unwrap();
+        assert!(rows_pr2.is_empty());
     }
 }

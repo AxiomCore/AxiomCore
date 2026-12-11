@@ -184,7 +184,7 @@ async fn adopt_terraform(start: &Path, args: &AdoptArgs, from: &str) -> Res {
     if instances.is_empty() {
         return Err(Fail::new("AIN486", format!("the project promotes no resource from Terraform root `{root}`; declare one with `from: Terraform.<type>.<name>` first")));
     }
-    let (target, _run) = eng::target(&p, &env).await?;
+    let bound = eng::engine_target(&p, &env).await?;
     let runner = super::infra_driven::capture_runner(&p, &env, penv.mode, args.tool.as_deref(), &root)?;
     let alias = from.trim_end_matches('/').replace('/', "_");
     let review_dir = p.root().join(".axiom/terraform/adopt").join(&alias);
@@ -203,8 +203,7 @@ async fn adopt_terraform(start: &Path, args: &AdoptArgs, from: &str) -> Res {
         expires_at: None,
         jitter_seed: infra_sandbox::util::unix_now(),
     };
-    let store = p.store()?;
-    let ran = adopter.run(req, &store, &target).await?;
+    let ran = adopter.run(req, bound.store.as_dyn(), &bound.target).await?;
     let record = update_record(&p, &root, &ran.report.outcomes)?;
     let outcomes: Vec<Value> = ran
         .report
@@ -317,7 +316,7 @@ pub(super) async fn adopt_resources(start: &Path, args: &ResourceAdoptArgs<'_>) 
     let bound = eng::engine_target(&p, &env).await?;
     let store = bound.store.as_dyn();
     let imports = p.imports(&env, None)?;
-    let inputs = p.link_inputs(&env).await?;
+    let inputs = p.link_inputs(&env, None).await?;
     let cx = EnvContext::new(p.plan(), &env, None)?;
     let state = p.state(&cx, store)?;
     for r in &requests {
@@ -465,5 +464,57 @@ mod tf_tests {
             assert!(f.message.contains("ownership: driven") && f.message.contains("ownership: reference"), "{}", f.message);
         }
         assert!(!dir.path().join(".axiom/terraform/adopt").exists());
+    }
+
+    /// IF16 C16-4 / C16-5 regression: `adopt --from-terraform` on a live
+    /// environment binds through `engine_target` (not emulated-only `target`,
+    /// which returned `AIN231`), so an unmapped `--address` reaches `AIN486`.
+    #[tokio::test]
+    async fn from_terraform_live_unknown_address_returns_ain486_not_ain231() {
+        use super::super::infra_state::fake::{self, Fake, ACCOUNT, BUCKET, CALLER};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tf")).unwrap();
+        std::fs::write(
+            dir.path().join("tf/main.tf"),
+            "terraform {\n  required_version = \">= 1.6.0\"\n  required_providers {\n    aws = {\n      source  = \"hashicorp/aws\"\n      version = \"6.75.0\"\n    }\n  }\n  backend \"local\" {}\n}\n\n\
+             provider \"aws\" {\n  region = \"eu-west-2\"\n}\n\nresource \"aws_s3_bucket\" \"a\" {\n  bucket = \"a\"\n}\n",
+        )
+        .unwrap();
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../axiom-infra/crates/infra-terraform/tests/fixtures/floci-aws/.terraform.lock.hcl");
+        std::fs::copy(lock, dir.path().join("tf/.terraform.lock.hcl")).unwrap();
+        std::fs::write(
+            dir.path().join("AxiomDeps.toml"),
+            format!(
+                "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[state]\ndefault = \"bucket\"\n\n[state.staging]\nstore = \"bucket\"\nprovider = \"cloud\"\nbucket = \"{BUCKET}\"\nkey = \"arn:aws:kms:eu-west-2:{ACCOUNT}:key/k\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.acore"),
+            format!(
+                "amends \"axiom-terraform:tf\"\nproject(id: \"fixture.adopt\", version: \"0.1.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\n\
+                 parameter account(type: String)\nterraform(evidence: TerraformEvidence.source)\nbucket a(from: Terraform.aws_s3_bucket.a)\n\
+                 environment staging(mode: EnvironmentMode.live) {{\n  parameter account(value: \"{ACCOUNT}\")\n  provider cloud(region: \"eu-west-2\", account: Parameters.account)\n}}\n"
+            ),
+        )
+        .unwrap();
+        let fake = Fake::start(ACCOUNT, CALLER, BUCKET);
+        fake::use_fake(&fake, home.path());
+        let fake_tofu = dir.path().join("tofu");
+        std::fs::write(&fake_tofu, "").unwrap();
+        let args = AdoptArgs {
+            from_terraform: Some("tf".into()),
+            resources: vec![],
+            allow_unowned: false,
+            out: None,
+            addresses: vec!["aws_s3_bucket.nothing".into()],
+            env: Some("staging".into()),
+            rollback: false,
+            release: vec![],
+            tool: Some(fake_tofu),
+        };
+        let f = adopt(dir.path(), &args).await.err().expect("unknown address refused");
+        assert_eq!(f.code, "AIN486", "{}", f.message);
     }
 }

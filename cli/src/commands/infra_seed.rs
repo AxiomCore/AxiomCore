@@ -187,12 +187,15 @@ fn inside(canonical_root: &Path, path: &Path, file: &str) -> Result<PathBuf, Fai
     Ok(real)
 }
 
-fn seeded_path(root: &Path, env: &str) -> PathBuf {
-    sbx::sandbox_paths(root, env).seeded()
+fn seeded_path(root: &Path, env: &str, instance: Option<&str>) -> PathBuf {
+    match instance {
+        None => sbx::sandbox_paths(root, env).seeded(),
+        Some(inst) => sbx::sandbox_paths(root, env).root.join(format!("seeded~{inst}.json")),
+    }
 }
 
-fn read_seeded(root: &Path, env: &str) -> Seeded {
-    let path = seeded_path(root, env);
+fn read_seeded(root: &Path, env: &str, instance: Option<&str>) -> Seeded {
+    let path = seeded_path(root, env, instance);
     match infra_sandbox::util::read_json::<Seeded>(&path) {
         Ok(s) if s.format == SEEDED_FORMAT => s,
         // Missing, unreadable or another format: nothing is known to be seeded.
@@ -200,13 +203,22 @@ fn read_seeded(root: &Path, env: &str) -> Seeded {
     }
 }
 
-fn write_seeded(root: &Path, env: &str, s: &Seeded) -> Result<(), Fail> {
-    infra_sandbox::util::write_json(&seeded_path(root, env), s, 0o600).map_err(Fail::from)
+fn write_seeded(root: &Path, env: &str, instance: Option<&str>, s: &Seeded) -> Result<(), Fail> {
+    infra_sandbox::util::write_json(&seeded_path(root, env, instance), s, 0o600).map_err(Fail::from)
 }
 
 /// Forget what was seeded (the sandbox data was wiped).
 pub(super) fn forget(root: &Path, env: &str) {
-    let _ = std::fs::remove_file(seeded_path(root, env));
+    let _ = std::fs::remove_file(seeded_path(root, env, None));
+    if let Ok(entries) = std::fs::read_dir(&sbx::sandbox_paths(root, env).root) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("seeded~") && s.ends_with(".json") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 /// The data-plane client of the AWS sandbox.
@@ -475,6 +487,7 @@ async fn load_one(
 pub(super) async fn load(
     p: &Project,
     env: &str,
+    instance: Option<&str>,
     endpoint: Endpoint,
     region: &str,
     deployer: &AccessKey,
@@ -486,9 +499,9 @@ pub(super) async fn load(
     if files.is_empty() {
         return Ok(None);
     }
-    let cx = EnvContext::new(plan, env, None)?;
+    let cx = EnvContext::new(plan, env, instance)?;
     let state: Option<State> = if root.join(".axiom/infrastructure/state").is_dir() { p.store()?.read(&cx.env_key)? } else { None };
-    let mut seeded = read_seeded(root, env);
+    let mut seeded = read_seeded(root, env, instance);
     // A resource without a row, or with another instance, is no longer seeded.
     let before = seeded.clone();
     seeded.resources.retain(|id, r| state.as_ref().and_then(|s| s.row(id)).is_some_and(|row| row.instance_id == r.instance_id));
@@ -550,7 +563,7 @@ pub(super) async fn load(
         }
     }
     if seeded != before {
-        write_seeded(root, env, &seeded)?;
+        write_seeded(root, env, instance, &seeded)?;
     }
     if !loaded.is_empty() {
         sbx::record(root, env, EventKind::Seed, format!("seeded {}", human.join(", ")), None);
@@ -578,19 +591,19 @@ pub(super) async fn load(
 /// (`DescribeSecret`, the `AWSCURRENT` stage) and write `outputs.json` with
 /// it, so the link step pins the seeded version instead of refusing with
 /// `AIN342`. Returns whether the file changed. Never reads a value.
-pub(super) async fn refresh_secret_versions(p: &Project, env: &str, endpoint: Endpoint, region: &str, deployer: &AccessKey) -> Result<bool, Fail> {
+pub(super) async fn refresh_secret_versions(p: &Project, env: &str, instance: Option<&str>, endpoint: Endpoint, region: &str, deployer: &AccessKey) -> Result<bool, Fail> {
     let root = p.root();
     if !root.join(".axiom/infrastructure/state").is_dir() {
         return Ok(false);
     }
-    let cx = EnvContext::new(p.plan(), env, None)?;
+    let cx = EnvContext::new(p.plan(), env, instance)?;
     let Some(state) = p.store()?.read(&cx.env_key)? else { return Ok(false) };
     let secrets: Vec<&StateRow> =
         state.resources.iter().filter(|r| r.kind == ResourceKind::Secret && r.provider_kind == ProviderKind::Aws).collect();
     if secrets.is_empty() {
         return Ok(false);
     }
-    let dir = super::infra_link::environment_dir(root, env, None);
+    let dir = super::infra_link::environment_dir(root, env, instance);
     let Some(mut outputs) = super::infra_link::read_outputs(&dir).map_err(|e| Fail::new("AXINFRA_CLI", e.to_string()))? else { return Ok(false) };
     let seeder = AwsSeeder::new(endpoint, region, deployer.clone());
     let mut changed = false;
@@ -795,16 +808,19 @@ mod tests {
     fn seeded_record_round_trips_and_forget_clears_it() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(sbx::sandbox_paths(dir.path(), "sandbox").root).unwrap();
-        assert_eq!(read_seeded(dir.path(), "sandbox"), Seeded::default());
+        assert_eq!(read_seeded(dir.path(), "sandbox", None), Seeded::default());
         let mut s = Seeded::default();
         s.resources.insert(
             "queue.orders".into(),
             SeededResource { instance_id: "i-1".into(), seed_sha256: "ab".into(), at: "t".into(), dedup: ["m1".to_owned()].into() },
         );
-        write_seeded(dir.path(), "sandbox", &s).unwrap();
-        assert_eq!(read_seeded(dir.path(), "sandbox"), s);
+        write_seeded(dir.path(), "sandbox", None, &s).unwrap();
+        assert_eq!(read_seeded(dir.path(), "sandbox", None), s);
+        write_seeded(dir.path(), "sandbox", Some("pr-1"), &s).unwrap();
+        assert_eq!(read_seeded(dir.path(), "sandbox", Some("pr-1")), s);
         forget(dir.path(), "sandbox");
-        assert_eq!(read_seeded(dir.path(), "sandbox"), Seeded::default());
+        assert_eq!(read_seeded(dir.path(), "sandbox", None), Seeded::default());
+        assert_eq!(read_seeded(dir.path(), "sandbox", Some("pr-1")), Seeded::default());
     }
 
     #[test]

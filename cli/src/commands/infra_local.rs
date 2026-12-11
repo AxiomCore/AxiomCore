@@ -823,6 +823,22 @@ impl Driver for Routed {
     fn secret_sink(&self) -> Option<&dyn infra_model::sink::SecretSink> {
         self.cloud.secret_sink()
     }
+
+    fn render_reachability(&self, kind: ResourceKind, old: &TypedValue, new: &TypedValue) -> DriverResult<Option<Vec<infra_model::change::Reachability>>> {
+        self.cloud.render_reachability(kind, old, new)
+    }
+
+    fn foreign_identity(&self, ctx: &Ctx, kind: ResourceKind, physical_name: &str, declared: &Properties) -> Identity {
+        self.pick_for(ctx, kind).foreign_identity(ctx, kind, physical_name, declared)
+    }
+
+    fn serves_workload_identities(&self) -> bool {
+        self.cloud.serves_workload_identities()
+    }
+
+    fn serves_functions(&self) -> bool {
+        self.cloud.serves_functions()
+    }
 }
 
 /// Does every resource of `provider` in `plan` run on the local engine (so
@@ -1564,5 +1580,10 @@ mod tests {
         let c = ctx("shop.infra", "sandbox", "bucket.b");
         assert_eq!(routed.read(&c, &Identity::planned(ResourceKind::Bucket, "b")).await.unwrap_err().provider_code, "CloudCalled");
         assert!(routed.kinds().contains(&ResourceKind::SqlDatabase));
+        // GCP-D37 / DC8-20: Routed serves user-pool `identity` via localIssuer
+        // without advertising derived workload identities or function workloads
+        // when the underlying cloud driver omits them.
+        assert!(!routed.serves_workload_identities());
+        assert!(!routed.serves_functions());
     }
 }

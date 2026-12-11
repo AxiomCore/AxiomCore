@@ -949,15 +949,18 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         .collect();
     record(p.root(), env, EventKind::Up, format!("sandbox up: {}", summary.join(", ")), None);
     // Seeds of resources that exist but were never seeded (IF5 DC5-16).
-    if let Some((endpoint, region, deployer)) = seed_target {
-        match super::infra_seed::load(p, env, endpoint.clone(), &region, &deployer, &super::infra_seed::Scope::New).await {
+    // Instance templates have no plain-environment state at `sandbox up`;
+    // each instance loads its seeds when applied (`apply --instance`).
+    let is_template = p.plan().environment(env).is_some_and(|e| e.instances.is_some());
+    if let Some((endpoint, region, deployer)) = seed_target.filter(|_| !is_template) {
+        match super::infra_seed::load(p, env, None, endpoint.clone(), &region, &deployer, &super::infra_seed::Scope::New).await {
             Ok(Some((seeds, text))) => {
                 j["seeds"] = seeds;
                 if !text.is_empty() {
                     human.push(text);
                 }
                 // The link step pins each secret's seeded version.
-                if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, endpoint, &region, &deployer).await {
+                if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, None, endpoint, &region, &deployer).await {
                     j["secretVersionsError"] = json!(f.message);
                 }
             }

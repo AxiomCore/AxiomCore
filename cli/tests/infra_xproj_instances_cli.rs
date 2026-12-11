@@ -123,3 +123,66 @@ fn consumer_instances_read_producer_instances_or_the_mapping() {
     ok(axiom(&service, &["infra", "--json", "destroy", "--env", "preview", "--instance", "pr-3"]), "consumer destroy pr-3");
     ok(axiom(&platform, &["infra", "--json", "destroy", "--env", "preview", "--instance", "pr-3"]), "producer destroy pr-3");
 }
+
+/// Cross-stage IF10+IF14 regression (`xstage`): a template environment with a
+/// declared workload links, applies, re-applies, drifts and plans per instance
+/// without writing `<env>/outputs.json` or tripping `AIN311`.
+#[test]
+fn template_instance_relink_apply_drift_isolated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let infra = tmp.path().join("infra");
+    let backend = tmp.path().join("backend");
+    std::fs::create_dir_all(&infra).unwrap();
+    std::fs::create_dir_all(&backend).unwrap();
+    std::fs::write(
+        infra.join("AxiomDeps.toml"),
+        "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[projects.backend]\npath = \"../backend\"\nkind = \"backend\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        infra.join("main.acore"),
+        "project(id: \"acme.infra\", version: \"1.0.0\")\n\
+         provider cloud(kind: ProviderKind.local, default: true)\n\
+         workload api(backend: \"backend\", runtime: WorkloadRuntime.container)\n\
+         environment preview(mode: EnvironmentMode.emulated, instances: template(maxAge: 7d, max: 5))\n\
+         output tag(value: \"ok\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        backend.join("AxiomDeps.toml"),
+        "type = \"backend\"\ntargets = [\"server\"]\n\n[packages.infra]\nartifact = \"../infra/.axiom/contracts/infra.axiom\"\nname = \"acme.infra\"\nkind = \"infrastructure\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        backend.join("main.acore"),
+        "project(id: \"acme.api\", version: \"1.0.0\")\n\
+         use infrastructure Infra from \"infra\"\n\
+         model Pong { ok: Bool }\n\
+         action ping(kind: ActionKind.query, output: Models.Pong) {\n  managed {\n    return {ok: true}\n  }\n}\n",
+    )
+    .unwrap();
+
+    ok(axiom(&infra, &["infra", "link", "--env", "preview", "--instance", "pr-1"]), "link pr-1");
+    ok(axiom(&infra, &["infra", "--json", "lock"]), "lock");
+    ok(axiom(&infra, &["infra", "--json", "plan", "--env", "preview", "--instance", "pr-1"]), "plan pr-1");
+    ok(axiom(&infra, &["infra", "--json", "apply", "--env", "preview", "--instance", "pr-1"]), "apply1 pr-1");
+    assert!(infra.join(".axiom/infrastructure/preview/pr-1/outputs.json").is_file());
+    assert!(!infra.join(".axiom/infrastructure/preview/outputs.json").exists(), "plain template outputs.json must never be written");
+
+    // Second apply + drift on pr-1 must not trip AIN311.
+    ok(axiom(&infra, &["infra", "--json", "apply", "--env", "preview", "--instance", "pr-1"]), "apply2 pr-1");
+    let d1 = json_of(&ok(axiom(&infra, &["infra", "--json", "drift", "--env", "preview", "--instance", "pr-1"]), "drift1 pr-1"));
+    assert_eq!(d1["entries"].as_array().map(Vec::len), Some(0), "{d1}");
+
+    // Second instance pr-2 alongside pr-1.
+    ok(axiom(&infra, &["infra", "link", "--env", "preview", "--instance", "pr-2"]), "link pr-2");
+    ok(axiom(&infra, &["infra", "--json", "apply", "--env", "preview", "--instance", "pr-2"]), "apply pr-2");
+    ok(axiom(&infra, &["infra", "--json", "destroy", "--env", "preview", "--instance", "pr-1", "--allow-destroy"]), "destroy pr-1");
+
+    // pr-2 plan after pr-1 destroy must stay clean (0 non-noop actions, no AIN311).
+    let p2 = json_of(&ok(axiom(&infra, &["infra", "--json", "plan", "--env", "preview", "--instance", "pr-2"]), "plan pr-2"));
+    let non_noop: Vec<&Value> = p2["actions"].as_array().unwrap().iter().filter(|a| a["action"] != "noop").collect();
+    assert!(non_noop.is_empty(), "pr-2 changed after pr-1 destroy: {p2}");
+
+    ok(axiom(&infra, &["infra", "--json", "destroy", "--env", "preview", "--instance", "pr-2", "--allow-destroy"]), "destroy pr-2");
+}

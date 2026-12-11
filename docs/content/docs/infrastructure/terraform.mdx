@@ -41,7 +41,7 @@ or outputs. Evidence makes more values known. See
 | Mode | What it means | Available |
 | --- | --- | --- |
 | Reference | Terraform owns every resource in the root. Axiom reads their values and can bind promoted resources read-only. | Experimental |
-| Driven | `ownership: TerraformOwnership.driven`. `axiom infra plan`, `apply` and `destroy` run the managed OpenTofu on the root as one unit of the plan. | Experimental, verified on emulators only. Not described on this page yet. |
+| Driven | `ownership: TerraformOwnership.driven`. `axiom infra plan`, `apply` and `destroy` run the managed OpenTofu on the root as one unit of the plan. | Experimental, verified on emulators only. See [Driven roots](/infrastructure/terraform-adoption#driven-roots). |
 
 ## Before you start
 
@@ -351,3 +351,6 @@ Every Terraform diagnostic is listed under
   Terraform bucket, secret or encryption key with `from:`.
 - [Use infrastructure in a backend](/infrastructure/backend-import): call a
   promoted resource from a backend.
+- [Adopt and convert Terraform](/infrastructure/terraform-adoption): draft an
+  Acore project from a root, move resources from Terraform to Axiom, run
+  driven roots and export Terraform files.

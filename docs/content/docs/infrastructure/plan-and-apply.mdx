@@ -224,7 +224,8 @@ Create, update and delete resources so the environment matches the project.
 | `--allow-exposure` | Allow changes that widen public exposure. |
 | `--allow-authority-increase` | Allow a workload's authority to widen. |
 | `--strict-flags` | Require each flagged risk's `--allow-*` switch even though emulated environments approve it automatically. |
-| `--wait` | Keep polling rows that are waiting, such as a certificate awaiting DNS validation, until they finish or the provider's limit passes, then apply the rows blocked on them. See [Waiting for validation](/infrastructure/ingress-and-domains#waiting-for-validation). |
+| `--wait` | Keep polling rows that are waiting, such as a certificate awaiting DNS validation, until they finish or the provider's limit passes, then apply the rows blocked on them. See [Waiting for validation](/infrastructure/ingress-and-domains#waiting-for-validation) and [Resources awaiting validation](/infrastructure/saas-and-native#resources-awaiting-validation). |
+| `--wait-minutes <MINUTES>` | How long `--wait` waits for a native resource awaiting validation, such as a Vercel domain. Default: 1440 (one day). |
 
 In a protected live environment, `apply` needs `--plan` with an approved
 change set, and the `--allow-*` switches are ignored with a warning. See

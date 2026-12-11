@@ -71,17 +71,11 @@ fn refuse_instance(args: &CloudArgs) -> Result<(), Fail> {
 /// HS-15: an `axiomCloud` contract never gets an emulator. All-`axiomCloud` would route to a
 /// `preview` environment instance (not available yet); a mixed contract is refused outright.
 pub(super) fn refuse_axiom_cloud(plan: &infra_model::plan::Plan, env: &str) -> Result<(), Fail> {
-    let used: Vec<ProviderKind> = plan
-        .providers
-        .iter()
-        .filter(|prov| plan.resources.iter().any(|r| r.provider == prov.id))
-        .map(|prov| prov.kind)
-        .collect();
-    let axiom = used.iter().filter(|k| **k == ProviderKind::AxiomCloud).count();
+    let axiom = plan.providers.iter().filter(|prov| prov.kind == ProviderKind::AxiomCloud).count();
     if axiom == 0 {
         return Ok(());
     }
-    let message = if axiom == used.len() {
+    let message = if axiom == plan.providers.len() {
         format!("`{env}` uses Axiom Cloud resources only; they are never emulated. A hosted preview of Axiom Cloud resources is not available in this version")
     } else {
         format!(

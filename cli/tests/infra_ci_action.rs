@@ -184,9 +184,9 @@ fn action_structure_snapshot() {
 fn examples_follow_the_contract() {
     let dir = action_dir().join("examples");
     let readme = std::fs::read_to_string(action_dir().join("README.md")).expect("README.md");
-    assert!(readme.contains("id-token: write") && readme.contains("pull-requests: write"), "README names the permissions");
+    assert!(readme.contains("id-token: write") && readme.contains("pull-requests: write") && readme.contains("issues: write"), "README names the permissions");
     for (file, events, perms) in [
-        ("preview.yml", vec!["pull_request"], vec![("contents", "read"), ("id-token", "write"), ("pull-requests", "write")]),
+        ("preview.yml", vec!["pull_request"], vec![("contents", "read"), ("id-token", "write"), ("issues", "write"), ("pull-requests", "write")]),
         ("sweep.yml", vec!["schedule"], vec![("contents", "read"), ("id-token", "write")]),
     ] {
         let (text, doc) = load(&dir.join(file));

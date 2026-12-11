@@ -649,3 +649,23 @@ fn link_headers() {
     assert_eq!(next_link(l).as_deref(), Some("https://api.github.com/repositories/1/issues/7/comments?page=2"));
     assert_eq!(next_link(r#"<x>; rel="prev""#), None);
 }
+
+/// VERIFY14: both GitHub token variables are withheld from the engine.
+#[test]
+fn ci_run_withholds_both_github_token_variables() {
+    assert!(ENGINE_HIDDEN.contains(&"GITHUB_TOKEN") && ENGINE_HIDDEN.contains(&"GH_TOKEN"), "{ENGINE_HIDDEN:?}");
+}
+
+/// VERIFY14: the comment marks Axiom Cloud prices "not final", like the CLI table.
+#[test]
+fn comment_marks_axiom_cloud_prices_not_final() {
+    let mut cost = serde_json::to_value(sample_cost()).unwrap();
+    let mut lines = cost["resources"].as_array().cloned().unwrap_or_default();
+    lines.push(json!({"resource": "sqlDatabase.main", "provider": "axiomCloud", "status": "priced", "before": "0.000000", "after": "0.000000", "delta": "0.000000", "components": [], "excluded": []}));
+    lines.sort_by(|a, b| a["resource"].as_str().cmp(&b["resource"].as_str()));
+    cost["resources"] = json!(lines);
+    let cost: CostReport = serde_json::from_value(cost).unwrap();
+    let body = render(&View { cost: Some(cost), ..sample_view() }).body;
+    assert!(body.contains("Not final: `sqlDatabase.main`") && body.contains("Axiom Cloud prices are not final"), "{body}");
+    assert!(!render(&sample_view()).body.contains("Not final"), "no Axiom Cloud line, no note");
+}

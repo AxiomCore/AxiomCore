@@ -62,6 +62,11 @@ pub const GITHUB_FAILED: &str = "AXINFRA_CI_GITHUB";
 pub const COMMENT_MISMATCH: &str = "AXINFRA_CI_COMMENT_MISMATCH";
 /// The comment token; only `ci comment` reads it.
 pub const TOKEN_VAR: &str = "GITHUB_TOKEN";
+/// The `gh` CLI's token variable: also a GitHub credential, so it is
+/// withheld from the engine as well (VERIFY14).
+pub const GH_TOKEN_VAR: &str = "GH_TOKEN";
+/// GitHub credentials `ci run` withholds from the engine (DC14-17).
+pub const ENGINE_HIDDEN: &[&str] = &[TOKEN_VAR, GH_TOKEN_VAR];
 /// GitHub Actions' OIDC request variables.
 pub const OIDC_VARS: [&str; 2] = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
 /// A file to which `ci run` writes the names (never values) of the
@@ -374,8 +379,8 @@ fn uses_cloudflare(plan: &infra_model::plan::Plan) -> bool {
 }
 
 async fn ci_run(start: &Path, a: &RunArgs) -> Res {
-    // DC14-17: the comment token never reaches the engine.
-    eng::hide_from_engine(&[TOKEN_VAR]);
+    // DC14-17: the comment token (and the `gh` CLI's) never reaches the engine.
+    eng::hide_from_engine(ENGINE_HIDDEN);
     let path = a.event.as_deref().ok_or_else(|| Fail::new(EVENT_INVALID, "no event: pass --event or set GITHUB_EVENT_PATH"))?;
     let name = a.event_name.as_deref().ok_or_else(|| Fail::new(EVENT_INVALID, "no event name: pass --event-name or set GITHUB_EVENT_NAME"))?;
     let bytes = std::fs::read(path).map_err(|e| Fail::new(EVENT_INVALID, format!("read {}: {e}", path.display())))?;
@@ -1003,6 +1008,11 @@ fn render_with(v: &View, l: &Limits) -> (String, Omitted) {
         let excluded: BTreeSet<&str> = r.resources.iter().flat_map(|x| x.excluded.iter().map(String::as_str)).collect();
         if !excluded.is_empty() {
             s.push_str(&format!("\nExcludes usage-based charges: {}.\n", excluded.into_iter().map(cell).collect::<Vec<_>>().join(", ")));
+        }
+        // VERIFY14: Axiom Cloud prices are not final, as the CLI table, JSON and docs say.
+        let pending = eng::not_final(r);
+        if !pending.is_empty() {
+            s.push_str(&format!("\nNot final: {} ({}).\n", pending.into_iter().map(code).collect::<Vec<_>>().join(", "), eng::NOT_FINAL_NOTE));
         }
         s.push('\n');
     }

@@ -2174,7 +2174,7 @@ pub(super) async fn cmd_apply_with(
         // INT10: a version added to an emulated GCP secret since the last
         // apply reaches this apply's launch values (outputs pin it; written
         // again after the apply, which rewrites outputs from state).
-        super::infra_seed::refresh_gcp_secret_versions(p, env).await?;
+        super::infra_seed::refresh_gcp_secret_versions(p, env, sel.inst()).await?;
     }
     // LINK-RELINK: the outputs this apply started from; a post-apply link
     // runs when they moved.
@@ -2300,7 +2300,7 @@ pub(super) async fn cmd_apply_with(
     req.progress = super::infra_rollback::stderr_progress();
     let relinks = !destroy && relinks(p, env);
     if relinks {
-        req.relink = Some(relink_hook(p, env, run.as_ref()));
+        req.relink = Some(relink_hook(p, env, sel.inst(), run.as_ref()));
     }
     if live.is_some() {
         base["live"] = live_json(&bound);
@@ -2485,7 +2485,7 @@ pub(super) async fn cmd_apply_with(
     // INT10: an emulated GCP environment pins its secrets' latest versions
     // (no seeds there; AIN342 asks for a version, then apply and link).
     if !destroy {
-        if let Err(f) = super::infra_seed::refresh_gcp_secret_versions(p, env).await {
+        if let Err(f) = super::infra_seed::refresh_gcp_secret_versions(p, env, sel.inst()).await {
             base["secretVersionsError"] = json!(f.message);
         }
     }
@@ -3104,24 +3104,27 @@ fn relinks(p: &Project, env: &str) -> bool {
 /// every workload with it ([`infra_link::relink_environment`]) and hand the
 /// launch values to the rollout. Runs on a blocking thread (the link builds
 /// the backends).
-fn relink_hook(p: &Project, env: &str, run: Option<&Running>) -> infra_engine::apply::RelinkHook {
+fn relink_hook(p: &Project, env: &str, instance: Option<&str>, run: Option<&Running>) -> infra_engine::apply::RelinkHook {
     let root = p.infra().root.clone();
     let env = env.to_owned();
+    let instance = instance.map(str::to_owned);
     let aws = run.map(|r| (r.record.endpoint(), r.record.region.clone(), r.deployer.clone()));
     let handle = tokio::runtime::Handle::current();
     std::sync::Arc::new(move |outputs: Outputs| -> infra_engine::apply::RelinkFuture {
-        let (root, env, aws, handle) = (root.clone(), env.clone(), aws.clone(), handle.clone());
+        let (root, env, instance, aws, handle) = (root.clone(), env.clone(), instance.clone(), aws.clone(), handle.clone());
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 handle.block_on(async move {
-                    let dir = infra_link::environment_dir(&root, &env, None);
+                    let dir = infra_link::environment_dir(&root, &env, instance.as_deref());
                     let bytes = Document::to_canonical_bytes(&outputs).map_err(|e| format!("outputs: {e}"))?;
                     write_private(&dir.join("outputs.json"), &bytes).map_err(|f| f.message)?;
                     let p = Project::load(&root).map_err(|f| f.message)?;
-                    if let Some((endpoint, region, deployer)) = &aws {
-                        super::infra_seed::refresh_secret_versions(&p, &env, endpoint.clone(), region, deployer).await.map_err(|f| f.message)?;
+                    if instance.is_none() {
+                        if let Some((endpoint, region, deployer)) = &aws {
+                            super::infra_seed::refresh_secret_versions(&p, &env, endpoint.clone(), region, deployer).await.map_err(|f| f.message)?;
+                        }
                     }
-                    super::infra_seed::refresh_gcp_secret_versions(&p, &env).await.map_err(|f| f.message)?;
+                    super::infra_seed::refresh_gcp_secret_versions(&p, &env, instance.as_deref()).await.map_err(|f| f.message)?;
                     let outputs = infra_link::read_outputs(&dir).map_err(|e| format!("{e:#}"))?.ok_or("outputs.json is missing")?;
                     let done = infra_link::relink_environment(&root, &env, &outputs).await.map_err(|e| format!("{e:#}"))?;
                     if !done.refused.is_empty() {

@@ -636,25 +636,29 @@ pub(super) async fn refresh_secret_versions(p: &Project, env: &str, endpoint: En
 /// only (`versions/latest`, never `:access`), from the loopback emulator
 /// named by `AXIOM_INFRA_GCP_ENDPOINT`. `Ok(false)` when there is nothing to
 /// do (not emulated, no emulator, no GCP secret, no outputs).
-pub(super) async fn refresh_gcp_secret_versions(p: &Project, env: &str) -> Result<bool, Fail> {
-    let emulated = p.plan().environments.iter().any(|e| e.name == env && e.mode == infra_model::enums::Mode::Emulated);
+pub(super) async fn refresh_gcp_secret_versions(p: &Project, env: &str, instance: Option<&str>) -> Result<bool, Fail> {
     let Some(endpoint) = std::env::var(super::infra_engine::GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()) else { return Ok(false) };
+    refresh_gcp_secret_versions_at(p, env, instance, &endpoint).await
+}
+
+async fn refresh_gcp_secret_versions_at(p: &Project, env: &str, instance: Option<&str>, endpoint: &str) -> Result<bool, Fail> {
+    let emulated = p.plan().environments.iter().any(|e| e.name == env && e.mode == infra_model::enums::Mode::Emulated);
     let root = p.root();
     if !emulated || !root.join(".axiom/infrastructure/state").is_dir() {
         return Ok(false);
     }
-    let url = reqwest::Url::parse(&endpoint).map_err(|e| Fail::new("AXINFRA_CLI", format!("{}: {e}", super::infra_engine::GCP_ENDPOINT_ENV)))?;
+    let url = reqwest::Url::parse(endpoint).map_err(|e| Fail::new("AXINFRA_CLI", format!("{}: {e}", super::infra_engine::GCP_ENDPOINT_ENV)))?;
     if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1")) {
         return Ok(false);
     }
-    let cx = EnvContext::new(p.plan(), env, None)?;
+    let cx = EnvContext::new(p.plan(), env, instance)?;
     let Some(state) = p.store()?.read(&cx.env_key)? else { return Ok(false) };
     let secrets: Vec<&StateRow> =
         state.resources.iter().filter(|r| r.kind == ResourceKind::Secret && r.provider_kind == ProviderKind::Gcp).collect();
     if secrets.is_empty() {
         return Ok(false);
     }
-    let dir = super::infra_link::environment_dir(root, env, None);
+    let dir = super::infra_link::environment_dir(root, env, instance);
     let Some(mut outputs) = super::infra_link::read_outputs(&dir).map_err(|e| Fail::new("AXINFRA_CLI", e.to_string()))? else { return Ok(false) };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -814,5 +818,17 @@ mod tests {
         assert_eq!(wire_body("{\"a\":\"x\u{FFFF}\"}"), "{\"a\":\"x\\uffff\"}");
         let words = Loaded { sent: 1, skipped: 2, ..Default::default() }.words(ResourceKind::Queue);
         assert_eq!(words, "1 message, 2 already sent");
+    }
+
+    #[tokio::test]
+    async fn refresh_gcp_secret_versions_uses_template_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "project(id: \"t.infra\", version: \"1.0.0\")\nmodule t.infra\n\nprovider gcp(kind: ProviderKind.gcp, default: true)\nbucket uploads(access: BucketAccess.private)\nenvironment preview(mode: EnvironmentMode.emulated, instances: template(maxAge: 7d, max: 5))\n";
+        project(dir.path(), src);
+        std::fs::create_dir_all(dir.path().join(".axiom/infrastructure/state")).unwrap();
+        let p = load_project(dir.path());
+        assert_eq!(refresh_gcp_secret_versions_at(&p, "preview", Some("pr-1"), "http://127.0.0.1:4588").await.unwrap(), false);
+        let err = refresh_gcp_secret_versions_at(&p, "preview", None, "http://127.0.0.1:4588").await.unwrap_err();
+        assert_eq!(err.code, "AXINFRA_INSTANCE_REQUIRED");
     }
 }

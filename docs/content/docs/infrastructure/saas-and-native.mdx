@@ -282,7 +282,7 @@ Afterwards:
 `apply --wait` keeps checking, starting every 5 seconds and slowing to
 30 seconds, until each one is validated, then applies the waiting resources
 in the same run. `--wait-minutes <MINUTES>` sets how long it waits (default:
-the provider's limit — 72 hours on AWS, 24 hours elsewhere).
+the provider's limit, 72 hours on AWS and 24 hours elsewhere).
 A resource still unvalidated then stays `awaitingValidation`, and the apply
 still succeeds. Each waiting resource in a chain can use the whole wait, and
 the apply holds the sandbox lock while it waits.

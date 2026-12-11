@@ -1,0 +1,8 @@
+{
+  "environments": [],
+  "format": "axiom-infrastructure-contract/v1",
+  "namespace": "diffcheck.infra",
+  "outputs": [],
+  "profile": "acore-infrastructure/v1",
+  "resources": []
+}

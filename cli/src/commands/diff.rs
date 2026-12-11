@@ -8,6 +8,10 @@ pub async fn handle_diff(
     format: String,
     variant: Option<String>,
 ) -> Result<()> {
+    // Infrastructure documents (plan, contract, change set, …) by `format`.
+    if super::diff_infra::handle(&file1, file2.as_deref(), &format)? {
+        return Ok(());
+    }
     let variant_name = variant.as_deref().unwrap_or("default");
     // 1. Resolve Old vs New state files
     let (old_file, new_file) = match file2 {

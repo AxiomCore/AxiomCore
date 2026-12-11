@@ -77,6 +77,40 @@ checksums.
 | [Cloudflare infrastructure provider](/infrastructure/cloudflare) (R2, Queues, Workers KV, D1, Worker workloads, DNS records and routes) | Experimental | Not yet released in any Axiom CLI. Verified on emulators and local Workers only; **not run against a Cloudflare account**. Emulated environments run as local Workers with `axiom run`; a live environment is planned from state but not applied, and hosted Cloudflare is pending |
 | [Importing Terraform](/infrastructure/terraform) (`amends "axiom-terraform:<dir>"`, `use terraform`) | Experimental | Not yet released in any Axiom CLI. Reads Terraform and OpenTofu roots from source, captures sanitised plan, state or outputs evidence (`axiom infra import`), and promotes buckets, secrets and encryption keys read-only with `from:`. Axiom never applies a Terraform plan or writes a Terraform-owned resource. Driven mode is Coming soon. |
 
+## Infrastructure sandbox coverage
+
+How each infrastructure resource kind behaved in the local sandbox, per
+provider, in the emulator conformance runs. A case counts as **Same** when the
+emulator behaved as the cloud is expected to. See
+[Sandbox fidelity](/infrastructure/fidelity) for every case.
+
+{/* BEGIN GENERATED infra-matrix */}
+
+| Provider | Resource kind | Target | Cases | Same | Differs | Fails | Not run | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AWS | `bucket` | Local sandbox, AWS emulator 2.6.0 | 70 | 58 | 0 | 2 | 10 | Experimental |
+| AWS | `cache` | Local sandbox, AWS emulator 2.6.0 | 26 | 0 | 0 | 0 | 26 | Experimental |
+| AWS | `collection` | Local sandbox, AWS emulator 2.6.0 | 42 | 37 | 1 | 0 | 4 | Experimental |
+| AWS | `encryptionKey` | Local sandbox, AWS emulator 2.6.0 | 18 | 15 | 0 | 1 | 2 | Experimental |
+| AWS | `parameter` | Local sandbox, AWS emulator 2.6.0 | 16 | 0 | 0 | 0 | 16 | Experimental |
+| AWS | `queue` | Local sandbox, AWS emulator 2.6.0 | 52 | 39 | 1 | 0 | 12 | Experimental |
+| AWS | `secret` | Local sandbox, AWS emulator 2.6.0 | 19 | 17 | 0 | 0 | 2 | Experimental |
+| AWS | `subscription` | Local sandbox, AWS emulator 2.6.0 | 16 | 14 | 0 | 0 | 2 | Experimental |
+| AWS | `topic` | Local sandbox, AWS emulator 2.6.0 | 29 | 22 | 1 | 0 | 6 | Experimental |
+| Google Cloud | `bucket` | Local sandbox, GCP emulator 0.14.0 | 55 | 7 | 0 | 1 | 47 | Experimental |
+| Google Cloud | `cache` | Local sandbox, GCP emulator 0.14.0 | 26 | 0 | 0 | 0 | 26 | Experimental |
+| Google Cloud | `collection` | Local sandbox, GCP emulator 0.14.0 | 32 | 0 | 0 | 0 | 32 | Experimental |
+| Google Cloud | `encryptionKey` | Local sandbox, GCP emulator 0.14.0 | 16 | 0 | 0 | 0 | 16 | Experimental |
+| Google Cloud | `parameter` | Local sandbox, GCP emulator 0.14.0 | 16 | 0 | 0 | 0 | 16 | Experimental |
+| Google Cloud | `queue` | Local sandbox, GCP emulator 0.14.0 | 39 | 6 | 0 | 0 | 33 | Experimental |
+| Google Cloud | `secret` | Local sandbox, GCP emulator 0.14.0 | 16 | 0 | 0 | 0 | 16 | Experimental |
+| Google Cloud | `subscription` | Local sandbox, GCP emulator 0.14.0 | 16 | 0 | 0 | 0 | 16 | Experimental |
+| Google Cloud | `topic` | Local sandbox, GCP emulator 0.14.0 | 27 | 1 | 0 | 0 | 26 | Experimental |
+
+Emulator runs: AWS emulator 2026-12-08, GCP emulator 2026-12-08. No run against a real cloud account has been published, so every row is Experimental.
+
+{/* END GENERATED infra-matrix */}
+
 ## Backend and schema inputs
 
 | Path | Status | Main boundary |

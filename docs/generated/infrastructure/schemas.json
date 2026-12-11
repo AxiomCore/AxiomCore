@@ -1,0 +1,336 @@
+{
+  "format": "axiom-docs-infra-schemas/v1",
+  "schemas": [
+    {
+      "file": "axiom-infrastructure-contract-v1.schema.json",
+      "id": "https://axiom.dev/schemas/axiom-infrastructure-contract-v1.schema.json",
+      "title": "Axiom infrastructure contract IR v1",
+      "format": "axiom-infrastructure-contract/v1",
+      "fields": [
+        {
+          "name": "format",
+          "type": "`\"axiom-infrastructure-contract/v1\"`",
+          "required": true
+        },
+        {
+          "name": "profile",
+          "type": "`\"acore-infrastructure/v1\"`",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "environments",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "resources",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "outputs",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "imports",
+          "type": "array of object",
+          "required": false
+        },
+        {
+          "name": "kinds",
+          "type": "array of object",
+          "required": false
+        }
+      ],
+      "definitions": [
+        "kindArgument",
+        "kindValue",
+        "property",
+        "typedValue"
+      ]
+    },
+    {
+      "file": "axiom-infrastructure-link-v1.schema.json",
+      "id": "https://axiom.dev/schemas/axiom-infrastructure-link-v1.schema.json",
+      "title": "Axiom infrastructure link record v1",
+      "format": "axiom-infrastructure-link/v1",
+      "fields": [
+        {
+          "name": "format",
+          "type": "`\"axiom-infrastructure-link/v1\"`",
+          "required": true
+        },
+        {
+          "name": "environment",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "instance",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "target",
+          "type": "`\"development\"`, `\"localPostgres\"`, `\"hosted\"`",
+          "required": true
+        },
+        {
+          "name": "workload",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "backend",
+          "type": "object",
+          "required": true
+        },
+        {
+          "name": "infrastructure",
+          "type": "object",
+          "required": true
+        },
+        {
+          "name": "outputsSha256",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "bindings",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "configuration",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "secrets",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "authorityRequest",
+          "type": "object",
+          "required": true
+        },
+        {
+          "name": "cloudGrants",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "derived",
+          "type": "object",
+          "required": false
+        },
+        {
+          "name": "approval",
+          "type": "object",
+          "required": false
+        },
+        {
+          "name": "generated",
+          "type": "object",
+          "required": true
+        }
+      ],
+      "definitions": [
+        "grant"
+      ]
+    },
+    {
+      "file": "axiom-infrastructure-outputs-v1.schema.json",
+      "id": "https://axiom.dev/schemas/axiom-infrastructure-outputs-v1.schema.json",
+      "title": "Axiom infrastructure outputs v1",
+      "format": "axiom-infrastructure-outputs/v1",
+      "fields": [
+        {
+          "name": "format",
+          "type": "`\"axiom-infrastructure-outputs/v1\"`",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "environment",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "instance",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "type": "`\"live\"`, `\"emulated\"`",
+          "required": true
+        },
+        {
+          "name": "planSha256",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "state",
+          "type": "object",
+          "required": true
+        },
+        {
+          "name": "outputs",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "attributes",
+          "type": "array of object",
+          "required": true
+        }
+      ],
+      "definitions": [
+        "scalarValue"
+      ]
+    },
+    {
+      "file": "axiom-infrastructure-plan-v1.schema.json",
+      "id": "https://axiom.dev/schemas/axiom-infrastructure-plan-v1.schema.json",
+      "title": "Axiom infrastructure plan v1",
+      "format": "axiom-infrastructure-plan/v1",
+      "fields": [
+        {
+          "name": "format",
+          "type": "`\"axiom-infrastructure-plan/v1\"`",
+          "required": true
+        },
+        {
+          "name": "profile",
+          "type": "`\"acore-infrastructure/v1\"`",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "contractSha256",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "sourceSha256",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "catalogSha256",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "compilerIdentity",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "providers",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "parameters",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "environments",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "resources",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "notifications",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "workloads",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "outputs",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "terraform",
+          "type": "array of object",
+          "required": true
+        }
+      ],
+      "definitions": [
+        "property",
+        "typedValue"
+      ]
+    },
+    {
+      "file": "axiom-infrastructure-projects-lock-v1.schema.json",
+      "id": "https://axiom.dev/schemas/axiom-infrastructure-projects-lock-v1.schema.json",
+      "title": "Axiom infrastructure projects lock v1",
+      "format": "axiom-infrastructure-projects-lock/v1",
+      "fields": [
+        {
+          "name": "format",
+          "type": "`\"axiom-infrastructure-projects-lock/v1\"`",
+          "required": true
+        },
+        {
+          "name": "projects",
+          "type": "array of one of several shapes",
+          "required": true
+        }
+      ],
+      "definitions": [
+        "alias",
+        "artifact"
+      ]
+    }
+  ],
+  "seed": {
+    "format": "axiom-infrastructure-seed/v1",
+    "kinds": [
+      {
+        "kind": "bucket",
+        "operations": "`put {key, text or base64 or file, contentType?}`"
+      },
+      {
+        "kind": "collection",
+        "operations": "`put {item}` (the item carries the key fields)"
+      },
+      {
+        "kind": "queue",
+        "operations": "`send {body, attributes?, dedup}`"
+      },
+      {
+        "kind": "secret",
+        "operations": "`value {text or file}`"
+      }
+    ]
+  }
+}

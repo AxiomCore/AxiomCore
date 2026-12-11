@@ -269,7 +269,7 @@ impl AllowFlags {
 
 /// One engine command.
 pub enum EngineCommand<'a> {
-    Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool, driven: &'a DrivenFlags },
+    Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool, driven: &'a DrivenFlags, impact: bool, impact_from: Option<&'a str> },
     Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags, wait: bool, driven: &'a DrivenFlags },
     Drift { env: Option<&'a str> },
     Destroy { env: Option<&'a str>, allow: AllowFlags, driven: &'a DrivenFlags },
@@ -303,9 +303,10 @@ pub async fn run(start: &Path, command: EngineCommand<'_>, as_json: bool) -> Res
 pub(super) async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
     let project = Project::load(start)?;
     match command {
-        EngineCommand::Plan { env, out, refresh, driven } => {
+        EngineCommand::Plan { env, out, refresh, driven, impact, impact_from } => {
             let env = project.environment(env)?;
-            cmd_plan(&project, &env, out, refresh, driven).await
+            let impact = impact.then_some(impact_from);
+            cmd_plan(&project, &env, out, refresh, driven, impact).await
         }
         EngineCommand::Apply { env, plan, allow, wait, driven } => {
             let env = project.environment(env)?;
@@ -475,6 +476,7 @@ impl Project {
                 authority: Some(l.records.iter().map(WorkloadAuthority::from_link).collect()),
                 derived: Some(l.records.iter().map(WorkloadDerived::from_link).collect()),
                 functions: l.functions,
+                records: l.records,
                 _staging: Some(l.staging),
             },
             None => LinkInputs::default(),
@@ -489,6 +491,8 @@ pub(super) struct LinkInputs {
     pub(super) derived: Option<Vec<WorkloadDerived>>,
     /// IF12: the function workloads, linked for their function targets.
     pub(super) functions: Vec<infra_link::FunctionLink>,
+    /// The plan-mode link records themselves (for `plan --impact`).
+    pub(super) records: Vec<axiom_lib::infrastructure::link::LinkRecord>,
     _staging: Option<tempfile::TempDir>,
 }
 
@@ -1657,7 +1661,14 @@ pub(super) fn live_json(bound: &Bound) -> Value {
     }
 }
 
-async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, flags: &DrivenFlags) -> Res {
+/// `impact`: `None` without `--impact`; `Some(from)` with it, where `from`
+/// is `--impact-from` (default: the last build).
+async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, flags: &DrivenFlags, impact: Option<Option<&str>>) -> Res {
+    // The old side is read first: the plan's link step rebuilds the project.
+    let before = match impact {
+        Some(from) => Some(super::infra_impact::plan_before(p.root(), &p.infra.contract, from).map_err(Fail::cli)?),
+        None => None,
+    };
     // The link step first: a plan a function host cannot serve (or any
     // other link refusal) fails before a sandbox or driver is reached.
     let inputs = p.link_inputs(env).await?;
@@ -1665,6 +1676,7 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, fla
     let bound = engine_target_op(p, env, op).await?;
     let imports = p.imports(env)?;
     check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
+    let records = if before.is_some() { inputs.records.clone() } else { Vec::new() };
     let tofu = driven_runner(p, env, bound.run.as_ref(), flags)?;
     let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, inputs, tofu.as_ref()).await;
     let planned = match planned {
@@ -1683,6 +1695,12 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, fla
     human.push_str(&reach_human(&planned.change_set, &planned.notes));
     for w in &builds {
         human.push_str(&format!("Warning: {w}\n"));
+    }
+    if let Some(before) = &before {
+        let (section, text) =
+            super::infra_impact::plan_section(p.root(), env, before, &p.infra.contract, p.plan(), &records).map_err(Fail::cli)?;
+        j["impact"] = section;
+        human.push_str(&text);
     }
     if !p.skipped.is_empty() {
         j["skipped"] = skipped_json(&p.skipped);
@@ -3209,7 +3227,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
         for command in [
-            EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() },
+            EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None },
             EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default(), wait: false, driven: &DrivenFlags::default() },
             EngineCommand::Drift { env: Some("production") },
         ] {
@@ -3300,12 +3318,12 @@ mod tests {
         live_project(dir.path(), LIVE_EMPTY);
         for var in ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AXIOM_INFRA_GCP_ENDPOINT"] {
             test_live(LiveEnv::from_pairs([(var, "http://127.0.0.1:4566")]), GuardEndpoints::public(), None);
-            let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("refused");
+            let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.err().expect("refused");
             assert_eq!(fail.code, creds::ENDPOINT_OVERRIDE, "{var}: {}", fail.message);
         }
         // No credential at all is a credential error once no override is set.
         test_live(LiveEnv::from_pairs([("HOME", "/nonexistent"), ("AWS_CONFIG_FILE", "/nonexistent"), ("AWS_EC2_METADATA_DISABLED", "true")]), GuardEndpoints::public(), None);
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.err().expect("refused");
         assert_eq!(fail.code, creds::CREDENTIALS, "{}", fail.message);
     }
 
@@ -3322,7 +3340,7 @@ mod tests {
             route("versioning", None, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
         ]);
         test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("mismatch");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.err().expect("mismatch");
         assert_eq!(fail.code, creds::ACCOUNT_MISMATCH, "{}", fail.message);
         assert!(fail.message.contains("210987654321") && fail.message.contains(ACCOUNT), "{}", fail.message);
         let seen = server.seen();
@@ -3342,7 +3360,7 @@ mod tests {
             route("versioning", None, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
         ]);
         test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.unwrap_or_else(fail_done);
         assert_eq!(done.json["actions"].as_array().map(Vec::len), Some(1), "{}", done.json);
         assert_eq!(done.json["actions"][0]["action"], "create", "{}", done.json);
         assert_eq!(done.json["live"]["credentials"]["cloud"], "environment", "{}", done.json);
@@ -3355,7 +3373,7 @@ mod tests {
         assert!(!dir.path().join(".axiom/infrastructure/state").exists());
         // A saved change set records the bucket store kind.
         let out = dir.path().join("change.json");
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: Some(&out), refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: Some(&out), refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.unwrap_or_else(fail_done);
         let change = ChangeSet::from_canonical_bytes(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(change.state.store, infra_model::change::StateStore::Bucket, "{}", done.json);
         assert_eq!(change.mode, PlanMode::Live);
@@ -3397,7 +3415,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         live_project(dir.path(), &cf_live_source());
         test_live(LiveEnv::from_pairs([(super::super::infra_cloudflare::ENDPOINT_ENV, "http://127.0.0.1:8787")]), GuardEndpoints::public(), None);
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.err().expect("refused");
         assert_eq!(fail.code, creds::ENDPOINT_OVERRIDE, "{}", fail.message);
         assert!(fail.message.contains("AXIOM_INFRA_CF_ENDPOINT") && !fail.message.contains("8787"), "{}", fail.message);
     }
@@ -3419,7 +3437,7 @@ mod tests {
         assert!(!fail.message.contains(infra_cloudflare::guard::CI_CREDENTIAL_UNSUPPORTED), "the code is printed once: {}", fail.message);
         assert!(!server.seen().iter().any(|s| s.method == "GET" && s.target.contains("production.state")), "no state read: {:?}", server.seen());
         // The plan: no token in the environment, no Cloudflare call at all.
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.unwrap_or_else(fail_done);
         let creates: Vec<&str> = done.json["actions"].as_array().unwrap().iter().filter(|a| a["action"] == "create").filter_map(|a| a["resource"].as_str()).collect();
         assert!(creates.contains(&"bucket.uploads"), "{}", done.json);
         assert_eq!(done.json["live"]["credentials"]["edge"], "none (plan from state)", "{}", done.json);
@@ -3446,7 +3464,7 @@ mod tests {
         super::super::infra_cloudflare::test_api(Some(fake.clone()));
         let token = "cf-test-token-value-0001";
         test_live(live_env(home.path(), &[("AXIOM_INFRA_EDGE_TOKEN", token)]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: true, driven: &DrivenFlags::default() }).await.err().expect("mismatch");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: true, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.err().expect("mismatch");
         assert_eq!(fail.code, infra_cloudflare::guard::ACCOUNT_MISMATCH, "{}", fail.message);
         assert!(!fail.message.contains(token), "{}", fail.message);
         let calls = fake.calls();
@@ -3454,13 +3472,13 @@ mod tests {
         assert!(!server.seen().iter().any(|s| s.method == "GET" && s.target.contains("production.state")), "no state read: {:?}", server.seen());
         // The right account passes the guard and the plan reads state.
         live_project(dir.path(), &cf_live_source());
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.unwrap_or_else(fail_done);
         assert_eq!(done.json["live"]["credentials"]["edge"], "AXIOM_INFRA_EDGE_TOKEN", "{}", done.json);
         assert!(!done.json.to_string().contains(token));
         super::super::infra_cloudflare::test_api(None);
         // Without the test API, the real client is refused in this build.
         test_live(live_env(home.path(), &[("CLOUDFLARE_API_TOKEN", token)]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("no real client");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.err().expect("no real client");
         assert_eq!(fail.code, "AXINFRA_PROVIDER_UNBOUND", "{}", fail.message);
         assert!(!fail.message.contains(token), "{}", fail.message);
     }
@@ -3483,7 +3501,7 @@ mod tests {
             assert!(outputs.contains(attr), "{attr}: {outputs}");
         }
         // Re-apply changes nothing.
-        let again = dispatch(dir.path(), EngineCommand::Plan { env: Some("dev"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
+        let again = dispatch(dir.path(), EngineCommand::Plan { env: Some("dev"), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.unwrap_or_else(fail_done);
         assert!(again.json["actions"].as_array().unwrap().iter().all(|a| a["action"] == "noop"), "{}", again.json);
     }
 
@@ -3503,7 +3521,7 @@ mod tests {
     async fn plan_without_a_sandbox_names_the_sandbox() {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("no sandbox");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.err().expect("no sandbox");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_NOT_READY", "{}", fail.message);
     }
 
@@ -3531,7 +3549,7 @@ mod tests {
         for source in [AWS_DB, LOCAL_DB] {
             let dir = tempfile::tempdir().unwrap();
             db_project(dir.path(), source);
-            let done = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, driven: &DrivenFlags::default() })
+            let done = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None })
                 .await
                 .unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
             let actions = done.json["actions"].as_array().unwrap();
@@ -3589,7 +3607,7 @@ mod tests {
             assert!(outputs.contains("databaseName") && outputs.contains("127.0.0.1"), "{outputs}");
             let drift = dispatch(&root, EngineCommand::Drift { env: Some(env) }).await.unwrap_or_else(fail);
             assert_eq!(drift.exit, exit::OK, "{}", drift.json);
-            let again = dispatch(&root, EngineCommand::Plan { env: Some(env), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail);
+            let again = dispatch(&root, EngineCommand::Plan { env: Some(env), out: None, refresh: false, driven: &DrivenFlags::default(), impact: false, impact_from: None }).await.unwrap_or_else(fail);
             assert_eq!(again.json["actions"].as_array().map(|a| a.iter().filter(|x| x["action"] != "noop").count()), Some(0), "{}", again.json);
             let gone = dispatch(&root, EngineCommand::Destroy { env: Some(env), allow: AllowFlags::default(), driven: &DrivenFlags::default() }).await.unwrap_or_else(fail);
             assert_eq!(gone.json["complete"], true, "{}", gone.json);

@@ -218,6 +218,13 @@ enum Commands {
         #[arg(long, value_enum, requires = "sandbox")]
         isolate: Option<commands::test_sandbox::Isolate>,
     },
+    /// Print the diagnostic code registries compiled into this binary (docs tooling)
+    #[command(name = "__codes", hide = true)]
+    Codes {
+        /// Print the `axiom-codes/v1` JSON export
+        #[arg(long)]
+        json: bool,
+    },
     /// Validate and replay development scenarios against exact compiled artifacts
     Scenario {
         #[command(subcommand)]
@@ -393,6 +400,10 @@ enum Commands {
         file2: Option<PathBuf>,
 
         /// Output format: text, semantic, atom, or changelog (default)
+        ///
+        /// Two infrastructure documents of one format (contract, plan, change set,
+        /// outputs, link record or fidelity report) are compared by logical id;
+        /// `infra` groups them by resources, authority, risks and outputs.
         #[arg(long, default_value = "changelog")]
         format: String,
 
@@ -2119,6 +2130,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Repl => "repl",
         Commands::Lsp { .. } => "lsp",
         Commands::Scenario { .. } => "scenario",
+        Commands::Codes { .. } => "__codes",
     };
 
     // Send Telemetry (This internally handles the "Kill Switch" / Access Revocation)
@@ -2251,6 +2263,7 @@ fn is_local_command(command: &Commands) -> bool {
         Commands::Secrets { .. } => true,
         Commands::Editor { .. } => true,
         Commands::Scenario { .. } => true,
+        Commands::Codes { .. } => true,
         Commands::Package { .. }
         | Commands::Packages { .. }
         | Commands::Inspect { .. }
@@ -3496,6 +3509,7 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Scenario { action } => commands::scenario::handle(action).await,
+        Commands::Codes { json } => commands::codes::handle(*json),
         Commands::Serve(input) => commands::serve::handle(input.clone()).await,
         Commands::Mock(input) => commands::mock::handle(input.clone()).await,
         Commands::Deploy { target } => match target {

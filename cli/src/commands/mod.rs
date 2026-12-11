@@ -31,6 +31,8 @@ pub mod extensions;
 pub mod extensions_inspect;
 pub mod ownership_session;
 pub mod infra;
+pub mod diff_infra;
+pub mod codes;
 pub mod infra_link;
 pub mod infra_import;
 pub mod infra_import_grants;
@@ -47,6 +49,8 @@ pub mod infra_engine;
 pub mod infra_credentials;
 pub mod infra_approve;
 pub mod infra_state;
+pub mod infra_impact;
+pub mod infra_security;
 pub mod infra_sandbox;
 pub mod infra_sandbox_cloud;
 // IF17 (SP-3, SP-8): SaaS provider credentials, bindings and liveOnly rows.

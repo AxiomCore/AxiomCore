@@ -1,0 +1,82 @@
+{
+  "actions": [
+    {
+      "action": "noop",
+      "changed": [],
+      "dependsOn": [],
+      "replaceBecause": [],
+      "resource": "bucket.uploads",
+      "risks": []
+    },
+    {
+      "action": "replace",
+      "changed": [
+        "visibility",
+        "fifo"
+      ],
+      "dependsOn": [],
+      "replaceBecause": [
+        "fifo"
+      ],
+      "resource": "queue.orders",
+      "risks": [
+        "replace"
+      ]
+    },
+    {
+      "action": "create",
+      "changed": [],
+      "dependsOn": [],
+      "replaceBecause": [],
+      "resource": "bucket.images",
+      "risks": []
+    }
+  ],
+  "approval": {
+    "required": "none"
+  },
+  "authority": [
+    {
+      "change": "add",
+      "grant": "files.read",
+      "workload": "workload.api"
+    },
+    {
+      "change": "add",
+      "cloudGrant": {
+        "action": "sqs:SendMessage",
+        "logicalTarget": "queue.orders",
+        "provider": "aws",
+        "target": "arn:aws:sqs:ap-south-1:000000000000:orders"
+      },
+      "grant": "orders.send",
+      "workload": "workload.api"
+    }
+  ],
+  "backends": [],
+  "computedAt": "2026-12-09T12:00:00Z",
+  "environment": "staging",
+  "format": "axiom-infrastructure-change/v1",
+  "imports": [],
+  "mode": "live",
+  "namespace": "diffcheck.infra",
+  "providerGrants": [],
+  "refreshed": true,
+  "risks": [
+    {
+      "class": "replace",
+      "flag": "--allow-replace",
+      "resource": "queue.orders"
+    }
+  ],
+  "state": {
+    "lineage": "cf353a54-a76c-48aa-ad8d-28f93490cbe1",
+    "serial": "7",
+    "store": {
+      "kind": "local"
+    }
+  },
+  "tool": {
+    "cli": "0.160.0"
+  }
+}

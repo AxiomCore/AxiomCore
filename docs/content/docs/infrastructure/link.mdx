@@ -71,9 +71,9 @@ kind = "backend"
 | Argument | Type | Default | Rule |
 | --- | --- | --- | --- |
 | `backend` | `[projects]` alias | required | Unknown, or not `kind = "backend"`, is `AIN306`. |
-| `runtime` | `WorkloadRuntime` | required | Only `WorkloadRuntime.container`. `function` and `worker` are `AIN112`. |
+| `runtime` | `WorkloadRuntime` | required | `WorkloadRuntime.container` or `WorkloadRuntime.function` (Experimental, see [Function workloads](/infrastructure/functions)). `worker` is `AIN112`. |
 | `memory` | `Size` | `512Mi` | `128Mi` to `32Gi` (`AIN125`). |
-| `instances` | `scale(min:, max:)` | | `min` 0 to 100, `max` 1 to 1000, and `min` at most `max` (`AIN125`). `min: 0` on an `aws` provider is `AIN201`. |
+| `instances` | `scale(min:, max:)` | | `min` 0 to 100, `max` 1 to 1000, and `min` at most `max` (`AIN125`). `min: 0` on an `aws` provider is `AIN201`, except for a function. |
 | `ingress` | `Ingress` | `Ingress.internal` | `none`, `internal` or `public`. |
 | `network` | `Networks.<name>` | the only network, else the managed network | The private network the workload runs in. See [Networks and reachability](/infrastructure/network). |
 | `registry` | `Registries.<name>` | the only registry | Where the workload's image is pushed. See [Registries and image builds](/infrastructure/registry-and-images). |

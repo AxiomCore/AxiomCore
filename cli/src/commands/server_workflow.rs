@@ -123,11 +123,23 @@ pub fn handle(action: &ServerAction) -> Result<bool> {
             output,
             output_input,
         } => {
-            let container = matches!(target.as_str(), "container-amd64" | "container-arm64");
+            // A GCP function is the container image under the function contract (IF12
+            // DC12-12): assessed against its function profile, packaged as the image target.
+            let function = if super::function_package::is_gcp(target) {
+                Some(super::function_package::gcp_assessment(contract, plan, deployment, bindings.as_deref(), target)?)
+            } else {
+                None
+            };
+            let target = if function.is_some() { super::function_package::GCP_IMAGE_TARGET } else { target.as_str() };
+            let container = matches!(target, "container-amd64" | "container-arm64");
             anyhow::ensure!(container || secrets.environment.is_none(), "AXSECRET_UNSUPPORTED_TARGET: --environment seals a secrets profile into container releases only");
             anyhow::ensure!(container || (builder_image.is_none() && output_input.is_none() && base.is_none()), "AXPACKAGE_CONTAINER_ONLY: --builder-image, --base and --output-input apply to container targets only");
             let out = || output.as_deref().ok_or_else(|| anyhow::anyhow!("--output is required"));
-            if container {
+            if super::function_package::is_aws(target) {
+                // IF12 DC12-11: a zip with `bootstrap` and `bundle/`, never an image.
+                anyhow::ensure!(runtime_source.is_none(), "--runtime-source applies only to container and Worker targets");
+                println!("{}", super::function_package::package_aws(contract, plan, deployment, bindings.as_deref(), target, out()?)?);
+            } else if container {
                 let sealed = secrets.sealed(contract)?;
                 if let Some(base) = base {
                     // IF9 DC9-17: the base from the runtime image manifest, or fallback A.
@@ -146,13 +158,13 @@ pub fn handle(action: &ServerAction) -> Result<bool> {
                     }
                 } else if let Some(directory) = output_input {
                     let metadata = axiom_server::container::package_input_only(contract, plan, deployment, bindings.as_deref(), target, directory, sealed.as_ref())?;
-                    println!("{}", json!({"containerInput":directory,"metadata":metadata,"preflight":"artifacts-only"}));
+                    println!("{}", json!({"containerInput":directory,"metadata":metadata,"preflight":"artifacts-only","function":function}));
                 } else if let Some(source) = runtime_source {
                     axiom_server::container::package_context_with_secrets(contract, plan, deployment, bindings.as_deref(), target, source, out()?, sealed.as_ref())?;
                 } else {
                     let builder = super::server_builder::select(target, builder_image.as_deref())?;
                     let metadata = axiom_server::container::package_prebuilt_context(contract, plan, deployment, bindings.as_deref(), target, &builder.image, out()?, sealed.as_ref())?;
-                    println!("{}", json!({"containerContext":out()?,"metadata":metadata,"builder":{"image":builder.image.reference(),"pinnedBy":builder.pinned_by,"cosignPublicKey":builder.public_key},"preflight":"artifacts-only","configuration":"validated before readiness"}));
+                    println!("{}", json!({"containerContext":out()?,"metadata":metadata,"builder":{"image":builder.image.reference(),"pinnedBy":builder.pinned_by,"cosignPublicKey":builder.public_key},"preflight":"artifacts-only","configuration":"validated before readiness","function":function}));
                 }
             } else if target.starts_with("cloudflare-workers") {
                 axiom_server::worker_package::package(contract,plan,deployment,bindings.as_deref(),target,runtime_source.as_deref().ok_or_else(|| anyhow::anyhow!("Worker packaging requires --runtime-source pointing to the reviewed workspace root"))?,out()?)?;

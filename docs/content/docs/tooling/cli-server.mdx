@@ -228,7 +228,7 @@ No options other than `--help`.
 | `container-amd64`, `container-arm64` | Yes | Linux managed and sandbox HTTP images, built from `--runtime-source`, or on the published builder image (**Coming soon**). |
 | `cloudflare-workers-local` | Yes | Portable managed JSON API with HS256 JWT and bounded HTTP providers, checked with local workerd. Packaging needs `--runtime-source`. |
 | `container` | No | Select an architecture-specific container target. |
-| `serverless` | No | Lambda runtime and hosted checks are pending. |
+| `function-aws-arm64`, `function-aws-amd64`, `function-gcp-amd64` | Yes (**Experimental**, verified on emulators only) | A backend as an AWS Lambda function or a Cloud Run service under the function contract: the container profile without streams, WebSockets, instance-local providers and a persistent filesystem. See [Function workloads](/infrastructure/functions). |
 | `cloudflare-workers` | No | Hosted Cloudflare acceptance is pending. |
 | `edge` | No | No generic edge certification. |
 
@@ -533,6 +533,8 @@ What each target produces:
 | `native-server` | A deterministic `axiom-server-release/v2` bundle: the running `axiom` executable as `bin/axiom`, the canonical contract, plan, deployment, optional bindings and sealed sandbox assets. Package on the platform you will run on; the CLI never copies a host executable across platforms. |
 | `container-amd64`, `container-arm64` | A reviewed Linux build context: `input/`, a Dockerfile `FROM` the digest-pinned builder image, `container.json` and a Compose template; with `--runtime-source`, the source allowlist too, and the runtime is compiled from it. With `--output-input`, only the input directory. With `--base`, the JSON result also has `buildPath` (`publishedBase` or `fullCompile`) and, for a published base, `base.image` and `base.pinnedBy`. |
 | `cloudflare-workers-local` | A Worker bundle for the pinned portable managed runtime. |
+| `function-aws-arm64`, `function-aws-amd64` | A reproducible zip at `--output` (a new file) holding `bootstrap`, the Linux `axiom-server-host`, and `bundle/`, the release bundle sealed with it. No release CLI pins a published `axiom-server-host` yet, so it fails with `AXPACKAGE_BOOTSTRAP_UNPINNED`; see [Packaging](/infrastructure/functions#packaging). |
+| `function-gcp-amd64` | The `container-amd64` output, after the plan is checked against the function profile. |
 
 ```bash title="Terminal"
 axiom server package backend.axiom backend.server.json --deployment deployment.json --target native-server --output release-v1

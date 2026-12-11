@@ -34,6 +34,7 @@
     "network",
     "ingress-and-domains",
     "registry-and-images",
+    "functions",
     "cli",
     "limits"
   ]

@@ -1182,13 +1182,92 @@ pub fn infra_lock(start: &Path, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The link step in plan mode for every declared workload of `infra`, for
-/// the authority section of `axiom infra plan` and `apply` (IF4 design
+/// What the link step in plan mode gives the engine for every declared
+/// workload: its link record (authority and derived inputs, for the
+/// authority section of `axiom infra plan` and `apply`; IF4 design
 /// contract §1.1 item 2; part 50 §4.2). `None` when the project declares no
 /// workload. As the development link does, the infrastructure package and
 /// each backend's lock entry for it are brought up to date first; the
 /// backends are built into a staging folder and no link file is written.
 pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance: Option<&str>) -> Result<Option<Vec<LinkRecord>>> {
+    Ok(plan_mode_links(infra, environment, instance, false).await?.map(|l| l.records))
+}
+
+/// A function workload linked for its function target (IF12 DC12-7,
+/// DC12-9, DC12-11): what packaging and the engine row need.
+pub struct FunctionLink {
+    /// `workload.<w>`.
+    pub workload: String,
+    /// The cloud it runs on.
+    pub provider: axiom_lib::infrastructure::ProviderKind,
+    /// `function-aws-arm64`, `function-aws-amd64` or `function-gcp-amd64`.
+    pub target: &'static str,
+    /// The function timeout (DC12-9): min(host maximum, longest action + 10 s).
+    pub timeout_ms: u64,
+    /// The built backend and the function target's deployment, in staging
+    /// (`Some` only when packaging was asked for).
+    pub inputs: Option<FunctionInputs>,
+}
+
+/// The release inputs of a function package (staged files), and what its
+/// launch configuration needs (the Lambda or Cloud Run environment).
+#[derive(Clone)]
+pub struct FunctionInputs {
+    pub contract: PathBuf,
+    pub plan: PathBuf,
+    pub deployment: PathBuf,
+    /// `delivery.json` (v2) as canonical JSON text, when the workload has
+    /// delivery: the function's `AXIOM_DELIVERY_CONFIG`.
+    pub delivery: Option<String>,
+    /// Each generated `INFRA_` variable of the delivery configuration and
+    /// what fills it (queue URLs, records, region, endpoint, push identity).
+    pub delivery_values: BTreeMap<String, axiom_lib::infrastructure::link::DeliveryValue>,
+    /// Platform variables of the generated environment (`AXIOM_WORKLOAD`).
+    pub environment: BTreeMap<String, String>,
+    /// Configuration variables the deployment reads that the developer
+    /// supplies (the JWT public key of a signed issuer).
+    pub configuration: BTreeSet<String>,
+    /// The `function` secrets profile (L12-FN-1): provider secret
+    /// references the runtime resolves at init, never values.
+    pub secrets: Option<axiom_lib::infrastructure::link::function_secrets::FunctionSecretsProfile>,
+    /// Adapter settings the bindings read (`INFRA_<R>_<KEY>`) and the
+    /// output attribute that fills each (`bucket.uploads`, `name`): the
+    /// function reads them from its environment (FN-FIX).
+    pub settings: BTreeMap<String, (String, String)>,
+}
+
+/// [`plan_mode_records`] plus the function workloads' links. The staging
+/// folder lives as long as this value.
+pub struct PlanModeLinks {
+    pub records: Vec<LinkRecord>,
+    pub functions: Vec<FunctionLink>,
+    pub staging: tempfile::TempDir,
+}
+
+/// The cloud a function workload runs on: the plan's default provider, else
+/// the provider of its first delivered queue (the engine's workload-provider
+/// rule until workloads carry `on:`). `None` off AWS and GCP.
+pub fn function_provider(plan: &Plan, w: &axiom_lib::infrastructure::plan::PlanWorkload) -> Option<axiom_lib::infrastructure::ProviderKind> {
+    use axiom_lib::infrastructure::ProviderKind as K;
+    let default = plan.providers.iter().find(|p| p.default).map(|p| p.kind);
+    let queue = w
+        .deliveries
+        .first()
+        .and_then(|d| plan.resources.iter().find(|r| r.id == d.queue))
+        .and_then(|r| plan.providers.iter().find(|p| p.id == r.provider))
+        .map(|p| p.kind);
+    default.or(queue).filter(|k| matches!(k, K::Aws | K::Gcp))
+}
+
+/// The link step in plan mode for every declared workload. A workload with
+/// `runtime: function` on AWS or GCP links for its function target
+/// (`TargetClass::Function`), so the function host checks (`AIN361`,
+/// `AIN365`–`AIN369`, `AIN331`) refuse the plan before anything is created,
+/// and its authority carries the function grants (DC12-15). With `package`,
+/// each function is also linked outside plan mode for its deployment, and
+/// its built backend and deployment are staged for `axiom server package`.
+pub async fn plan_mode_links(infra: &InfraProject, environment: &str, instance: Option<&str>, package: bool) -> Result<Option<PlanModeLinks>> {
+    use axiom_lib::infrastructure::link::host_function;
     if infra.plan.workloads.is_empty() {
         return Ok(None);
     }
@@ -1197,6 +1276,7 @@ pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance
     let staging = tempfile::tempdir()?;
     let mut built: BTreeMap<String, BackendBuilt> = BTreeMap::new();
     let mut records = Vec::new();
+    let mut functions = Vec::new();
     for w in &infra.plan.workloads {
         let alias = &w.backend;
         if !built.contains_key(alias) {
@@ -1210,22 +1290,84 @@ pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance
             let out = staging.path().join(alias).join("backend.axiom");
             built.insert(alias.clone(), build_backend(dir, &import, Some(&out)).await?);
         }
-        let job = LinkJob {
+        let function = (w.runtime == axiom_lib::infrastructure::enums::WorkloadRuntime::Function)
+            .then(|| function_provider(&infra.plan, w))
+            .flatten();
+        let target = match function {
+            Some(provider) => TargetClass::Function { provider },
+            None => TargetClass::Development,
+        };
+        let mut job = LinkJob {
             infra,
             backend: &built[alias],
             alias,
             environment,
             instance,
             workload: WorkloadSelector::Declared(&w.id),
-            target: TargetClass::Development,
+            target,
             plan_mode: true,
         };
         // Plan mode links the plan being planned: the outputs on disk are the
         // last apply's, of the previous plan by definition, so they are not
         // read (a source edit would otherwise refuse with AIN311 "stale").
         records.push(link_job_with(&job, None)?.output.record);
+        let Some(provider) = function else { continue };
+        let backend = &built[alias];
+        let architecture = host_function::default_architecture(provider);
+        let id = host_function::function_target_id(provider, architecture)
+            .ok_or_else(|| anyhow!("AIN360: {} has no function target on {}", w.id, provider.as_str()))?;
+        let mut link = FunctionLink {
+            workload: w.id.clone(),
+            provider,
+            target: id,
+            timeout_ms: host_function::function_timeout_ms(&backend.plan, provider),
+            inputs: None,
+        };
+        if package {
+            job.plan_mode = false;
+            let linked = link_job(&job)?;
+            let deployment = linked.output.deployment.as_ref().ok_or_else(|| anyhow!("the link step gave {} no deployment", w.id))?;
+            let dir = staging.path().join(alias).join(w.id.replace('.', "-"));
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("deployment.json");
+            std::fs::write(&path, link::deployment_bytes(deployment))?;
+            let contract = staging.path().join(alias).join("backend.axiom");
+            let delivery = match &linked.output.delivery {
+                Some(d @ link::DeliveryOutput::V2(_)) => Some(String::from_utf8(link::delivery_bytes(d))?),
+                // v1 (Redis) runs a separate worker, which a function cannot host (AIN367).
+                _ => None,
+            };
+            let configuration = match &deployment.authentication {
+                Some(axiom_lib::backend::AuthenticationProvider::Jwt { key_env, .. }) => BTreeSet::from([key_env.clone()]),
+                _ => BTreeSet::new(),
+            };
+            link.inputs = Some(FunctionInputs {
+                plan: contract.with_extension("server.json"),
+                contract,
+                deployment: path,
+                delivery,
+                delivery_values: linked.output.delivery_values.clone(),
+                environment: linked.output.environment.clone(),
+                configuration,
+                secrets: linked.output.function_secrets.clone(),
+                settings: linked
+                    .output
+                    .record
+                    .configuration
+                    .iter()
+                    .filter_map(|c| match &c.source {
+                        ConfigurationSource::Attribute(a) => Some((
+                            c.reference.strip_prefix("env:").unwrap_or(&c.reference).to_owned(),
+                            (a.resource.clone(), a.attribute.clone()),
+                        )),
+                        _ => None,
+                    })
+                    .collect(),
+            });
+        }
+        functions.push(link);
     }
-    Ok(Some(records))
+    Ok(Some(PlanModeLinks { records, functions, staging }))
 }
 
 #[cfg(test)]

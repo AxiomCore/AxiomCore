@@ -24,6 +24,7 @@
 //! and human text go to stderr/stdout as in the other `infra` commands.
 //! Exit codes: 0 ok, 1 failure, 2 drift found, 3 interrupted apply (rows
 //! left in an intermediate status), 4 approval required or refused.
+use super::infra_functions;
 use super::infra_link::{self, InfraProject};
 use super::infra_local;
 use anyhow::Result;
@@ -434,12 +435,20 @@ impl Project {
     /// never from `deployment.json`, whose grants keep the backend's own
     /// operation names) and its derived inputs (schedules and the delivery
     /// record store, IF6 E6-9). `None` when the project declares no workload.
+    ///
+    /// IF12: a function workload links for its function target, so its host
+    /// checks refuse the plan here, before any engine or driver is reached
+    /// (C12-4); in an emulated environment its release inputs are staged for
+    /// [`LinkInputs::package`].
     pub(super) async fn link_inputs(&self, env: &str) -> std::result::Result<LinkInputs, Fail> {
-        let records = infra_link::plan_mode_records(&self.infra, env, None).await.map_err(Fail::cli)?;
-        Ok(match records {
-            Some(rs) => LinkInputs {
-                authority: Some(rs.iter().map(WorkloadAuthority::from_link).collect()),
-                derived: Some(rs.iter().map(WorkloadDerived::from_link).collect()),
+        let stage = self.plan().environment(env).is_some_and(|e| e.mode == PlanMode::Emulated);
+        let links = infra_link::plan_mode_links(&self.infra, env, None, stage).await.map_err(Fail::cli)?;
+        Ok(match links {
+            Some(l) => LinkInputs {
+                authority: Some(l.records.iter().map(WorkloadAuthority::from_link).collect()),
+                derived: Some(l.records.iter().map(WorkloadDerived::from_link).collect()),
+                functions: l.functions,
+                _staging: Some(l.staging),
             },
             None => LinkInputs::default(),
         })
@@ -451,6 +460,145 @@ impl Project {
 pub(super) struct LinkInputs {
     pub(super) authority: Option<Vec<WorkloadAuthority>>,
     pub(super) derived: Option<Vec<WorkloadDerived>>,
+    /// IF12: the function workloads, linked for their function targets.
+    pub(super) functions: Vec<infra_link::FunctionLink>,
+    _staging: Option<tempfile::TempDir>,
+}
+
+impl LinkInputs {
+    /// IF12 (DC12-9, DC12-11): the function inputs of each function row the
+    /// target realises: its timeout and architecture, and on AWS its package,
+    /// built now (`axiom server package --target function-aws-*`, with this
+    /// CLI's pinned bootstrap) and uploaded by the binding's driver right
+    /// before the row's reconcile. Substituted functions (the user sandbox,
+    /// DC12-17) are not packaged.
+    pub(super) fn package(&mut self, p: &Project, target: &Target) -> std::result::Result<(), Fail> {
+        for link in &self.functions {
+            if !infra_functions::realised(target, p.plan(), &link.workload) {
+                continue;
+            }
+            let aws = link.provider == axiom_lib::infrastructure::ProviderKind::Aws;
+            // Function rows are realised only on the emulator (CLI environments are
+            // emulated, AIN112), whose Lambda runs `bootstrap` as a host process: the
+            // package targets the host's architecture.
+            let link = &infra_functions::for_host(link);
+            let package_sha256 = if aws { Some(infra_functions::package(p, link)?) } else { None };
+            let function = infra_engine::functions::FunctionDerived {
+                package_sha256,
+                image: None,
+                timeout_seconds: Some(link.timeout_ms.div_ceil(1000) as u32),
+                architecture: Some(if aws { infra_functions::lambda_architecture(link.target) } else { infra_model::catalog::function_row::GCP_ARCHITECTURE }.to_owned()),
+                environment: link.inputs.as_ref().map(|i| function_environment(i, target, &link.workload)).transpose()?,
+            };
+            if let Some(d) = self.derived.as_mut().and_then(|ds| ds.iter_mut().find(|d| d.workload == link.workload)) {
+                d.function = Some(function);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The launch configuration of a function (E2E12, closing the CLIFN gap):
+/// what `axiom run` sets for a sandbox backend, as the function's
+/// environment. `AXIOM_LAUNCH_ROLE` `http+delivery` and
+/// `AXIOM_DELIVERY_CONFIG` (delivery v2, `consumerMode` from the link step)
+/// when the workload has delivery; every generated `INFRA_` delivery
+/// variable as an engine reference to the row that fills it (resolved by
+/// the engine at apply, like any property); the platform variables; and
+/// the configuration the deployment reads that the developer supplies
+/// (only when set in this process: a public key, never a secret value).
+fn function_environment(
+    inputs: &infra_link::FunctionInputs,
+    target: &Target,
+    workload: &str,
+) -> std::result::Result<BTreeMap<String, infra_model::value::TypedValue>, Fail> {
+    use axiom_lib::infrastructure::link::DeliveryValue as V;
+    use infra_model::value::TypedValue as T;
+    let mut env: BTreeMap<String, T> = inputs.environment.iter().map(|(k, v)| (k.clone(), T::String(v.clone()))).collect();
+    if let Some(config) = &inputs.delivery {
+        env.insert("AXIOM_LAUNCH_ROLE".into(), T::String("http+delivery".into()));
+        env.insert("AXIOM_DELIVERY_CONFIG".into(), T::String(config.clone()));
+    }
+    // The AWS binding the function runs on (region and emulator endpoint).
+    let aws = target.providers.values().find(|b| b.kind == ProviderKind::Aws);
+    let unsupported = |name: &str| {
+        Fail::new(
+            "AXINFRA_CHANGE_UNSUPPORTED",
+            format!("{workload}: the delivery variable {name} has no function source yet (a GCP function is substituted in the sandbox)"),
+        )
+    };
+    for (name, value) in &inputs.delivery_values {
+        let v = match value {
+            V::Region => T::String(aws.map(|b| b.region.clone()).ok_or_else(|| unsupported(name))?),
+            V::Endpoint => match aws.and_then(|b| b.endpoint.clone()) {
+                Some(e) => T::String(e),
+                // Live: the SDK's own endpoint.
+                None => continue,
+            },
+            V::QueueUrl { queue } => T::reference(queue, "url"),
+            // The driver's dead-letter queue `<name>-dlq` beside the queue
+            // (`infra_aws::kinds::queue::dlq_name`; standard queues).
+            V::DeadLetterUrl { queue } => T::Interpolate(vec![T::reference(queue, "url"), T::String("-dlq".into())]),
+            V::Records { collection } => T::reference(collection, "name"),
+            V::BucketName { bucket } => T::reference(bucket, "name"),
+            V::Topic { .. }
+            | V::Subscription { .. }
+            | V::DeadLetterTopic { .. }
+            | V::DeadLetterSubscription { .. }
+            | V::SchedulerServiceAccount { .. }
+            | V::PushAudience { .. }
+            | V::PushServiceAccount { .. } => return Err(unsupported(name)),
+        };
+        env.insert(name.clone(), v);
+    }
+    for name in &inputs.configuration {
+        if let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+            env.insert(name.clone(), T::String(v));
+        }
+    }
+    // Adapter settings from outputs, filled by the engine at apply (FN-FIX).
+    for (name, (resource, attribute)) in &inputs.settings {
+        env.entry(name.clone()).or_insert_with(|| T::reference(resource, attribute));
+    }
+    // L12-FN-1: the `function` secrets profile, references only.
+    if let Some(profile) = &inputs.secrets {
+        env.insert(axiom_lib::infrastructure::link::function_secrets::FUNCTION_SECRETS_ENV.into(), function_secrets_value(profile));
+    }
+    Ok(env)
+}
+
+/// The `AXIOM_FUNCTION_SECRETS` value (FN-FIX, L12-FN-1): the profile as
+/// JSON text in which every secret's `secret` and `version` are engine
+/// references to its row's `id` and `version`. The engine fills them at
+/// apply from the row it last observed (plan re-reads a pinned secret's
+/// version, so a value written in the provider's secret manager is pinned
+/// on the next apply), never from a value the link step saw once. Never a
+/// secret value: the engine resolves ids and versions only.
+fn function_secrets_value(profile: &axiom_lib::infrastructure::link::function_secrets::FunctionSecretsProfile) -> infra_model::value::TypedValue {
+    use axiom_lib::infrastructure::link::function_secrets::FunctionSecretSource;
+    use infra_model::value::TypedValue as T;
+    let q = |s: &str| serde_json::Value::String(s.to_owned()).to_string();
+    let mut parts = Vec::new();
+    let configuration = serde_json::to_string(&profile.configuration).expect("names serialise");
+    let mut text = format!("{{\"configuration\":{configuration},\"format\":{},\"secrets\":[", q(&profile.format));
+    for (i, s) in profile.secrets.iter().enumerate() {
+        if i > 0 {
+            text.push(',');
+        }
+        let source = match &s.source {
+            FunctionSecretSource::Output { provider: ProviderKind::Gcp, .. } | FunctionSecretSource::GcpSecretManager { .. } => "gcp-secret-manager",
+            _ => "aws-secrets-manager",
+        };
+        text.push_str(&format!("{{\"name\":{},\"resource\":{},\"secret\":\"", q(&s.name), q(&s.resource)));
+        parts.push(T::String(std::mem::take(&mut text)));
+        parts.push(T::reference(&s.resource, "id"));
+        parts.push(T::String(format!("\",\"source\":\"{source}\",\"version\":\"")));
+        parts.push(T::reference(&s.resource, "version"));
+        text.push_str("\"}");
+    }
+    text.push_str("]}");
+    parts.push(T::String(text));
+    T::Interpolate(parts)
 }
 
 // ---------------------------------------------------------------------------
@@ -539,8 +687,13 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                     None
                 };
                 let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, notify_sink, ..Default::default() };
-                let driver = Arc::new(infra_aws::AwsDriver::new(identity, config).with_image_build(aws_image_build(penv.protected, &contexts)));
-                let driver = Arc::new(infra_local::Routed::new(driver, local.clone()));
+                let aws = Arc::new(infra_aws::AwsDriver::new(identity, config).with_image_build(aws_image_build(penv.protected, &contexts)));
+                let routed = Arc::new(infra_local::Routed::new(aws.clone(), local.clone()));
+                // IF12: function rows only where the emulator runs Lambda (the
+                // test-only process executor, DC12-18); the user sandbox
+                // substitutes them (DC12-17).
+                let functions = has_functions(plan) && infra_functions::lambda_served(&r.record.endpoint).await;
+                let driver = Arc::new(infra_functions::FunctionHost::new(routed, aws, functions));
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(r.record.endpoint.clone()), &r.record.region, &r.record.account_id)?;
                 t.providers.insert(prov.id.clone(), b);
             }
@@ -574,6 +727,11 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
         }
     }
     Ok((t, run))
+}
+
+/// True when the plan declares a `runtime: function` workload.
+fn has_functions(plan: &Plan) -> bool {
+    plan.workloads.iter().any(|w| w.runtime == infra_model::enums::WorkloadRuntime::Function)
 }
 
 fn aws_identity(key: &AccessKey) -> std::result::Result<Arc<infra_signers::aws::AwsIdentity>, Fail> {
@@ -1245,10 +1403,11 @@ pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
 pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
     let store = p.store()?;
     let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
-    compute_with(p, env, target, &store, imports, destroy, refresh, &inputs).await
+    compute_with(p, env, target, &store, imports, destroy, refresh, inputs).await
 }
 
-/// [`compute`] against any store, with the link inputs already gathered.
+/// [`compute`] against any store, with the link inputs already computed
+/// (refusals first, C12-4); function rows are packaged here.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compute_with(
     p: &Project,
@@ -1258,11 +1417,12 @@ pub(super) async fn compute_with(
     imports: &[ImportedOutputs],
     destroy: bool,
     refresh: bool,
-    inputs: &LinkInputs,
+    mut inputs: LinkInputs,
 ) -> std::result::Result<Planned, Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let state = p.state(&cx, store)?;
+    inputs.package(p, target)?;
     let mut req = PlanRequest::new(plan_doc, env, &state, now()?);
     req.store = store.kind();
     req.destroy = destroy;
@@ -1286,11 +1446,13 @@ pub(super) fn live_json(bound: &Bound) -> Value {
 }
 
 async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> Res {
+    // The link step first: a plan a function host cannot serve (or any
+    // other link refusal) fails before a sandbox or driver is reached.
+    let inputs = p.link_inputs(env).await?;
     let bound = engine_target(p, env).await?;
     let imports = p.imports(env)?;
-    let inputs = p.link_inputs(env).await?;
     check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
-    let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, &inputs).await?;
+    let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, inputs).await?;
     let sha = planned.change_sha256.to_hex();
     let builds = image_warnings(p, env, &planned.change_set)?;
     let mut notes = planned.notes.clone();
@@ -1333,8 +1495,12 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
         )
         .exit(exit::APPROVAL));
     }
+    // The link step first (refusals before any engine, C12-4); a destroy
+    // derives nothing.
+    let mut inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let bound = engine_target(p, env).await?;
     let (target, run, store, live) = (&bound.target, &bound.run, &bound.store, &bound.live);
+    inputs.package(p, target)?;
     // Part 70 §3.3: an apply holds the sandbox lock, so `up`, `reset`,
     // `down` and `destroy` wait for it (and it waits for them).
     let _sandbox_lock = match &run {
@@ -1344,7 +1510,6 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     let plan_doc = p.plan();
     let imports = p.imports(env)?;
     let cx = EnvContext::new(plan_doc, env, None)?;
-    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let (change, notes) = match change_file {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| Fail::new("AXINFRA_CLI", format!("read {}: {e}", path.display())))?;
@@ -1356,7 +1521,8 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
         }
         None => {
             check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
-            let planned = compute_with(p, env, target, store.as_dyn(), &imports, destroy, false, &inputs).await?;
+            let linked = LinkInputs { authority: inputs.authority.clone(), derived: inputs.derived.clone(), ..Default::default() };
+            let planned = compute_with(p, env, target, store.as_dyn(), &imports, destroy, false, linked).await?;
             (planned.change_set, planned.notes)
         }
     };
@@ -1566,9 +1732,20 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
             return Err(f.data(base));
         }
     }
+    // IF12 C12-9: a GCP-only emulated environment has no supervised engine,
+    // but its substituted function workloads still get a fidelity report.
+    if run.is_none() && live.is_none() && !infra_functions::substituted(target, p.plan()).is_empty() {
+        match fidelity_report(p, env, target, None).await {
+            Ok((j, h)) => {
+                base["fidelity"] = j;
+                human.push_str(&h);
+            }
+            Err(f) => base["fidelityError"] = json!(f.message),
+        }
+    }
     if let Some(r) = run {
         let _ = r.sup.set_status(SandboxStatus::Applied, Some(&change.plan_sha256.to_hex()));
-        match fidelity_report(p, env, target, r).await {
+        match fidelity_report(p, env, target, Some(r)).await {
             Ok((j, h)) => {
                 base["fidelity"] = j;
                 human.push_str(&h);
@@ -1748,6 +1925,17 @@ pub(crate) async fn delivery_env(
             },
             V::BucketName { bucket } => attr(bucket, "name").or_else(|| row(bucket).map(|r| r.physical_name.clone())),
             V::SchedulerServiceAccount { scheduler } => attr(scheduler, "serviceAccount"),
+            // IF12 Pub/Sub push to a function (DC12-10): the audience is the function's
+            // service URL (the GCP workload row's `url`), the token signer its derived push
+            // service account (the row's `pushServiceAccount` member, by email).
+            V::PushAudience { workload } => attr(workload, "url"),
+            V::PushServiceAccount { workload } => row(workload).and_then(|r| {
+                r.members
+                    .iter()
+                    .find(|m| m.role == infra_model::state::MemberRole::PushServiceAccount)
+                    .map(|m| m.native_name.clone())
+                    .filter(|v| !v.is_empty())
+            }),
         };
         match found {
             Some(v) => out.push((name.clone(), v)),
@@ -1843,13 +2031,19 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<()
 }
 
 /// Probe every ready row and write the fidelity report beside the sandbox.
-pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run: &Running) -> std::result::Result<(Value, String), Fail> {
+pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run: Option<&Running>) -> std::result::Result<(Value, String), Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
-    let Some(state) = store.read(&cx.env_key)? else { return Ok((Value::Null, String::new())) };
-    let mut resources = Vec::new();
-    for row in &state.resources {
+    // IF12 DC12-17: function workloads the sandbox runs as local processes.
+    let functions = infra_functions::substituted(target, plan_doc);
+    let state = store.read(&cx.env_key)?;
+    if state.is_none() && functions.is_empty() {
+        return Ok((Value::Null, String::new()));
+    }
+    let rows = state.as_ref().map(|s| s.resources.as_slice()).unwrap_or_default();
+    let mut resources = functions;
+    for row in rows {
         let b = target.binding(&row.provider)?;
         let ctx = target.ctx(b, PlanMode::Emulated, ownership(&plan_doc.namespace, &cx.env_key, &row.id, &row.instance_id));
         let probe = if row.status != ResourceStatus::Ready {
@@ -1865,7 +2059,23 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
         let provider = if row.provider_kind == ProviderKind::Gcp { SbProvider::Gcp } else { SbProvider::Aws };
         resources.push(ResourceInput { resource: row.id.clone(), kind: row.kind.as_str().to_owned(), provider, probe });
     }
-    let rec = &run.record;
+    let engines = run
+        .map(|run| {
+            let rec = &run.record;
+            vec![EngineInput {
+                id: rec.id.clone(),
+                upstream_version: rec.version.clone(),
+                sha256: rec.executable_sha256.clone(),
+                endpoint: rec.endpoint.clone(),
+                platform: rec.platform.clone(),
+                translation: (rec.platform == "darwin-arm64").then(|| "rosetta2".to_string()),
+                storage: rec.storage,
+                signature_status: "pinnedOnly".into(),
+                docker: false,
+                notes: vec![EngineNote::UnverifiedEngine],
+            }]
+        })
+        .unwrap_or_default();
     let input = ReportInput {
         environment: env.into(),
         mode: SandboxMode::Local,
@@ -1873,28 +2083,26 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
         generated_at: infra_sandbox::util::now_rfc3339(),
         permissions: Permissions::Enforced,
         docker: false,
-        engines: vec![EngineInput {
-            id: rec.id.clone(),
-            upstream_version: rec.version.clone(),
-            sha256: rec.executable_sha256.clone(),
-            endpoint: rec.endpoint.clone(),
-            platform: rec.platform.clone(),
-            translation: (rec.platform == "darwin-arm64").then(|| "rosetta2".to_string()),
-            storage: rec.storage,
-            signature_status: "pinnedOnly".into(),
-            docker: false,
-            notes: vec![EngineNote::UnverifiedEngine],
-        }],
+        engines,
         resources,
         terraform: p.infra.terraform_fidelity.clone(),
     };
     let report = fidelity::build(&input)?;
     let bytes = fidelity::canonical_bytes(&report)?;
-    let path = run.sup.paths.fidelity();
+    let path = match run {
+        Some(run) => run.sup.paths.fidelity(),
+        None => p.supervisor(env).paths.fidelity(),
+    };
     write_private(&path, &bytes)?;
     let human = fidelity::render_human(&report, &|_| "AWS emulator");
     let j = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-    Ok((json!({"path": path, "healthy": report.healthy(), "report": j}), format!("{human}\n")))
+    // The emulator's own cell where the sandbox stands in for it (C12-9: the GCP
+    // emulator cannot run functions).
+    let emulator: serde_json::Map<String, Value> = infra_functions::classes(&infra_functions::substituted(target, plan_doc))
+        .into_iter()
+        .filter_map(|(r, _, e)| e.map(|e| (r, json!(e))))
+        .collect();
+    Ok((json!({"path": path, "healthy": report.healthy(), "report": j, "emulatorClasses": emulator}), format!("{human}\n")))
 }
 
 // ---------------------------------------------------------------------------
@@ -2895,5 +3103,68 @@ mod tests {
                 assert_eq!(left, 0, "removal destroy removes the data folder");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod function_secrets_tests {
+    use axiom_lib::infrastructure::link::function_secrets::{FunctionSecret, FunctionSecretSource, FunctionSecretsProfile, FUNCTION_SECRETS_FORMAT};
+    use infra_model::value::TypedValue as T;
+
+    use super::*;
+
+    /// FN-FIX (L12-FN-1): an unpinned credential renders as engine
+    /// references to the secret row's `id` and `version`; once the engine
+    /// fills them the text is the runtime's profile, with no value in it.
+    #[test]
+    fn unpinned_credentials_render_as_id_and_version_references() {
+        let profile = FunctionSecretsProfile {
+            format: FUNCTION_SECRETS_FORMAT.into(),
+            secrets: vec![FunctionSecret {
+                name: "INFRA_DELIVERY_QUEUE_JOBS_AUTH".into(),
+                resource: "secret.$delivery.api".into(),
+                source: FunctionSecretSource::Output { resource: "secret.$delivery.api".into(), provider: ProviderKind::Aws },
+            }],
+            configuration: vec!["INFRA_JOBS_URL".into()],
+        };
+        let T::Interpolate(parts) = function_secrets_value(&profile) else { panic!("an unpinned profile interpolates") };
+        let mut refs = Vec::new();
+        let text: String = parts
+            .iter()
+            .map(|p| match p {
+                T::String(s) => s.clone(),
+                T::Ref(r) => {
+                    refs.push(format!("{}.{}", r.resource, r.attribute));
+                    if r.attribute == "id" { "arn:aws:secretsmanager:us-east-1:000000000000:secret:x-AbCdEf".into() } else { "v-1".into() }
+                }
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect();
+        assert_eq!(refs, ["secret.$delivery.api.id", "secret.$delivery.api.version"]);
+        let v: serde_json::Value = serde_json::from_str(&text).expect("the filled profile is JSON");
+        assert_eq!(v["format"], FUNCTION_SECRETS_FORMAT);
+        assert_eq!(v["configuration"], serde_json::json!(["INFRA_JOBS_URL"]));
+        assert_eq!(v["secrets"][0]["source"], "aws-secrets-manager");
+        assert_eq!(v["secrets"][0]["version"], "v-1");
+        assert_eq!(v["secrets"][0]["name"], "INFRA_DELIVERY_QUEUE_JOBS_AUTH");
+    }
+
+    /// A source the link step saw pinned still renders as references: a
+    /// later version written in Secret Manager is pinned by the engine.
+    #[test]
+    fn pinned_sources_still_render_as_references() {
+        let profile = FunctionSecretsProfile {
+            format: FUNCTION_SECRETS_FORMAT.into(),
+            secrets: vec![FunctionSecret {
+                name: "A".into(),
+                resource: "secret.a".into(),
+                source: FunctionSecretSource::GcpSecretManager { secret: "projects/shop-test/secrets/a".into(), version: "3".into() },
+            }],
+            configuration: vec![],
+        };
+        let T::Interpolate(parts) = function_secrets_value(&profile) else { panic!("the profile interpolates") };
+        let text: String = parts.iter().map(|p| match p { T::String(s) => s.clone(), T::Ref(r) => format!("<{}.{}>", r.resource, r.attribute), _ => unreachable!() }).collect();
+        assert!(text.contains("\"secret\":\"<secret.a.id>\",\"source\":\"gcp-secret-manager\",\"version\":\"<secret.a.version>\""), "{text}");
+        assert!(!text.contains("\"3\""));
     }
 }

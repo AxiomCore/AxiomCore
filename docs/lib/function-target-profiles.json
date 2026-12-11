@@ -1,0 +1,466 @@
+{
+  "source": "axiom server targets",
+  "cliVersion": "0.160.0",
+  "note": "Refresh with: node scripts/generate-function-refusals.mjs --from <file holding the output of axiom server targets>",
+  "profiles": {
+    "container-amd64": {
+      "format": "axiom-server-target/v1",
+      "id": "container-amd64",
+      "revision": 1,
+      "runtime": "axiom-action-host/v1",
+      "runtimeVersion": "0.1.0",
+      "os": "linux",
+      "architecture": "x86_64",
+      "available": true,
+      "capabilities": [
+        "sharedValidation",
+        "typedFailures",
+        "managedFlow",
+        "structuredConcurrency",
+        "operationPolicies",
+        "typedConfiguration",
+        "providerTransactions",
+        "databasePersistence",
+        "typedInvocation",
+        "http",
+        "guards",
+        "effectGate",
+        "resourceBindings",
+        "sandbox",
+        "managed",
+        "streaming",
+        "distributedRateLimit",
+        "durableIdempotency",
+        "httpMetadata",
+        "reusableActions",
+        "serverCaching",
+        "outboundHttp",
+        "uploads",
+        "observability",
+        "requestBatching"
+      ],
+      "implementations": [
+        "managed",
+        "sandbox"
+      ],
+      "transports": [
+        "http-json",
+        "sse",
+        "ndjson",
+        "websocket",
+        "multipart"
+      ],
+      "providers": [
+        "publicConfiguration",
+        "postgres",
+        "jsonSnapshot",
+        "memoryCache",
+        "httpClient",
+        "localUpload",
+        "memoryCoordination",
+        "redisCoordination",
+        "jwt",
+        "apiKey",
+        "session",
+        "libsql",
+        "axiomAuth",
+        "awsS3",
+        "gcpStorage",
+        "awsSqs",
+        "gcpPubSubQueue",
+        "awsSns",
+        "gcpPubSubTopic",
+        "awsDynamoDb",
+        "gcpFirestore",
+        "awsValkey",
+        "gcpValkey"
+      ],
+      "facilities": [
+        "protected-secrets",
+        "filesystem",
+        "network",
+        "redis",
+        "unix-signals",
+        "wasi"
+      ],
+      "limits": {
+        "jsonRequestBytes": 1048576,
+        "jsonResponseBytes": 8388608,
+        "sandboxModuleBytes": 4194304,
+        "artifactBytes": 16777216,
+        "releaseBytes": 536870912,
+        "releaseFiles": 256
+      },
+      "evidence": {
+        "scope": "linux-container-conformance",
+        "gates": [
+          "axiom-runtime/server/containers/verify.py"
+        ],
+        "hostedValidation": "local-linux-vm; arm64-native; amd64-emulated"
+      }
+    },
+    "container-arm64": {
+      "format": "axiom-server-target/v1",
+      "id": "container-arm64",
+      "revision": 1,
+      "runtime": "axiom-action-host/v1",
+      "runtimeVersion": "0.1.0",
+      "os": "linux",
+      "architecture": "aarch64",
+      "available": true,
+      "capabilities": [
+        "sharedValidation",
+        "typedFailures",
+        "managedFlow",
+        "structuredConcurrency",
+        "operationPolicies",
+        "typedConfiguration",
+        "providerTransactions",
+        "databasePersistence",
+        "typedInvocation",
+        "http",
+        "guards",
+        "effectGate",
+        "resourceBindings",
+        "sandbox",
+        "managed",
+        "streaming",
+        "distributedRateLimit",
+        "durableIdempotency",
+        "httpMetadata",
+        "reusableActions",
+        "serverCaching",
+        "outboundHttp",
+        "uploads",
+        "observability",
+        "requestBatching"
+      ],
+      "implementations": [
+        "managed",
+        "sandbox"
+      ],
+      "transports": [
+        "http-json",
+        "sse",
+        "ndjson",
+        "websocket",
+        "multipart"
+      ],
+      "providers": [
+        "publicConfiguration",
+        "postgres",
+        "jsonSnapshot",
+        "memoryCache",
+        "httpClient",
+        "localUpload",
+        "memoryCoordination",
+        "redisCoordination",
+        "jwt",
+        "apiKey",
+        "session",
+        "libsql",
+        "axiomAuth",
+        "awsS3",
+        "gcpStorage",
+        "awsSqs",
+        "gcpPubSubQueue",
+        "awsSns",
+        "gcpPubSubTopic",
+        "awsDynamoDb",
+        "gcpFirestore",
+        "awsValkey",
+        "gcpValkey"
+      ],
+      "facilities": [
+        "protected-secrets",
+        "filesystem",
+        "network",
+        "redis",
+        "unix-signals",
+        "wasi"
+      ],
+      "limits": {
+        "jsonRequestBytes": 1048576,
+        "jsonResponseBytes": 8388608,
+        "sandboxModuleBytes": 4194304,
+        "artifactBytes": 16777216,
+        "releaseBytes": 536870912,
+        "releaseFiles": 256
+      },
+      "evidence": {
+        "scope": "linux-container-conformance",
+        "gates": [
+          "axiom-runtime/server/containers/verify.py"
+        ],
+        "hostedValidation": "local-linux-vm; arm64-native; amd64-emulated"
+      }
+    },
+    "function-aws-amd64": {
+      "format": "axiom-server-target/v1",
+      "id": "function-aws-amd64",
+      "revision": 1,
+      "runtime": "axiom-action-host/v1",
+      "runtimeVersion": "0.1.0",
+      "os": "linux",
+      "architecture": "x86_64",
+      "available": true,
+      "capabilities": [
+        "sharedValidation",
+        "typedFailures",
+        "managedFlow",
+        "structuredConcurrency",
+        "operationPolicies",
+        "typedConfiguration",
+        "providerTransactions",
+        "databasePersistence",
+        "typedInvocation",
+        "http",
+        "guards",
+        "effectGate",
+        "resourceBindings",
+        "sandbox",
+        "managed",
+        "streaming",
+        "jobs",
+        "distributedRateLimit",
+        "durableIdempotency",
+        "httpMetadata",
+        "reusableActions",
+        "serverCaching",
+        "outboundHttp",
+        "uploads",
+        "observability",
+        "requestBatching"
+      ],
+      "implementations": [
+        "managed",
+        "sandbox"
+      ],
+      "transports": [
+        "http-json",
+        "multipart"
+      ],
+      "providers": [
+        "publicConfiguration",
+        "postgres",
+        "httpClient",
+        "redisCoordination",
+        "jwt",
+        "apiKey",
+        "session",
+        "libsql",
+        "axiomAuth",
+        "awsS3",
+        "gcpStorage",
+        "awsSqs",
+        "gcpPubSubQueue",
+        "awsSns",
+        "gcpPubSubTopic",
+        "awsDynamoDb",
+        "gcpFirestore",
+        "awsValkey",
+        "gcpValkey"
+      ],
+      "facilities": [
+        "protected-secrets",
+        "network",
+        "redis",
+        "unix-signals",
+        "wasi"
+      ],
+      "limits": {
+        "jsonRequestBytes": 1048576,
+        "jsonResponseBytes": 6291456,
+        "sandboxModuleBytes": 4194304,
+        "artifactBytes": 16777216,
+        "releaseBytes": 262144000,
+        "releaseFiles": 256
+      },
+      "evidence": {
+        "scope": "emulator-function-conformance",
+        "gates": [
+          "host runtime lambda-http-runtime/0.1.0"
+        ],
+        "hostedValidation": "not-performed"
+      }
+    },
+    "function-aws-arm64": {
+      "format": "axiom-server-target/v1",
+      "id": "function-aws-arm64",
+      "revision": 1,
+      "runtime": "axiom-action-host/v1",
+      "runtimeVersion": "0.1.0",
+      "os": "linux",
+      "architecture": "aarch64",
+      "available": true,
+      "capabilities": [
+        "sharedValidation",
+        "typedFailures",
+        "managedFlow",
+        "structuredConcurrency",
+        "operationPolicies",
+        "typedConfiguration",
+        "providerTransactions",
+        "databasePersistence",
+        "typedInvocation",
+        "http",
+        "guards",
+        "effectGate",
+        "resourceBindings",
+        "sandbox",
+        "managed",
+        "streaming",
+        "jobs",
+        "distributedRateLimit",
+        "durableIdempotency",
+        "httpMetadata",
+        "reusableActions",
+        "serverCaching",
+        "outboundHttp",
+        "uploads",
+        "observability",
+        "requestBatching"
+      ],
+      "implementations": [
+        "managed",
+        "sandbox"
+      ],
+      "transports": [
+        "http-json",
+        "multipart"
+      ],
+      "providers": [
+        "publicConfiguration",
+        "postgres",
+        "httpClient",
+        "redisCoordination",
+        "jwt",
+        "apiKey",
+        "session",
+        "libsql",
+        "axiomAuth",
+        "awsS3",
+        "gcpStorage",
+        "awsSqs",
+        "gcpPubSubQueue",
+        "awsSns",
+        "gcpPubSubTopic",
+        "awsDynamoDb",
+        "gcpFirestore",
+        "awsValkey",
+        "gcpValkey"
+      ],
+      "facilities": [
+        "protected-secrets",
+        "network",
+        "redis",
+        "unix-signals",
+        "wasi"
+      ],
+      "limits": {
+        "jsonRequestBytes": 1048576,
+        "jsonResponseBytes": 6291456,
+        "sandboxModuleBytes": 4194304,
+        "artifactBytes": 16777216,
+        "releaseBytes": 262144000,
+        "releaseFiles": 256
+      },
+      "evidence": {
+        "scope": "emulator-function-conformance",
+        "gates": [
+          "host runtime lambda-http-runtime/0.1.0"
+        ],
+        "hostedValidation": "not-performed"
+      }
+    },
+    "function-gcp-amd64": {
+      "format": "axiom-server-target/v1",
+      "id": "function-gcp-amd64",
+      "revision": 1,
+      "runtime": "axiom-action-host/v1",
+      "runtimeVersion": "0.1.0",
+      "os": "linux",
+      "architecture": "x86_64",
+      "available": true,
+      "capabilities": [
+        "sharedValidation",
+        "typedFailures",
+        "managedFlow",
+        "structuredConcurrency",
+        "operationPolicies",
+        "typedConfiguration",
+        "providerTransactions",
+        "databasePersistence",
+        "typedInvocation",
+        "http",
+        "guards",
+        "effectGate",
+        "resourceBindings",
+        "sandbox",
+        "managed",
+        "streaming",
+        "jobs",
+        "distributedRateLimit",
+        "durableIdempotency",
+        "httpMetadata",
+        "reusableActions",
+        "serverCaching",
+        "outboundHttp",
+        "uploads",
+        "observability",
+        "requestBatching"
+      ],
+      "implementations": [
+        "managed",
+        "sandbox"
+      ],
+      "transports": [
+        "http-json",
+        "multipart"
+      ],
+      "providers": [
+        "publicConfiguration",
+        "postgres",
+        "httpClient",
+        "redisCoordination",
+        "jwt",
+        "apiKey",
+        "session",
+        "libsql",
+        "axiomAuth",
+        "awsS3",
+        "gcpStorage",
+        "awsSqs",
+        "gcpPubSubQueue",
+        "awsSns",
+        "gcpPubSubTopic",
+        "awsDynamoDb",
+        "gcpFirestore",
+        "awsValkey",
+        "gcpValkey"
+      ],
+      "facilities": [
+        "protected-secrets",
+        "network",
+        "redis",
+        "unix-signals",
+        "wasi"
+      ],
+      "limits": {
+        "jsonRequestBytes": 1048576,
+        "jsonResponseBytes": 8388608,
+        "sandboxModuleBytes": 4194304,
+        "artifactBytes": 16777216,
+        "releaseBytes": 536870912,
+        "releaseFiles": 256
+      },
+      "evidence": {
+        "scope": "emulator-function-conformance",
+        "gates": [
+          "host runtime cloud-run-function/0.1.0"
+        ],
+        "hostedValidation": "not-performed"
+      }
+    }
+  }
+}

@@ -2130,7 +2130,7 @@ pub(super) async fn cmd_apply_with(
         }
     };
     let sha = change.change_sha256()?.to_hex();
-    let cx = EnvContext::new(plan_doc, env, None)?;
+    let cx = EnvContext::new(plan_doc, env, sel.inst())?;
     // A protected environment refuses fallback A before anything is applied.
     let builds = if destroy { Vec::new() } else { image_warnings(p, env, &change)? };
     let mut notes = notes;
@@ -4165,7 +4165,7 @@ mod tests {
         let domain =
             status_row(&cx, "native.domain", infra_model::ResourceKind::Native, ("provider.web", ProviderKind::Vercel), ResourceStatus::AwaitingValidation);
         state.resources = vec![blocked, domain];
-        // A row with `blockedBy` needs the v2 state format.
+        // IF9 M-D51: a row with `blockedBy` needs the v2 state format.
         state.seal_format();
         let store = p.store().unwrap_or_else(|f| panic!("{}", f.message));
         store.lock(&cx.env_key, "test").unwrap().commit(&mut state).unwrap();

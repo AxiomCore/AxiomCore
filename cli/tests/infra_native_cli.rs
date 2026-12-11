@@ -176,7 +176,7 @@ fn aws_native_compiles_and_refuses_misuse() {
         "nested keys verbatim"
     );
     let legacy = row("native.legacy");
-    assert_eq!(legacy["origin"]["external"]["id"]["string"], "https://sqs.eu-west-2.amazonaws.com/000000000000/legacy", "{legacy}");
+    assert_eq!(legacy["origin"], json!({"kind": "external", "id": {"string": "https://sqs.eu-west-2.amazonaws.com/000000000000/legacy"}}), "{legacy}");
     assert!(legacy["properties"].as_array().is_none_or(|p| p.is_empty()), "{legacy}");
     assert_eq!(legacy["removal"], "retain");
 

@@ -957,6 +957,17 @@ fn report(links: &[Linked], as_json: bool, dry_run: bool) -> Result<()> {
         if dry_run {
             println!("Link of {} for {} (dry run, nothing written):", r.workload, r.environment);
             println!("  authority request: {}", r.authority_request.grants.join(", "));
+            if !r.authority_request.put_conditions.is_empty() {
+                // DRV-IAM-01: the call sites' put conditions, which add the
+                // read-back permissions to the cloud grants.
+                let conditions: Vec<String> = r
+                    .authority_request
+                    .put_conditions
+                    .iter()
+                    .map(|(g, c)| format!("{g} ({})", serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()))
+                    .collect();
+                println!("  put conditions: {}", conditions.join(", "));
+            }
             for b in &r.bindings {
                 println!("  {} → {}", b.resource, b.provider);
             }

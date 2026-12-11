@@ -16,10 +16,9 @@ waits.
 Ingress, hostnames and certificates are Experimental and are not in any
 released Axiom CLI yet. They have been verified on local cloud emulators and
 test fakes only, never on a real AWS or Google Cloud account. Request routing,
-TLS and real certificate issuance have not been checked. This CLI plans and
-applies emulated environments only; the waiting and DNS behaviour below is
-what a live apply does, and it has been verified with the engine against the
-emulators. See [What has been verified](#what-has-been-verified).
+TLS and real certificate issuance have not been checked. The waiting and DNS
+behaviour below is what a live apply does; it has been verified with the
+engine against the emulators only. See [What has been verified](#what-has-been-verified).
 </StatusNote>
 
 ## Declare an ingress
@@ -157,13 +156,14 @@ local files only, with no credentials and no cloud calls.
 
 | Option | Meaning |
 | --- | --- |
-| `--env <NAME>` | The environment. Default: the single emulated environment. Like `plan`, this CLI refuses a live environment with `AIN112`. |
+| `--env <NAME>` | The environment. Default: the single emulated environment. `dns` reads the project's local state folder only, so a live environment, whose state is in its [state store](/infrastructure/state-stores), shows no records yet. |
 | `--json` | Print `{environment, records, manual}`; each record is `{resource, purpose, record, mode, status}`, with `purpose` `hostname` or `certificateValidation` and `mode` `manual` or `zone`. |
 
 An environment with no DNS records says so, and one that was never applied
 asks you to apply it first. In the sandbox,
 hostnames resolve to `127.0.0.1` and no record is written, so the list is
-empty. Records to publish appear once live environments can be applied.
+empty. Records to publish appear only in an environment applied with a
+local state folder.
 
 ## Certificates
 

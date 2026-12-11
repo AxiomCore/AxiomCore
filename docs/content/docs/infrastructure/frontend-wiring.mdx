@@ -11,11 +11,13 @@ instead: the frontend names an output the project declares with
 The frontend never sees the infrastructure plan, its secrets or any output
 that is not public.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 `baseUrlFrom` and `[infrastructure.<alias>]` are Experimental and are not in
 any released Axiom CLI yet. Choosing the environment with `--env` on
 `axiom build`, and on `axiom run` for a frontend, arrives with the same CLI
 change. Messages can change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ```mermaid title="Where a wired base URL comes from"
@@ -33,9 +35,10 @@ the selected environment. The lock records only the reference text, so it is
 the same for every environment.
 
 <Callout type="warn" title="Outputs come from an applied environment">
-`outputs.json` is written by [`axiom infra apply`](/infrastructure/plan-and-apply),
-for emulated environments only. Until the environment is applied, a build that
-wires `baseUrlFrom` stops with `AIN311`.
+`outputs.json` is written by [`axiom infra apply`](/infrastructure/plan-and-apply)
+after every complete apply, emulated or [live](/infrastructure/live-environments).
+Until the environment is applied, a build that wires `baseUrlFrom` stops with
+`AIN311`.
 </Callout>
 
 ## Declare a public output

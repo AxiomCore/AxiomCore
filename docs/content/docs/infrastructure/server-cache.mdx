@@ -9,10 +9,12 @@ resource can come from an infrastructure project: declare it with `from:` a
 `cache`, and the link step binds it to the provider's managed Valkey cache
 with only the permissions the server cache needs.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 A `serverCache` on a cache from an infrastructure project is Experimental and
 is not in any released Axiom CLI yet. The cache interface it uses can change,
 and the link step prints a warning for every workload that uses it.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Declare it
@@ -68,7 +70,7 @@ validates; the authority the plan shows is the cache operations they map to.
 | Environment | Result |
 | --- | --- |
 | Emulated | Refused with `AIN362`: the sandbox runs no cache, because a cache needs Docker. See [Providers and resource kinds](/infrastructure/sandbox#providers-and-resource-kinds). |
-| Live | A cache cannot be created in a live environment yet: cloud caches need a private network, which is not available. `axiom infra link --dry-run` checks the binding. |
+| Live | A cache cannot be created in a live environment yet: the engine has no cloud cache driver in this release. `axiom infra link --dry-run` checks the binding. |
 
 Until caches can be created in a live environment, keep a hand-written cache
 resource for local runs.

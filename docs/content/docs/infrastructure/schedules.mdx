@@ -11,9 +11,11 @@ cloud provider's scheduler: EventBridge Scheduler on AWS, Cloud Scheduler on
 Google Cloud. Each tick is a message on the queue that carries the job, so the
 backend runs it like any other job.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 `scheduler` is Experimental and is not in any released Axiom CLI yet. The
 source forms, checks and created resources can change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Declare a scheduler

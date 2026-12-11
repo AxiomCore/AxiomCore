@@ -88,7 +88,7 @@ compile and has several sandboxes, name one with `--env`.
 | Provider kind | Sandbox |
 | --- | --- |
 | `aws` | The AWS emulator, managed by the CLI. |
-| `gcp` | Not available yet. `up` fails with `AXINFRA_ENGINE_PLATFORM`. |
+| `gcp` | Not available on your machine yet: `up` fails with `AXINFRA_ENGINE_PLATFORM`. A [hosted sandbox](#hosted-sandboxes---cloud) (`up --cloud`) serves Google Cloud resources. |
 | `local` | Runs beside the sandbox, not in it. See [Local development](/infrastructure/local-development). |
 | `cloudflare` | Local Workers: no emulator process, data in the environment's `workers-state` folder, and `axiom run` serves the Worker on loopback. Verified locally only. See [Cloudflare](/infrastructure/cloudflare#run-it-locally). |
 
@@ -376,7 +376,7 @@ does not exercise is in the fidelity report:
 
 With `--json`, a function on `gcp` is also listed under `emulatorClasses` as
 `unsupported`, because the Google Cloud emulator cannot run functions. The
-`gcp` sandbox itself is not available yet; see
+`gcp` sandbox is not available on your machine yet; see
 [Providers and resource kinds](#providers-and-resource-kinds).
 
 ## The fidelity report

@@ -78,41 +78,6 @@
           "message": "`google_pubsub_topic.audit` is carried as an unpromoted Terraform resource",
           "severity": "info",
           "subject": "google_pubsub_topic.audit"
-        },
-        {
-          "code": "AIN475",
-          "detail": [],
-          "message": "`google_pubsub_topic` is not in the catalog; carried untyped",
-          "severity": "warning",
-          "subject": "google_pubsub_topic"
-        },
-        {
-          "code": "AIN475",
-          "detail": [],
-          "message": "`google_secret_manager_secret` is not in the catalog; carried untyped",
-          "severity": "warning",
-          "subject": "google_secret_manager_secret"
-        },
-        {
-          "code": "AIN475",
-          "detail": [],
-          "message": "`google_service_account` is not in the catalog; carried untyped",
-          "severity": "warning",
-          "subject": "google_service_account"
-        },
-        {
-          "code": "AIN475",
-          "detail": [],
-          "message": "`google_storage_bucket` is not in the catalog; carried untyped",
-          "severity": "warning",
-          "subject": "google_storage_bucket"
-        },
-        {
-          "code": "AIN475",
-          "detail": [],
-          "message": "`google_storage_bucket_iam_member` is not in the catalog; carried untyped",
-          "severity": "warning",
-          "subject": "google_storage_bucket_iam_member"
         }
       ],
       "grantsComparison": {

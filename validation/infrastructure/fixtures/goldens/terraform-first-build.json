@@ -1,98 +1,16 @@
 {
   "build": {
-    "diagnostics": [
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_pubsub_topic` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_secret_manager_secret` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_service_account` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_storage_bucket_iam_member` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_storage_bucket` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      }
-    ],
+    "diagnostics": [],
     "package": "<root>/infrastructure-terraform-first/infra/.axiom/contracts/platform.axiom",
     "plan": "<root>/infrastructure-terraform-first/infra/.axiom/contracts/platform.plan.json"
   },
   "check": {
-    "diagnostics": [
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_pubsub_topic` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_secret_manager_secret` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_service_account` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_storage_bucket_iam_member` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      },
-      {
-        "code": "AIN475",
-        "end": 195,
-        "file": "main.acore",
-        "message": "`google_storage_bucket` is not in the catalog; carried untyped",
-        "severity": "warning",
-        "start": 156
-      }
-    ],
+    "diagnostics": [],
     "errors": 0,
     "valid": true,
-    "warnings": 5
+    "warnings": 0
   },
   "contractSha256": "4d16137044d79c75669f8010c5f533b68bfc7e679eeb553614224c8ee9a70016",
   "packageSha256": "6858f6fa2d2a19967c6757c8de5b4f2a8d13d60f2147aa9ff24bfbd7344a005b",
-  "planSha256WithoutCompilerIdentity": "2e8901de550a24cfe0fe37d35ae563b25eebb1540c66346a9a6f0be225c0852d"
+  "planSha256WithoutCompilerIdentity": "d89eb0286503b948b411882a780a020878d9d274cf12384c24ced7ada7be978b"
 }

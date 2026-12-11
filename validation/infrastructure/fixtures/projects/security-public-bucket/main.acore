@@ -1,0 +1,16 @@
+// Release acceptance: AXSEC-201 must fire on this bucket, with a stable finding id.
+project(id: "acceptance.security", version: "1.0.0")
+module acceptance.security
+
+provider cloud(kind: ProviderKind.aws, default: true)
+
+parameter awsAccount(type: String)
+
+bucket site(access: BucketAccess.publicRead)
+
+environment dev(mode: EnvironmentMode.emulated)
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter awsAccount(value: "000000000000")
+  provider cloud(region: "ap-south-1", account: Parameters.awsAccount)
+}

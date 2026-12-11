@@ -1,0 +1,17 @@
+{
+  "blessedWith": {
+    "sha256": "16034b09faec53061bd54b541e6604005fb02b438cca69ec71eb829b170f819a",
+    "version": "axiom 0.160.0"
+  },
+  "format": "axiom-infrastructure-acceptance-fixtures/v1",
+  "shop": {
+    "contractSha256": "53c65648c5abf323e7b6d57304894b03554224f080a8cc9e21185535cb0a001f",
+    "packageSha256": "a25dea2f2b8ee50ae9dfcde7ba452dc9439ff46fa2fb7fadb263da60564fea81",
+    "planSha256WithoutCompilerIdentity": "4fe9c3a86432b27b3c3778c3671b89a7ee1f278864485ce55def6f3bc2192aa9"
+  },
+  "terraformFirst": {
+    "contractSha256": "4d16137044d79c75669f8010c5f533b68bfc7e679eeb553614224c8ee9a70016",
+    "packageSha256": "6858f6fa2d2a19967c6757c8de5b4f2a8d13d60f2147aa9ff24bfbd7344a005b",
+    "planSha256WithoutCompilerIdentity": "2e8901de550a24cfe0fe37d35ae563b25eebb1540c66346a9a6f0be225c0852d"
+  }
+}

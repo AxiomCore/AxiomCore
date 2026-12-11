@@ -1,0 +1,62 @@
+{
+  "coverage": {
+    "coveredEndpointCount": 0,
+    "defaultPolicyEndpointCount": 0,
+    "endpointCount": 0,
+    "evidenceCount": 0,
+    "explicitEndpointCount": 0,
+    "protectedEndpointCount": 0,
+    "publicEndpointCount": 0,
+    "uncoveredEndpointCount": 0
+  },
+  "declarations": {
+    "auth": {},
+    "data": {},
+    "defaultPolicy": "",
+    "effects": {},
+    "endpoints": {},
+    "format": "axiom-security/v1",
+    "invariants": {},
+    "mode": "audit",
+    "paths": {},
+    "permissions": {},
+    "policies": {},
+    "principals": {},
+    "processes": {},
+    "rateLimits": {},
+    "resources": {},
+    "services": {},
+    "uploads": {}
+  },
+  "evidence": [],
+  "findings": [
+    {
+      "evidence": [
+        "resource:bucket.site",
+        "environment:dev",
+        "environment:production"
+      ],
+      "id": "axsec-201_870bfdbd856c",
+      "message": "`bucket.site` is publicly readable (`access: BucketAccess.publicRead`).",
+      "remediation": "Keep the bucket private and serve objects through signed URLs or a site, or record why the data is public.",
+      "rule": "AXSEC-201",
+      "severity": "error",
+      "status": "uncovered",
+      "target": "bucket.site"
+    }
+  ],
+  "format": "axiom-security-manifest/v1",
+  "graph": {
+    "edges": [],
+    "nodes": [
+      {
+        "id": "resource:bucket.site",
+        "kind": "bucket",
+        "label": "bucket.site"
+      }
+    ]
+  },
+  "hash": "d4a0c48fdfaa3fdcc85c938ba25ce2dca06515e8e3aa9d20ceb92987c27602da",
+  "mode": "audit",
+  "ruleSetVersion": "2026-12-09"
+}

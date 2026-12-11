@@ -1,0 +1,7 @@
+{
+  "format": "axiom-infrastructure-seed/v1",
+  "resource": "bucket.uploads",
+  "operations": [
+    {"op": "put", "key": "welcome.txt", "text": "hello from the seed", "contentType": "text/plain"}
+  ]
+}

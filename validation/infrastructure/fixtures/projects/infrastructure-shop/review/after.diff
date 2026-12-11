@@ -1,0 +1,7 @@
+23c23
+< queue orders(visibility: 30s, retention: 4d, deadLetter: deadLetter(after: 5))
+---
+> queue orders(visibility: 60s, retention: 4d, deadLetter: deadLetter(after: 5))
+24a25,26
+> bucket invoices(access: BucketAccess.private, removal: RemovalPolicy.retain)
+> 

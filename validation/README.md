@@ -49,3 +49,13 @@ python3 validation/database-handlers-acceptance.py --cli /absolute/path/to/axiom
 ```
 
 Maintainer PostgreSQL provisioning uses the qualified managed validator assets. Developers follow each example README and use Axiom commands with their connection URL. Neither suite targets user databases.
+
+## Infrastructure release acceptance (Experimental)
+
+`infrastructure/acceptance.py` checks a CLI binary against committed fixtures. The fixtures are copies of the examples repository's `infrastructure-shop` and `infrastructure-terraform-first`, plus expected digests and goldens. It covers `infra check` and `infra build` (the contract, package and plan digests), `diff --format infra`, Security Mode for infrastructure (clean on the shop; AXSEC-201 with a stable finding id on a public bucket) and `infra import report`. The offline stage needs only Python 3 and the binary. It uses no network, no credentials and no emulator, and removes cloud credential variables from every command it runs. It runs twice by default, each time in a fresh copy, and fails unless both runs give the same digest:
+
+```sh
+python3 validation/infrastructure/acceptance.py --binary /path/to/axiom --report /path/to/report.json
+```
+
+`--sandbox` adds a stage meant for Linux; other systems need `--sandbox-any-os`. The CLI installs the emulator and verifies it against its pins, into a fresh folder unless you pass `--engine-dir`. The stage then runs `infra sandbox up` and `infra apply` on the shop's emulated `dev` environment, reads a bucket back, and runs `infra destroy`, `sandbox down` and `sandbox destroy`. It fails if any process is left, or any file other than a retained database's data folder and the retired state record. Both of those stay inside the disposable project copy, which the script removes. `--examples <examples checkout>` fails when the copied projects differ from the examples repository. `--update-fixtures` rewrites the expected values from a binary; review that diff before you commit it. See `infrastructure/fixtures/README.md`.

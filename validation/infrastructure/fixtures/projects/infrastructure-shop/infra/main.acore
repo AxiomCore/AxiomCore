@@ -1,0 +1,59 @@
+// The shop's infrastructure: storage, messaging, a secret, the database the
+// sibling database project runs in, and the workload that runs the backend.
+// It holds no secret values, no account ids and no real project names.
+project(id: "shop.infra", version: "1.0.0")
+module shop.infra
+
+// AWS. The same declarations compile on GCP with `kind: ProviderKind.gcp`, a
+// `project:` setting in place of `account:` in each live environment, and
+// `Gcp.Storage.Bucket(...)` in place of the AWS bucket options below.
+provider cloud(kind: ProviderKind.aws, default: true)
+
+// Supplied per live environment. Replace the placeholder with your own.
+parameter awsAccount(type: String)
+
+// Storage and messaging
+bucket uploads(
+  access: BucketAccess.private,
+  versioning: true,
+  removal: RemovalPolicy.retain,
+  expire: [rule(prefix: "tmp/", after: 7d)],
+)
+
+queue orders(visibility: 30s, retention: 4d, deadLetter: deadLetter(after: 5))
+
+topic orderEvents()
+
+// Fan-out: every message published to the topic lands in the queue.
+subscription fulfilment(topic: Topics.orderEvents, queue: Queues.orders)
+
+collection sessions(key: .id, expiry: .expiresAt)
+
+// A container and a purpose, never a value. The sandbox value is a seed.
+secret paymentKey(purpose: SecretPurpose.authenticateHttp)
+
+// "database" is the manifest alias of the type = "database" project.
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+
+// Runs the backend. What it may call is derived from the backend at link
+// time; nothing is granted here.
+workload api(backend: "backend", runtime: WorkloadRuntime.container, ingress: Ingress.public)
+
+// Environments
+// `dev` is emulated: `axiom infra sandbox up` runs it on your machine.
+environment dev(mode: EnvironmentMode.emulated)
+
+environment staging(mode: EnvironmentMode.live) {
+  parameter awsAccount(value: "000000000000")
+  provider cloud(region: "ap-south-1", account: Parameters.awsAccount)
+}
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter awsAccount(value: "000000000000")
+  provider cloud(region: "ap-south-1", account: Parameters.awsAccount)
+
+  override sqlDatabase SqlDatabases.main(size: SqlSize.small, highAvailability: true)
+  override bucket Buckets.uploads(options: Aws.S3.Bucket(tieringAfter: 30d))
+}
+
+output uploadsBucket(value: Buckets.uploads.name)

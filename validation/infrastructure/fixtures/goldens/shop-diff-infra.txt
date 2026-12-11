@@ -1,0 +1,12 @@
+axiom-infrastructure-plan/v1: plan-before.json → plan-after.json
+
+Resources
+  + bucket.invoices  [kind bucket]
+  ~ queue.orders
+      + properties.visibility: {"name":"visibility","value":{"durationMs":60000}}
+
+Other
+  ~ contractSha256: 53c65648c5abf323e7b6d57304894b03554224f080a8cc9e21185535cb0a001f → 8952d07787393a1faafe19fd7a81fd336d033deafe72e74af95d8c8478c2e12c
+  ~ sourceSha256: 32184b2c693d67f3534896fbec4153ab5f7aaed069ebcbafe2b3b8a9ecd6e7f1 → a81f57ebecf44bd52f4660da833a513fc9dd8fdd3eb518a656bca2bd9f964ae3
+
+1 added, 0 removed, 1 modified, 2 other field changes

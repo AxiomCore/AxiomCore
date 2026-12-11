@@ -1,0 +1,4 @@
+# Build outputs, link files, lock files and sandbox state stay local.
+# Committed Terraform evidence (.axiom/terraform/) is kept.
+**/.axiom/*
+!**/.axiom/terraform/

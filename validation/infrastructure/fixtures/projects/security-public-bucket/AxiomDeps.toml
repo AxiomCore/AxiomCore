@@ -1,0 +1,3 @@
+# A protected live environment and a publicly readable bucket: AXSEC-201 fires.
+type = "infrastructure"
+targets = ["server"]

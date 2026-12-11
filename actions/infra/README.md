@@ -30,6 +30,7 @@ permissions:
   contents: read
   id-token: write       # the cloud identity (OIDC), exchanged by the CLI
   pull-requests: write  # the one review comment
+  issues: write         # the comment is posted through the issues API
 ```
 
 - **Cloud credentials.** They come only from the job's OIDC token (AWS web

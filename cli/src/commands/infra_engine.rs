@@ -2011,9 +2011,9 @@ pub(super) fn cost_json(report: &infra_model::cost::CostReport) -> Value {
 
 /// Axiom Cloud prices are a policy row (0.000000, included in the plan),
 /// still waiting for the owner's decision.
-const NOT_FINAL_NOTE: &str = "Axiom Cloud prices are not final; these lines show the current included-in-plan price of 0.000000";
+pub(super) const NOT_FINAL_NOTE: &str = "Axiom Cloud prices are not final; these lines show the current included-in-plan price of 0.000000";
 
-fn not_final(report: &infra_model::cost::CostReport) -> Vec<&str> {
+pub(super) fn not_final(report: &infra_model::cost::CostReport) -> Vec<&str> {
     report.resources.iter().filter(|l| l.provider == Some(infra_model::ProviderKind::AxiomCloud)).map(|l| l.resource.as_str()).collect()
 }
 

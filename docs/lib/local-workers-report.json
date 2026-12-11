@@ -1,0 +1,467 @@
+{
+  "format": "axiom-infra-conformance/v1",
+  "environment": "local-workers",
+  "source": "infra-conformance local Workers run, 2026-12-10",
+  "kCodes": [
+    {
+      "id": "K1",
+      "text": "Workers KV reads in other locations may be stale for up to about 60 s (not observable on local workerd)"
+    },
+    {
+      "id": "K2",
+      "text": "collection.query on KV is a prefix list (≤ 100 keys) plus one get per key: not a consistent snapshot"
+    },
+    {
+      "id": "K3",
+      "text": "KV's TTL floor is 60 s: a nearer expiresAt is stored for 60 s and hidden on read from its own expiry"
+    },
+    {
+      "id": "K4",
+      "text": "KV allows about one write per second per key (not enforced by local workerd)"
+    },
+    {
+      "id": "K5",
+      "text": "a KV query lists in ascending key order only: descending is refused (invalidInput)"
+    },
+    {
+      "id": "K-Q1",
+      "text": "Queues sendBatch reports no per-entry outcome: a throw makes the whole batch indeterminate"
+    },
+    {
+      "id": "K-Q2",
+      "text": "a Queues message holds at most 128 KB (part 30's portable ceiling is 256 KiB): larger is tooLarge"
+    },
+    {
+      "id": "K-Q3",
+      "text": "Queues messages carry no attributes: the glue's envelope holds body and attributes, with no axiom-trace"
+    }
+  ],
+  "cases": [
+    {
+      "id": "BKT-HEAD-01",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-HEAD-02",
+      "group": "bucket/v1",
+      "marker": "unsupported(bindingAuthority)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-PUT-01",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-PUT-02",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-PUT-03",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-PUT-04",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-PUT-05",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-PUT-09",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-PUT-10",
+      "group": "bucket/v1",
+      "marker": "unsupported(faultInjection)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-PUT-11",
+      "group": "bucket/v1",
+      "marker": "unsupported(faultInjection)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-PUT-06",
+      "group": "bucket/v1",
+      "marker": "unsupported(faultInjection)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-PUT-07",
+      "group": "bucket/v1",
+      "marker": "unsupported(bindingAuthority)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-PUT-08",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-GET-01",
+      "group": "bucket/v1",
+      "marker": "unsupported(workersGetCeiling)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-GET-02",
+      "group": "bucket/v1",
+      "marker": "unsupported(workersGetCeiling)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-GET-03",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-STORE-01",
+      "group": "bucket/v1",
+      "marker": "refused(multipart)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-STORE-02",
+      "group": "bucket/v1",
+      "marker": "refused(multipart)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-DEL-01",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-DEL-02",
+      "group": "bucket/v1",
+      "marker": "refused(conditionalWrites)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-DEL-03",
+      "group": "bucket/v1",
+      "marker": "refused(conditionalWrites)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-LIST-01",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-LIST-02",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-LIST-03",
+      "group": "bucket/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-SIGN-01",
+      "group": "bucket/v1",
+      "marker": "refused(presignedUrls)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-SIGN-02",
+      "group": "bucket/v1",
+      "marker": "refused(presignedUrls)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-SIGN-03",
+      "group": "bucket/v1",
+      "marker": "refused(presignedUrls)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-SIGN-04",
+      "group": "bucket/v1",
+      "marker": "refused(presignedUrls)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-SIGN-05",
+      "group": "bucket/v1",
+      "marker": "refused(presignedUrls)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-SIGN-06",
+      "group": "bucket/v1",
+      "marker": "refused(presignedUrls)",
+      "outcome": "pass"
+    },
+    {
+      "id": "BKT-ERR-01",
+      "group": "bucket/v1",
+      "marker": "unsupported(faultInjection)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-ERR-02",
+      "group": "bucket/v1",
+      "marker": "unsupported(faultInjection)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-ERR-03",
+      "group": "bucket/v1",
+      "marker": "unsupported(realThrottling)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "BKT-AUTH-01",
+      "group": "bucket/v1",
+      "marker": "unsupported(bindingAuthority)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "QUE-SEND-01",
+      "group": "queue/v1",
+      "marker": "x(K-Q3)",
+      "outcome": "expected-to-differ"
+    },
+    {
+      "id": "QUE-SEND-02",
+      "group": "queue/v1",
+      "marker": "x(K-Q2)",
+      "outcome": "expected-to-differ"
+    },
+    {
+      "id": "QUE-SEND-03",
+      "group": "queue/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "QUE-SEND-04",
+      "group": "queue/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "QUE-BATCH-01",
+      "group": "queue/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "QUE-BATCH-02",
+      "group": "queue/v1",
+      "marker": "unsupported(faultInjection; K-Q1)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "QUE-DUP-01",
+      "group": "queue/v1",
+      "marker": "unsupported(faultInjection)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "QUE-ORDER-01",
+      "group": "queue/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "DLV-LEASE-01",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-LEASE-02",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-RETRY-01",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-RETRY-02",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-RETRY-03",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-RETRY-04",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-DEAD-01",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-DEAD-02",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-DEAD-03",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-REDRIVE-01",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-CANCEL-01",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "DLV-LATE-01",
+      "group": "queue/v1",
+      "marker": "unsupported(queueConsumer)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "QUE-SUB-01",
+      "group": "queue/v1",
+      "marker": "unsupported(gcpOnly)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "QUE-AUTH-01",
+      "group": "queue/v1",
+      "marker": "unsupported(bindingAuthority)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "COL-GET-01",
+      "group": "collection/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-PUT-01",
+      "group": "collection/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-PUT-02",
+      "group": "collection/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-PUT-03",
+      "group": "collection/v1",
+      "marker": "refused(conditionalWrites)",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-PUT-04",
+      "group": "collection/v1",
+      "marker": "refused(conditionalWrites)",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-PUT-05",
+      "group": "collection/v1",
+      "marker": "refused(conditionalWrites)",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-DEL-01",
+      "group": "collection/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-Q-01",
+      "group": "collection/v1",
+      "marker": "x(K5)",
+      "outcome": "expected-to-differ"
+    },
+    {
+      "id": "COL-Q-03",
+      "group": "collection/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-Q-02",
+      "group": "collection/v1",
+      "marker": "unsupported(workersResponseCeiling)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "COL-TTL-01",
+      "group": "collection/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-TTL-02",
+      "group": "collection/v1",
+      "marker": "run",
+      "outcome": "pass"
+    },
+    {
+      "id": "COL-AUTH-01",
+      "group": "collection/v1",
+      "marker": "unsupported(bindingAuthority)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "COL-AUTH-02",
+      "group": "collection/v1",
+      "marker": "unsupported(gcpOnly)",
+      "outcome": "skipped"
+    },
+    {
+      "id": "COL-LIM-01",
+      "group": "collection/v1",
+      "marker": "unsupported(gcpOnly)",
+      "outcome": "skipped"
+    }
+  ]
+}

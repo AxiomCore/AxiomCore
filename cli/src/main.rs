@@ -493,6 +493,10 @@ enum Commands {
         /// Frontend [auth.environments.<name>] baked into the runtime configuration (default development)
         #[arg(long, value_name = "NAME")]
         auth_environment: Option<String>,
+        /// Reviewed workspace root holding axiom-runtime/server/worker-core;
+        /// required for a workload(runtime: worker) (IF13 DC13-18)
+        #[arg(long, value_name = "DIR")]
+        runtime_source: Option<PathBuf>,
     },
     /// Validate or bootstrap the optional Domain Model v1 layer
     Domain {
@@ -3340,8 +3344,10 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
             identities,
             watch,
             auth_environment,
+            runtime_source,
         } => {
             commands::ui::set_auth_environment(auth_environment.clone())?;
+            commands::worker_run::set_runtime_source(runtime_source.clone());
             if commands::app::is_axiom_application(source) {
                 if environment.is_some()
                     || mode.is_some()

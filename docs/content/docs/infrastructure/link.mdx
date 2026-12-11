@@ -71,7 +71,7 @@ kind = "backend"
 | Argument | Type | Default | Rule |
 | --- | --- | --- | --- |
 | `backend` | `[projects]` alias | required | Unknown, or not `kind = "backend"`, is `AIN306`. |
-| `runtime` | `WorkloadRuntime` | required | `WorkloadRuntime.container` or `WorkloadRuntime.function` (Experimental, see [Function workloads](/infrastructure/functions)). `worker` is `AIN112`. |
+| `runtime` | `WorkloadRuntime` | required | `WorkloadRuntime.container`, `WorkloadRuntime.function` (Experimental, see [Function workloads](/infrastructure/functions)), or `WorkloadRuntime.worker` on a `cloudflare` provider (see [Cloudflare](/infrastructure/cloudflare#bind-a-worker-to-its-resources)). `worker` on another provider is `AIN201`. |
 | `memory` | `Size` | `512Mi` | `128Mi` to `32Gi` (`AIN125`). |
 | `instances` | `scale(min:, max:)` | | `min` 0 to 100, `max` 1 to 1000, and `min` at most `max` (`AIN125`). `min: 0` on an `aws` provider is `AIN201`, except for a function. |
 | `ingress` | `Ingress` | `Ingress.internal` | `none`, `internal` or `public`. |

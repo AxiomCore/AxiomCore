@@ -28,7 +28,7 @@ validation and inspection all use the same assessment.
 | `native-server` | **Experimental** | Managed and verified sandbox HTTP actions on macOS `aarch64` and Linux `aarch64` or `x86_64` | Local conformance on the host |
 | `container-arm64` | **Experimental** | A Linux arm64 image built from source | Native arm64 Linux runtime checks |
 | `container-amd64` | **Experimental** | A Linux x86_64 image built from source | Runtime checks under emulation on arm64 Linux |
-| `cloudflare-workers-local` | **Experimental** | A managed JSON API with HS256 JWT and HTTPS providers, in local workerd | Local workerd checks; no hosted run |
+| `cloudflare-workers-local` | **Experimental** | A managed JSON API with HS256 JWT, HTTPS providers and native R2, Queues and Workers KV bindings, in local workerd | Verified locally only; no hosted run |
 | `cloudflare-workers` | **Coming soon** | Hosted Workers | Hosted acceptance not performed |
 | `function-aws-arm64`, `function-aws-amd64` (AWS Lambda), `function-gcp-amd64` (Cloud Run) | **Experimental** | A backend on a function host, without streams, WebSockets or instance-local state. See [Function workloads](/infrastructure/functions) | Local emulators only; no real-cloud run. A release CLI cannot package one yet (`AXPACKAGE_BOOTSTRAP_UNPINNED`) |
 | `edge` | **Coming soon** | No generic edge runtime | None |
@@ -340,15 +340,22 @@ Native `serve` and `run-bundle` stay separate host workflows.
 
 - **Capabilities.** The Workers record lists only `sharedValidation`,
   `typedInvocation`, `http`, `guards`, `effectGate`, `resourceBindings`,
-  `managed`, `httpMetadata`, `reusableActions` and `outboundHttp`. Actions
-  written with the current managed form (`let`, `await`, `guard`, `return`,
-  `fail`) need `managedFlow` and typed failures need `typedFailures`, so they
-  are rejected; Workers runs the data-only `perform`, `invoke` and `result`
-  form. Outbound declarations must allow one attempt.
+  `managed`, `httpMetadata`, `reusableActions`, `outboundHttp` and
+  `typedFailures`. Actions written with the current managed form (`let`,
+  `await`, `guard`, `return`, `fail`) need `managedFlow`, so they are
+  rejected; Workers runs the step form: `perform`, `invoke` and `result`.
+  Outbound declarations must allow one attempt.
 - **Authentication.** HS256 JWT only, with a key of at least 32 bytes and
   signature, issuer, audience, expiry, not-before, issued-at and unambiguous
   claim checks. API-key and session files and other algorithms are rejected.
-- **Resources.** Only `httpClient`, with a reviewed `outbound` declaration for
+- **Native bindings.** A bucket, queue or collection on a `cloudflare`
+  infrastructure provider is bound as a native R2, Queues or Workers KV
+  binding. `axiom infra link` writes `worker-bindings.json`; pass it to
+  `axiom server package` with `--bindings`, or let `axiom run` do it. R2
+  multipart uploads and presigned URLs, conditional KV writes and queue
+  consumers are refused (`AIN361`), and every AWS or GCP data adapter is
+  refused. See [Cloudflare](/infrastructure/cloudflare).
+- **Remote resources.** `httpClient`, with a reviewed `outbound` declaration for
   every operation. Bind `origin`, `credential`, `allowLoopback` and
   `idempotencySupported`. Origins must be HTTPS with no credentials, path,
   query or fragment; `allowLoopback` must be `false`; literal IP and loopback
@@ -372,14 +379,15 @@ custom providers, resource dependencies, retries, jobs, queues, schedules,
 uploads, streams, native interceptors, server caches and admission
 coordination. Each gets a diagnostic at the unsupported declaration. A
 per-action concurrency limit below the two-request isolate bound needs a
-separate profile. D1, KV, R2, Durable Objects, sockets and cache APIs need
-their own adapter and checks. For example, replacing an action with a native
+separate profile. D1, Durable Objects, sockets and cache APIs need their own
+adapter and checks. For example, replacing an action with a native
 implementation fails at `actions.NAME.implementation`, and file-based API keys
 and the Unix snapshot provider are rejected.
 
 ### Hosted Workers
 
-Hosted acceptance is a separate operator step that has not been performed.
+Local Workers only; hosted Cloudflare is pending. Hosted acceptance is a
+separate operator step that has not been performed.
 After choosing an account, Worker name, provider destinations and budget,
 verify the immutable bundle, bind platform secrets separately, upload a
 version, send authenticated hosted requests and record the runtime and version

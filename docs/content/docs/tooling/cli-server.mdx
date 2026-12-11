@@ -226,10 +226,10 @@ No options other than `--help`.
 | --- | --- | --- |
 | `native-server` | Yes, on macOS `aarch64` and Linux `aarch64`/`x86_64` | Managed and verified sandbox HTTP actions. Database persistence and the PostgreSQL provider are included only on macOS `aarch64`. |
 | `container-amd64`, `container-arm64` | Yes | Linux managed and sandbox HTTP images, built from `--runtime-source`, or on the published builder image (**Coming soon**). |
-| `cloudflare-workers-local` | Yes | Portable managed JSON API with HS256 JWT and bounded HTTP providers, checked with local workerd. Packaging needs `--runtime-source`. |
+| `cloudflare-workers-local` | Yes | Portable managed JSON API with HS256 JWT, bounded HTTP providers and native R2, Queues and Workers KV bindings, checked with local workerd. Packaging needs `--runtime-source`; pass the `worker-bindings.json` that `axiom infra link` writes with `--bindings`. Verified locally only. |
 | `container` | No | Select an architecture-specific container target. |
 | `function-aws-arm64`, `function-aws-amd64`, `function-gcp-amd64` | Yes (**Experimental**, verified on emulators only) | A backend as an AWS Lambda function or a Cloud Run service under the function contract: the container profile without streams, WebSockets, instance-local providers and a persistent filesystem. See [Function workloads](/infrastructure/functions). |
-| `cloudflare-workers` | No | Hosted Cloudflare acceptance is pending. |
+| `cloudflare-workers` | No | Local Workers only; hosted Cloudflare acceptance is pending. |
 | `edge` | No | No generic edge certification. |
 
 See [Deployment targets](/backend/deployment) for each profile's limits.

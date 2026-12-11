@@ -590,6 +590,8 @@ pub(super) fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedR
         let provider = match plan.provider(&r.provider).map(|x| x.kind) {
             Some(ProviderKind::Aws) => SbProvider::Aws,
             Some(ProviderKind::Gcp) => SbProvider::Gcp,
+            // IF13 DC13-7: the local Workers class (no engine process).
+            Some(ProviderKind::Cloudflare) => SbProvider::Cloudflare,
             // `local` resources run beside the sandbox, not in it.
             Some(ProviderKind::Local) => continue,
             // SaaS rows call the vendor (or its fake), not the sandbox (IF17 SP-8).
@@ -840,8 +842,19 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
             "storage": r.storage.as_str(), "permissions": "enforced", "docker": false,
         }));
     }
+    // IF13 DC13-7: `cloudflare` is the local Workers class. Nothing starts
+    // here: the engine's local driver names the storage, and `axiom run`
+    // serves the Worker from `wrangler dev --local` over the same folder.
+    if uses(ProviderKind::Cloudflare) && super::infra_cloudflare::uses_cloudflare(plan) {
+        let dir = super::infra_cloudflare::workers_state_dir(p.root(), env);
+        human.push(format!("Cloudflare: local Workers (no emulator process; storage in {}; `axiom run` serves the Worker on loopback)", dir.display()));
+        engines.push(json!({
+            "provider": "cloudflare", "engine": "local-workers", "persistTo": dir, "wrangler": super::worker_run::WRANGLER_VERSION,
+            "reused": false, "port": null, "pid": null, "docker": false, "account": "none",
+        }));
+    }
     if engines.is_empty() && !driven {
-        return Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("`{env}` declares no AWS or GCP provider; there is nothing to start")));
+        return Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("`{env}` declares no AWS, GCP or Cloudflare provider; there is nothing to start")));
     }
     let mut class_map: BTreeMap<String, String> = classes.iter().map(|(r, c)| (r.clone(), c.as_str().to_owned())).collect();
     // IF12 DC12-17: function workloads the sandbox runs as local processes, and the
@@ -900,7 +913,10 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
     }
     let summary: Vec<String> = engines
         .iter()
-        .map(|e| format!("{} {} on port {}", e["engine"].as_str().unwrap_or(""), if e["reused"] == true { "reused" } else { "started" }, e["port"]))
+        .map(|e| match e["provider"].as_str() {
+            Some("cloudflare") => "local-workers ready (no process)".to_owned(),
+            _ => format!("{} {} on port {}", e["engine"].as_str().unwrap_or(""), if e["reused"] == true { "reused" } else { "started" }, e["port"]),
+        })
         .collect();
     record(p.root(), env, EventKind::Up, format!("sandbox up: {}", summary.join(", ")), None);
     // Seeds of resources that exist but were never seeded (IF5 DC5-16).
@@ -1317,7 +1333,10 @@ async fn down(place: &Place) -> Res {
     let sink = super::infra_notify_sink::stop(&sandbox_paths(&place.root, &place.env).root).await;
     let Stopped { mut pids, ports, held } = stop_and_check(place, false)?;
     pids.extend(sink);
-    let local = stop_local(place).await?;
+    let mut local = stop_local(place).await?;
+    // IF13 DC13-18: a Worker that `axiom run` left serving (it stops its
+    // `wrangler dev` itself; this covers a killed `axiom run`).
+    local.extend(super::worker_run::stop_recorded(&place.root, &place.env));
     let env = &place.env;
     let mut human = if pids.is_empty() {
         format!("Sandbox `{env}` was not running; data kept")

@@ -35,6 +35,7 @@
     "ingress-and-domains",
     "registry-and-images",
     "functions",
+    "cloudflare",
     "cli",
     "limits"
   ]

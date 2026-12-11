@@ -33,6 +33,7 @@ use super::infra_driven::{self, DrivenFlags};
 use super::infra_functions;
 use super::infra_link::{self, InfraProject};
 use super::infra_local;
+pub(super) use super::infra_cloudflare::LiveOp;
 use anyhow::Result;
 use infra_engine::apply::Outcome;
 use infra_engine::target::{ownership, row_attributes, row_identity};
@@ -663,6 +664,8 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
         let provider = match plan.provider(&r.provider).map(|x| x.kind) {
             Some(ProviderKind::Aws) => SbProvider::Aws,
             Some(ProviderKind::Gcp) => SbProvider::Gcp,
+            // IF13 DC13-7: the local Workers class (no emulator process).
+            Some(ProviderKind::Cloudflare) => SbProvider::Cloudflare,
             // The local provider realises its kinds itself (AIN201).
             Some(ProviderKind::Local) => continue,
             // SaaS providers: checked below (IF17 SP-8).
@@ -762,6 +765,13 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                     }
                 }
                 b.driver = Arc::new(infra_local::Routed::new(b.driver, local.clone()));
+                t.providers.insert(prov.id.clone(), b);
+            }
+            // IF13 DC13-7: the local Workers class, consulting the state rows.
+            ProviderKind::Cloudflare => {
+                let env_key = infra_model::identity::environment_key(env, None);
+                let states: Vec<State> = p.store()?.read(&env_key)?.into_iter().collect();
+                let b = super::infra_cloudflare::emulated_binding(plan, penv, &prov.id, p.root(), &states, local.clone())?;
                 t.providers.insert(prov.id.clone(), b);
             }
             other => {
@@ -1043,6 +1053,13 @@ fn live_inputs() -> std::result::Result<LiveInputs, Fail> {
 /// the sandbox binding and local store of an emulated environment, or the
 /// live binding of §2.3.
 pub(super) async fn engine_target(p: &Project, env: &str) -> std::result::Result<Bound, Fail> {
+    engine_target_op(p, env, LiveOp::Read).await
+}
+
+/// [`engine_target`] for a command whose kind matters to a live binding: a
+/// Cloudflare `apply` in CI is refused, and a Cloudflare `plan` needs no
+/// token (IF13 DC13-6, L13-4).
+pub(super) async fn engine_target_op(p: &Project, env: &str, op: LiveOp) -> std::result::Result<Bound, Fail> {
     let penv = p.declared(env)?;
     if penv.mode == PlanMode::Emulated {
         let (target, run) = target(p, env).await?;
@@ -1054,7 +1071,7 @@ pub(super) async fn engine_target(p: &Project, env: &str) -> std::result::Result
     if test_live_endpoint().is_some() && p.live_driven_only(env) {
         return Ok(Bound { target: test_live_driven_target(p, env)?, run: None, store: Store::Local(p.store()?), live: None });
     }
-    live_target(p, env, penv).await
+    live_target(p, env, penv, op).await
 }
 /// The target of a live environment that holds only driven roots and
 /// read-only Terraform-origin rows (IF16), in a development build pointed at
@@ -1121,7 +1138,7 @@ fn setting(plan: &Plan, penv: &infra_model::plan::PlanEnvironment, provider: &st
 /// uses (and of the bucket store's provider) resolved; each checked by the
 /// account guard; drivers bound with no endpoint override (DC8-23); then the
 /// state store of `[state]` opened. Nothing reads state before the guard.
-async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvironment) -> std::result::Result<Bound, Fail> {
+async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvironment, op: LiveOp) -> std::result::Result<Bound, Fail> {
     let plan = p.plan();
     // Image builds (IF9 DC9-16/17) for live container workloads (TRAIN M9).
     let contexts = Arc::new(PackageContexts::new(p, env));
@@ -1150,7 +1167,12 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
     let mut t = Target { deadline_ms: LIVE_DEADLINE_MS, ..Default::default() };
     let mut live = Live::default();
     let mut identities: BTreeMap<String, creds::Resolved> = BTreeMap::new();
-    for id in &used {
+    // IF13: Cloudflare providers bind after the others, so a federated
+    // credential seen there makes the run CI for the Cloudflare refusal.
+    let is_cf = |id: &String| plan.provider(id).is_some_and(|x| x.kind == ProviderKind::Cloudflare);
+    let ordered: Vec<&String> = used.iter().filter(|id| !is_cf(id)).chain(used.iter().filter(|id| is_cf(id))).collect();
+    let mut cf_views: Vec<Arc<infra_cloudflare::driver::KnownResources>> = Vec::new();
+    for id in ordered {
         // The plan keeps only providers some resource uses (with their
         // environment settings), so a store provider must carry resources.
         let prov = plan.provider(id).ok_or_else(|| {
@@ -1161,6 +1183,26 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
         })?;
         // Overrides and messages use the declared name (`AXIOM_INFRA_CLOUD_PROFILE`).
         let name = id.strip_prefix("provider.").unwrap_or(id);
+        if prov.kind == ProviderKind::Cloudflare {
+            // DC13-6: CI refusal, token, client, account guard; no state read.
+            let ci_run = live.federated || inputs.env.get("CI").is_some_and(|v| !v.is_empty());
+            let bound = super::infra_cloudflare::live_binding(
+                plan,
+                penv,
+                id,
+                name,
+                setting(plan, penv, id, "account"),
+                setting(plan, penv, id, "zone"),
+                op,
+                ci_run,
+                |k| inputs.env.get(k),
+            )
+            .await?;
+            live.sources.insert(name.to_owned(), bound.source.clone());
+            cf_views.push(bound.view.clone());
+            t.providers.insert(id.clone(), bound.binding);
+            continue;
+        }
         let resolved = creds::resolve(name, prov.kind, &inputs.env)?;
         let (expected, region) = match prov.kind {
             ProviderKind::Aws => (setting(plan, penv, id, "account"), setting(plan, penv, id, "region")),
@@ -1188,9 +1230,24 @@ async fn live_target(p: &Project, env: &str, penv: &infra_model::plan::PlanEnvir
     }
     // The store opens only after every account guard passed (DC8-2).
     let store = match &bucket {
-        Some((row, store_provider)) => bucket_store(p, env, row, store_provider, &identities[store_provider], &inputs)?,
+        Some((row, store_provider)) => {
+            let identity = identities.get(store_provider).ok_or_else(|| {
+                Fail::new("AIN135", format!("[state.{env}] names provider `{store_provider}`, which cannot hold a state bucket (AWS or GCP only)"))
+            })?;
+            bucket_store(p, env, row, store_provider, identity, &inputs)?
+        }
         None => cloud_store(p, env, &inputs, &mut live).await?,
     };
+    // The Cloudflare drivers consult the state rows (DC13-4), read now that
+    // every guard passed.
+    if !cf_views.is_empty() {
+        let env_key = infra_model::identity::environment_key(env, None);
+        if let Some(state) = store.as_dyn().read(&env_key)? {
+            for view in &cf_views {
+                super::infra_cloudflare::fill_view(view, &state);
+            }
+        }
+    }
     Ok(Bound { target: t, run: None, store, live: Some(live) })
 }
 
@@ -1604,7 +1661,8 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, fla
     // The link step first: a plan a function host cannot serve (or any
     // other link refusal) fails before a sandbox or driver is reached.
     let inputs = p.link_inputs(env).await?;
-    let bound = engine_target(p, env).await?;
+    let op = if refresh { LiveOp::Read } else { LiveOp::Plan };
+    let bound = engine_target_op(p, env, op).await?;
     let imports = p.imports(env)?;
     check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
     let tofu = driven_runner(p, env, bound.run.as_ref(), flags)?;
@@ -1707,7 +1765,7 @@ pub(super) async fn cmd_apply_with(
     // The link step first (refusals before any engine, C12-4); a destroy
     // derives nothing.
     let mut inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
-    let bound = engine_target(p, env).await?;
+    let bound = engine_target_op(p, env, LiveOp::Apply).await?;
     let (target, run, store, live) = (&bound.target, &bound.run, &bound.store, &bound.live);
     let tofu = driven_runner(p, env, run.as_ref(), driven_flags)?;
     let tofu = tofu.as_ref();
@@ -3303,6 +3361,132 @@ mod tests {
         let change = ChangeSet::from_canonical_bytes(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(change.state.store, infra_model::change::StateStore::Bucket, "{}", done.json);
         assert_eq!(change.mode, PlanMode::Live);
+    }
+
+    // -----------------------------------------------------------------
+    // IF13 CFCLI: `cloudflare` (C13-10, DC13-6, DC13-7)
+
+    const CF_ACCOUNT: &str = infra_cloudflare::fake::ACCOUNT;
+
+    /// An AWS provider holds the state bucket (and one resource, as a store
+    /// provider must); the Cloudflare provider holds an R2 bucket.
+    fn cf_live_source() -> String {
+        format!(
+            "project(id: \"fixture.cf\", version: \"0.1.0\")\n\
+             provider cloud(kind: ProviderKind.aws, default: true)\n\
+             provider edge(kind: ProviderKind.cloudflare)\n\
+             parameter account(type: String)\n\
+             parameter cfAccount(type: String)\n\
+             bucket files()\n\
+             bucket uploads(on: Providers.edge)\n\
+             environment dev(mode: EnvironmentMode.emulated)\n\
+             environment production(mode: EnvironmentMode.live) {{\n  parameter account(value: \"123456789012\")\n  parameter cfAccount(value: \"{CF_ACCOUNT}\")\n  provider cloud(region: \"eu-west-1\", account: Parameters.account)\n  provider edge(account: Parameters.cfAccount)\n}}\n"
+        )
+    }
+
+    fn cf_server() -> super::super::infra_credentials::fake::Server {
+        use super::super::infra_credentials::fake::{route, sts_identity, Server};
+        Server::start(vec![
+            route("/", Some("GetCallerIdentity"), 200, &sts_identity(ACCOUNT)),
+            route("versioning", None, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+        ])
+    }
+
+    /// C13-10: `AXIOM_INFRA_CF_ENDPOINT` with a live environment is refused
+    /// before any credential (DC8-23 mirror).
+    #[tokio::test]
+    async fn cloudflare_live_endpoint_override_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        live_project(dir.path(), &cf_live_source());
+        test_live(LiveEnv::from_pairs([(super::super::infra_cloudflare::ENDPOINT_ENV, "http://127.0.0.1:8787")]), GuardEndpoints::public(), None);
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("refused");
+        assert_eq!(fail.code, creds::ENDPOINT_OVERRIDE, "{}", fail.message);
+        assert!(fail.message.contains("AXIOM_INFRA_CF_ENDPOINT") && !fail.message.contains("8787"), "{}", fail.message);
+    }
+
+    /// C13-10 / L13-4: a Cloudflare apply in CI is refused before a token
+    /// is looked for (none is set) and before any state read; a CI plan with
+    /// no token succeeds from state alone and makes no Cloudflare call.
+    #[tokio::test]
+    async fn cloudflare_ci_apply_is_refused_and_a_ci_plan_needs_no_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        live_project(dir.path(), &cf_live_source());
+        let server = cf_server();
+        let fake = Arc::new(infra_cloudflare::fake::FakeCloudflareApi::with_account());
+        super::super::infra_cloudflare::test_api(Some(fake.clone()));
+        test_live(live_env(home.path(), &[("CI", "1")]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
+        let fail = dispatch(dir.path(), EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() }).await.err().expect("refused");
+        assert_eq!(fail.code, infra_cloudflare::guard::CI_CREDENTIAL_UNSUPPORTED, "{}", fail.message);
+        assert!(!fail.message.contains(infra_cloudflare::guard::CI_CREDENTIAL_UNSUPPORTED), "the code is printed once: {}", fail.message);
+        assert!(!server.seen().iter().any(|s| s.method == "GET" && s.target.contains("production.state")), "no state read: {:?}", server.seen());
+        // The plan: no token in the environment, no Cloudflare call at all.
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        let creates: Vec<&str> = done.json["actions"].as_array().unwrap().iter().filter(|a| a["action"] == "create").filter_map(|a| a["resource"].as_str()).collect();
+        assert!(creates.contains(&"bucket.uploads"), "{}", done.json);
+        assert_eq!(done.json["live"]["credentials"]["edge"], "none (plan from state)", "{}", done.json);
+        assert!(fake.calls().is_empty(), "a tokenless plan makes no Cloudflare call: {:?}", fake.calls());
+        // Without a token, anything but a plan needs one.
+        test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
+        let fail = dispatch(dir.path(), EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() }).await.err().expect("no token");
+        assert_eq!(fail.code, creds::CREDENTIALS, "{}", fail.message);
+        assert!(fail.message.contains("AXIOM_INFRA_EDGE_TOKEN") && fail.message.contains("CLOUDFLARE_API_TOKEN"), "{}", fail.message);
+        super::super::infra_cloudflare::test_api(None);
+    }
+
+    /// DC13-6 / C13-9 through the CLI: a token for another account stops
+    /// the command at the guard; the fake saw only the two guard calls and
+    /// the state bucket was never read. The token never appears in output.
+    #[tokio::test]
+    async fn cloudflare_guard_runs_before_any_state_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let source = cf_live_source().replace(CF_ACCOUNT, infra_cloudflare::fake::OTHER_ACCOUNT);
+        live_project(dir.path(), &source);
+        let server = cf_server();
+        let fake = Arc::new(infra_cloudflare::fake::FakeCloudflareApi::with_account());
+        super::super::infra_cloudflare::test_api(Some(fake.clone()));
+        let token = "cf-test-token-value-0001";
+        test_live(live_env(home.path(), &[("AXIOM_INFRA_EDGE_TOKEN", token)]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: true }).await.err().expect("mismatch");
+        assert_eq!(fail.code, infra_cloudflare::guard::ACCOUNT_MISMATCH, "{}", fail.message);
+        assert!(!fail.message.contains(token), "{}", fail.message);
+        let calls = fake.calls();
+        assert!(!calls.is_empty() && calls.len() <= 2, "{calls:?}");
+        assert!(!server.seen().iter().any(|s| s.method == "GET" && s.target.contains("production.state")), "no state read: {:?}", server.seen());
+        // The right account passes the guard and the plan reads state.
+        live_project(dir.path(), &cf_live_source());
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        assert_eq!(done.json["live"]["credentials"]["edge"], "AXIOM_INFRA_EDGE_TOKEN", "{}", done.json);
+        assert!(!done.json.to_string().contains(token));
+        super::super::infra_cloudflare::test_api(None);
+        // Without the test API, the real client is refused in this build.
+        test_live(live_env(home.path(), &[("CLOUDFLARE_API_TOKEN", token)]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("no real client");
+        assert_eq!(fail.code, "AXINFRA_PROVIDER_UNBOUND", "{}", fail.message);
+        assert!(!fail.message.contains(token), "{}", fail.message);
+    }
+
+    /// DC13-7: an emulated `cloudflare` provider binds the local Workers
+    /// class (no emulator, no network) and applies R2, Queue and KV rows.
+    #[tokio::test]
+    async fn emulated_cloudflare_applies_on_local_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        project(
+            dir.path(),
+            "project(id: \"fixture.cfdev\", version: \"0.1.0\")\nprovider edge(kind: ProviderKind.cloudflare)\nbucket uploads()\nqueue orders()\ncollection sessions(key: .id)\nenvironment dev(mode: EnvironmentMode.emulated)\n",
+        );
+        let done = dispatch(dir.path(), EngineCommand::Apply { env: Some("dev"), plan: None, allow: AllowFlags::default() }).await.unwrap_or_else(fail_done);
+        let results = done.json["results"].as_array().unwrap_or_else(|| panic!("{}", done.json));
+        assert!(results.len() >= 3, "{}", done.json);
+        assert!(results.iter().all(|r| r["outcome"] == "applied"), "{}", done.json);
+        let outputs = std::fs::read_to_string(dir.path().join(".axiom/infrastructure/dev/outputs.json")).unwrap();
+        for attr in ["bucketName", "queueName", "namespaceId", "bindingName"] {
+            assert!(outputs.contains(attr), "{attr}: {outputs}");
+        }
+        // Re-apply changes nothing.
+        let again = dispatch(dir.path(), EngineCommand::Plan { env: Some("dev"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        assert!(again.json["actions"].as_array().unwrap().iter().all(|a| a["action"] == "noop"), "{}", again.json);
     }
 
     /// E-D79: the lock a store wrapper takes records the operation.

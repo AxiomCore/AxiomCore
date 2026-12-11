@@ -1,0 +1,349 @@
+---
+title: Cloudflare
+description: Declare R2 buckets, Queues, Workers KV, D1 and a Worker workload on a cloudflare provider, bind them to a backend as native Worker bindings, and run it locally with axiom run, with the differences and refusals Cloudflare brings.
+pageType: reference
+---
+
+A `provider` with `kind: ProviderKind.cloudflare` realises a bucket as an R2
+bucket, a queue as a Cloudflare Queue, a collection as a Workers KV namespace
+and a `sqlDatabase` with `engine: SqlEngine.d1` as a D1 database. A
+`workload` with `runtime: WorkloadRuntime.worker` runs your backend as a
+Worker. The backend reaches the bucket, queue and collection through native
+Worker bindings: no access key or URL is handed to it.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators and local Workers only">
+The Cloudflare provider is Experimental and is not in any released Axiom CLI
+yet. It has been verified on emulators and on a local Cloudflare stand-in
+only, never on a Cloudflare account. Hosted Cloudflare is pending: in this
+build a live environment can be planned from its state, but not applied, and
+a Worker can be linked and run in an emulated environment only.
+</StatusNote>
+
+## Declare Cloudflare resources
+
+```acore title="Acore excerpt: infra/main.acore"
+project(id: "shop.worker", version: "1.0.0")
+
+provider edge(kind: ProviderKind.cloudflare)
+
+parameter productionAccount(type: String)
+
+bucket uploads(
+  access: BucketAccess.private,
+  options: Cloudflare.R2.Bucket(
+    jurisdiction: Cloudflare.R2.Jurisdiction.eu,
+    locationHint: Cloudflare.R2.LocationHint.weur,
+  ),
+)
+
+queue orders()
+
+collection sessions(key: .id, expiry: .expiresAt)
+
+sqlDatabase catalog(project: "database", engine: SqlEngine.d1)
+
+workload api(backend: "backend", runtime: WorkloadRuntime.worker)
+
+environment dev(mode: EnvironmentMode.emulated)
+
+environment production(mode: EnvironmentMode.live, protected: true) {
+  parameter productionAccount(value: "0123456789abcdef0123456789abcdef")
+  provider edge(
+    account: Parameters.productionAccount,
+    zone: "fedcba9876543210fedcba9876543210",
+    compatibilityDate: "2026-09-15",
+  )
+}
+```
+
+### Provider settings
+
+| Setting | Value | Rule |
+| --- | --- | --- |
+| `account` | 32 lower-case hex characters | Required in a live environment. Give it through a parameter; a literal account is `AIN123`. |
+| `zone` | 32 lower-case hex characters | Optional. The zone that `hostname` records and `ingress` routes are written in. |
+| `compatibilityDate` | `YYYY-MM-DD` | Optional. Defaults to the Worker runtime's date, `2026-09-15`. |
+
+### What each kind becomes
+
+| Declaration | On `cloudflare` | Notes |
+| --- | --- | --- |
+| `bucket` | An R2 bucket | `options: Cloudflare.R2.Bucket(jurisdiction:, locationHint:)`. `jurisdiction` is `default`, `eu` or `fedramp`; `locationHint` is `wnam`, `enam`, `weur`, `eeur`, `apac` or `oc`. Both are fixed at creation: a change replaces the bucket. `access`, `versioning`, `expire`, `cors`, `encryption` and `labels` are refused unless left at their defaults; see [Limits](#limits). |
+| `queue` | A Queue | `deadLetter` and `encryption` are refused; `visibility`, `retention`, `ordering` and `labels` are refused unless left at their defaults. See [Limits](#limits). |
+| `collection` | A Workers KV namespace | `key`, `sort` and `expiry` are kept in state, because KV cannot report them. `expiry` is applied on each `put`. `recovery` and `labels` are refused unless left at their defaults. See [Differences](#differences-from-the-other-providers). |
+| `sqlDatabase` with `engine: SqlEngine.d1` | A D1 database | Provisioned only: a backend cannot bind it yet (`AIN362`). Takes `project`, `engine` and empty `labels` only: `size`, `storage`, `highAvailability`, `backupRetention` and `encryption` are refused, even at their defaults. |
+| `workload` with `runtime: WorkloadRuntime.worker` | A Worker script | Uploaded from the release that `axiom server verify-bundle` checked. Secrets are bound separately and never written to state. The `workers.dev` address is switched off after each upload. |
+| `hostname` | One proxied DNS record in `zone` | Carries Axiom's ownership comment. If the zone is not in the account, the record is not written: it is shown for you to create (manual DNS mode). |
+| `ingress` | Worker routes in `zone` | One route per hostname and path. A new route makes the Worker publicly reachable, so the change carries the `exposure` risk. |
+
+`hostname` and `ingress` are still refused with `AIN112` by the compiler in
+this build; the rows above describe what the engine does with them on
+`cloudflare`.
+
+Every other kind is refused on `cloudflare` with `AIN201`: `topic`,
+`subscription`, `cache`, `secret`, `encryptionKey`, and a `sqlDatabase` with
+a PostgreSQL engine. `SqlEngine.d1` on any other provider is `AIN201`. A
+`workload` on `cloudflare` must use `runtime: WorkloadRuntime.worker`, and a
+Worker runs on a `cloudflare` provider only; either mismatch is `AIN201`.
+A property that Cloudflare cannot apply is `AIN201` too, on the declaration and on an environment `override`; see [Limits](#limits).
+
+The message names the kind and what the provider realises, for example
+`Provider fit: topic is not supported by cloudflare for shop.worker.events
+(cloudflare realises bucket, queue, collection and sqlDatabase with
+SqlEngine.d1)`.
+
+## Bind a Worker to its resources
+
+A backend imports the infrastructure project and names each resource, as on
+any provider. See [Link](/infrastructure/link).
+
+```acore title="Acore excerpt: backend/main.acore"
+use infrastructure Infra from "infra"
+
+resource files(from: Infra.Buckets.uploads)
+resource orders(from: Infra.Queues.orders, payload: Models.Order)
+resource sessions(from: Infra.Collections.sessions, item: Models.Session)
+```
+
+`axiom infra link --env dev` writes two files for the Worker workload in
+`.axiom/infrastructure/dev/api/`:
+
+- `deployment.json`, in which each native resource is bound by its Worker
+  binding name, the resource name in upper snake case (`files` → `FILES`);
+- `worker-bindings.json` (format `axiom-worker-bindings/v1`), which names the
+  R2 bucket, Queue and KV namespace behind each binding. `axiom server
+  package --bindings` takes this file for a Worker target.
+
+| Code | When |
+| --- | --- |
+| `AIN360` | The Worker is linked in a live environment. Hosted certification is pending; link an emulated environment. |
+| `AIN361` | The backend needs a capability a Worker binding does not have. See the table below. |
+| `AIN362` | The backend binds the D1 database: there is no D1 adapter, because the backend database profile is PostgreSQL only. |
+| `AIN363` | The Worker binds an AWS or GCP resource, or a cloud secret. A Worker receives native Cloudflare bindings and `httpClient` remotes only. |
+| `AIN373` | Warning: the backend is granted `query` on a KV collection, which is not a consistent snapshot. |
+| `AIN374` | Two backend resources derive the same Worker binding name. Rename one of them. |
+
+```text title="Output: axiom infra link, an AWS bucket bound to a Worker"
+error[AIN363]: archive: Binding "archive" → bucket "bucket.archive" on aws: a Worker workload receives native Cloudflare bindings and httpClient remotes only, never an AWS or GCP resource
+axiom infra: infrastructure link failed: 1 error (AIN363)
+```
+
+### What a Worker binding cannot do
+
+The Worker target refuses these when the backend is assessed, before anything
+is packaged. Each refusal is `AIN361` and names the capability. The checks
+column counts the conformance checks that the local run recorded as refused
+or could not run because of it.
+
+{/* BEGIN GENERATED worker-capabilities: from the local Workers conformance report by scripts/generate-cloudflare-differences.mjs. Do not edit by hand. */}
+
+| Capability | Refused | Service | Use instead | Checks |
+| --- | --- | --- | --- | --- |
+| `conditionalWrites` | `ifVersion` or `ifAbsent` on a KV `put` or `delete`, or on an R2 `delete` | R2 (`bucket`), Workers KV (`collection`) | Remove the condition, or keep the data in a store that supports it. | 5 |
+| `multipart` | Streamed multipart upload (`store`) on an R2 binding | R2 (`bucket`) | Use `put` for objects within the request limit, or run the backend on a native or container target. | 2 |
+| `presignedUrls` | `signedReadUrl` and `signedWriteUrl` on an R2 binding | R2 (`bucket`) | Serve the object through an action, or run the backend on a native or container target. | 6 |
+| `queueConsumer` | Consuming a queue (`deliver`, consumers, jobs and schedules) | Queues (`queue`) | Send from the Worker; run consumers, jobs and schedules in a backend on a container target. | 12 |
+
+{/* END GENERATED worker-capabilities */}
+
+A Worker also refuses every AWS and GCP data adapter (such as an S3 binding),
+because those need host-side signing, and `axiomAuth`. See
+[Deployment](/backend/deployment#cloudflare-workers-local) for the rest of the
+Worker profile.
+
+### Write actions as steps
+
+On a Worker, managed actions use the step form: `perform` steps, `invoke` and
+`result`. The flow form (`let`, `await`, `guard`, `return`, `fail`) needs the
+`managedFlow` capability, which the Worker target does not have.
+
+```acore title="Acore excerpt: backend/main.acore"
+action upload(kind: ActionKind.command, input: Models.Upload, output: Models.Stored) {
+  errors(Failures.forbidden, Failures.invalidKey, Failures.preconditionFailed, Failures.throttled, Failures.tooLarge, Failures.unavailable)
+  managed {
+    perform stored(resource: Resources.files, operation: .put, input: {key: Input.key, body: Input.body})
+    result(value: {key: Input.key})
+  }
+}
+```
+
+## Differences from the other providers
+
+The bucket, queue and collection interfaces behave the same on every
+provider, except where the table says otherwise. The checks column counts the
+conformance checks whose result differs on the local stand-in.
+
+{/* BEGIN GENERATED cloudflare-differences: from the local Workers conformance report by scripts/generate-cloudflare-differences.mjs. Do not edit by hand. */}
+
+| Code | Service | On Cloudflare | Local stand-in | Checks that differ |
+| --- | --- | --- | --- | --- |
+| K1 | Workers KV (`collection`) | A read in another location can return a value up to about 60 seconds old. | Not shown: one location only. | None |
+| K2 | Workers KV (`collection`) | `query` lists up to 100 keys by prefix, then reads each key, so a page is not a consistent snapshot. The link step warns with `AIN373`. | Same behaviour. | None |
+| K3 | Workers KV (`collection`) | Workers KV keeps an item for at least 60 seconds. An `expiresAt` nearer than that is stored for 60 seconds, and Axiom hides the item on read once its own `expiresAt` has passed. | Same result on read. | None |
+| K4 | Workers KV (`collection`) | About one write per second to the same key; faster writes to one key can be throttled. | Not enforced. | None |
+| K5 | Workers KV (`collection`) | `query` lists keys in ascending order only. A descending query is refused with `invalidInput`. | Same behaviour. | 1 |
+| K-Q1 | Queues (`queue`) | `sendBatch` reports no outcome per entry. If the call fails, the whole batch is indeterminate. | Same behaviour. | None |
+| K-Q2 | Queues (`queue`) | A message holds at most 128 KB, where the other providers allow 256 KiB. A larger message is `tooLarge`. | Same behaviour. | 1 |
+| K-Q3 | Queues (`queue`) | Messages carry no attributes of their own. Axiom sends the body and attributes in one envelope, and no trace context travels with the message. | Same behaviour. | 1 |
+
+{/* END GENERATED cloudflare-differences */}
+
+A Worker binding has no partial permission. Axiom's grants still decide which
+operations the backend may call, but Cloudflare itself enforces nothing
+narrower than the binding.
+
+## Run it locally
+
+In an emulated environment, `cloudflare` runs as **local Workers**. Nothing is
+installed and no emulator process starts. The engine records the resources
+under the same names as in a live environment, the R2, KV and D1 data live in
+the environment's `workers-state` folder, and `axiom run` serves the Worker on
+loopback over that folder.
+
+```bash title="Terminal: infra/"
+axiom infra sandbox up
+axiom infra apply
+axiom run --runtime-source /path/to/runtime-source
+```
+
+```text title="Output: axiom infra sandbox up"
+Sandbox `dev` is ready.
+Cloudflare: local Workers (no emulator process; storage in /work/shop/infra/.axiom/infrastructure/dev/workers-state; `axiom run` serves the Worker on loopback)
+Classes: bucket.uploads localWorkers, collection.sessions localWorkers, queue.orders localWorkers, sqlDatabase.catalog localWorkers
+```
+
+For a Worker workload, `axiom run`:
+
+1. applies the environment and runs the link step, which writes
+   `deployment.json` and `worker-bindings.json`;
+2. packages the backend for `cloudflare-workers-local` with those bindings,
+   then verifies the bundle. An unchanged backend reuses its verified release.
+   `--runtime-source` is required, and the Worker core builds with Rust 1.93.0
+   and the `wasm32-unknown-unknown` target;
+3. installs the pinned local Cloudflare runtime from the lockfile built into
+   the CLI, from the npm cache only. Set `AXIOM_WORKERS_NPM_ONLINE=1` to let it
+   reach the registry the first time;
+4. serves the Worker on `127.0.0.1`, with every outbound call of the local
+   runtime switched off.
+
+`axiom run` prints the loopback address the Worker serves on, such as
+`http://127.0.0.1:59429`.
+
+No Cloudflare account or token is read, and nothing leaves the machine. Ctrl-C
+stops the whole process group. If `axiom run` was killed, `axiom infra
+sandbox down` stops the Worker it left behind. `axiom run` only ever runs the
+local runtime in local mode: it never deploys, publishes or logs in.
+
+A Worker can only listen on loopback; any other address is
+`AXINFRA_WORKER_LOOPBACK`.
+
+### Sandbox classes
+
+| Kind | Class on `cloudflare` | Served by |
+| --- | --- | --- |
+| `bucket`, `queue`, `collection`, `sqlDatabase` (D1) | `localWorkers` | The local Cloudflare stand-in, over `workers-state`. |
+| `workload` (Worker) | `localEngine` | The Worker that `axiom run` serves. |
+| `hostname`, `ingress` | `unsupported` | Not run locally. They do not block `up`. |
+
+The local stand-in does not show the cross-location delay of Workers KV or
+its per-key write rate (K1 and K4 above). See [Sandbox](/infrastructure/sandbox).
+
+## Live environments
+
+<StatusNote status="experimental" title="Hosted Cloudflare is pending">
+The Cloudflare API client is not part of this build. A live `apply`,
+`destroy` or `drift` fails: with no token, with `AXINFRA_CREDENTIALS`; with a
+token, with `AXINFRA_PROVIDER_UNBOUND`. A Worker link in a live environment is
+`AIN360`. Nothing here has run against a Cloudflare
+account.
+</StatusNote>
+
+The rules below are what the CLI checks today, before any call:
+
+- **Token.** `AXIOM_INFRA_<ID>_TOKEN`, where `<ID>` is the provider name in
+  upper case, or else `CLOUDFLARE_API_TOKEN`. The token is never printed or
+  stored. `axiom infra plan` without a token computes the change set from
+  state alone.
+- **Account guard.** The token must reach the declared `account`; anything
+  else is `AXINFRA_ACCOUNT_MISMATCH`, raised before state is read.
+- **CI.** An `apply` from a CI run is refused with
+  `AXINFRA_CI_CREDENTIAL_UNSUPPORTED`: Cloudflare tokens cannot be federated
+  from CI. A CI `plan` is allowed.
+- **Endpoints.** `AXIOM_INFRA_CF_ENDPOINT` with a live environment is
+  `AXINFRA_ENDPOINT_OVERRIDE`.
+
+## Limits
+
+- **Properties Cloudflare cannot apply are refused.** The compiler refuses
+  with `AIN201` every property the engine would refuse at apply, on the
+  declaration and on an environment `override`. On a bucket, queue or
+  collection, a value equal to the default is accepted; a D1 database takes
+  `project`, `engine` and empty `labels` only.
+
+  | Kind | Refused |
+  | --- | --- |
+  | `bucket` | `access`, `versioning`, `expire`, `cors`, `encryption`, `labels` |
+  | `queue` | `deadLetter`, `visibility`, `retention`, `ordering`, `encryption`, `labels` |
+  | `collection` | `recovery`, `labels` |
+  | `sqlDatabase` (D1) | `size`, `storage`, `highAvailability`, `backupRetention`, `encryption`, non-empty `labels` |
+
+  Cloudflare Queues dead-letter queues are not managed in this release:
+
+  ```text title="Output: axiom infra plan"
+  error[AIN201]: Provider fit: deadLetter is not supported by cloudflare for Queues.orders (a Cloudflare queue has no dead-letter queue in this release; remove `deadLetter`)
+  ```
+
+- **No queue consumers on a Worker.** A Worker sends to a queue but cannot
+  consume one (`queueConsumer` above). A local run checks that a send is
+  accepted, not that a consumer receives it.
+- **D1 is provisioned, not bound.** A backend cannot use the D1 database yet
+  (`AIN362`).
+- **Object size.** A Worker refuses an R2 `get` above 704 KiB with
+  `tooLarge`, and a JSON response above 1 MiB.
+- **Numbers.** A JSON number beyond what a 64-bit float holds exactly is
+  rounded, on Workers as on the native server. Store a long decimal as a
+  string.
+- **Adoption.** A KV namespace or Worker script that Axiom did not create
+  cannot be adopted with no difference, because Cloudflare does not report
+  its key layout or release.
+- **Physical names.** R2 buckets, Queues, KV namespaces and D1 databases
+  have no tags, so ownership is carried in the generated name:
+  `ax<hash8>-<resource>-<environment>-<suffix>` (a Worker script drops the
+  suffix). `<hash8>` is derived from the project id and the environment, and
+  Axiom lists and deletes only names with its own prefix that state records.
+  An explicit `name:` is used as written. Read names from
+  `axiom infra outputs`.
+
+## Provider error codes
+
+A failed Cloudflare call is reported with the resource's `AXINFRA` code and
+one of these provider codes. See [Error codes](/reference/error-codes#cloudflare-provider-codes-cf_).
+
+| Code | Meaning |
+| --- | --- |
+| `CF_UNAVAILABLE` | The Cloudflare API could not be reached; nothing was sent. |
+| `CF_TIMEOUT` | A read got no answer in time. |
+| `CF_INDETERMINATE` | A change may have been sent but got no complete answer. The engine reads the resource again before it acts. |
+| `CF_THROTTLED` | Cloudflare is rate limiting the token. |
+| `CF_SERVER_ERROR` | Cloudflare answered with a server error before accepting the request. |
+| `CF_UNAUTHORIZED` | The token is not allowed to do this (scope, account or expiry). |
+| `CF_NOT_FOUND` | No such entity. On delete, it is already gone. |
+| `CF_ALREADY_EXISTS` | An entity with this name already exists in the account. |
+| `CF_CONFLICT` | The entity changed since it was read. |
+| `CF_BUCKET_NOT_EMPTY` | The R2 bucket still holds objects, so Cloudflare refuses to delete it. |
+| `CF_INVALID` | Cloudflare refused the request as invalid. |
+| `CF_PROPERTY_UNSUPPORTED` | A property the Cloudflare driver does not apply. |
+| `CF_DELETE_UNOWNED` | The entity is not owned by this project and environment, so it is not deleted. |
+| `CF_ZONE_NOT_IN_ACCOUNT` | An `ingress` names a zone that is not in the account. |
+| `CF_RELEASE_V1`, `CF_RELEASE_MISMATCH`, `CF_BINDINGS_MISMATCH` | The Worker release is an old format, is not the planned release, or does not match `worker-bindings.json`. Package again. |
+| `CF_CONFIG_REFERENCE_MISMATCH`, `CF_BINDING_NAME_COLLISION`, `CF_SECRET_MISSING` | A Worker configuration reference is not bound exactly once, a binding name is used twice, or a secret has no value. |
+| `CF_ORIGIN_REFUSED`, `CF_NO_CREDENTIAL` | This build cannot call the real Cloudflare API, or no token was found. |
+| `CF_HTTP_<status>` | An answer the driver does not map. Report it with the message. |
+
+## Related
+
+- [Link](/infrastructure/link)
+- [Sandbox](/infrastructure/sandbox)
+- [Live environments](/infrastructure/live-environments)
+- [Deployment: Cloudflare Workers](/backend/deployment#cloudflare-workers-local)
+- [Limits and availability](/infrastructure/limits)

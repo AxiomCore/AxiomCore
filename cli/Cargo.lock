@@ -322,6 +322,7 @@ dependencies = [
  "http 1.4.0",
  "indicatif",
  "infra-aws",
+ "infra-cloudflare",
  "infra-engine",
  "infra-gcp",
  "infra-model",
@@ -2822,6 +2823,18 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
+]
+
+[[package]]
+name = "infra-cloudflare"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "infra-model",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

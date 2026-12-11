@@ -119,7 +119,7 @@ provider analytics(kind: ProviderKind.gcp)
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `kind` | `ProviderKind` | yes | | `aws` or `gcp`. |
+| `kind` | `ProviderKind` | yes | | `aws`, `gcp`, `local` (see [Local development](/infrastructure/local-development)) or `cloudflare` (Experimental; see [Cloudflare](/infrastructure/cloudflare)). |
 | `default` | `Bool` | no | `true` when it is the only provider, else `false` | With two or more providers exactly one must say `default: true`. |
 
 A project with managed resources and no provider, or with several providers and
@@ -342,7 +342,7 @@ nearest member suggested.
 
 | Enum | Members |
 | --- | --- |
-| `ProviderKind` | `aws`, `gcp` |
+| `ProviderKind` | `aws`, `gcp`, `local`, `cloudflare` |
 | `EnvironmentMode` | `live`, `emulated` |
 | `RemovalPolicy` | `destroy`, `retain`, `protect` |
 | `BucketAccess` | `private`, `publicRead` |
@@ -350,13 +350,15 @@ nearest member suggested.
 | `QueueOrdering` | `unordered`, `perKey` |
 | `BucketEvent` | `created`, `deleted` |
 | `CacheEngine` | `valkey8` |
-| `SqlEngine` | `postgres16`, `postgres17` |
+| `SqlEngine` | `postgres16`, `postgres17`, `d1` (on `cloudflare` only) |
 | `SqlSize` | `dev`, `small`, `medium`, `large`, `xlarge` |
 | `SecretPurpose` | `signRequest`, `authenticateHttp`, `verifyToken`, `connectDatabase`, `authenticateWorker` |
 | `Gcp.Storage.StorageClass` | `standard`, `nearline`, `coldline`, `archive` |
 | `Gcp.CloudSql.Edition` | `enterprise`, `enterprisePlus` |
 | `Gcp.Kms.Protection` | `software`, `hsm` |
-| `WorkloadRuntime` | `container` (`function` and `worker` are `AIN112`) |
+| `Cloudflare.R2.Jurisdiction` | `default`, `eu`, `fedramp` |
+| `Cloudflare.R2.LocationHint` | `wnam`, `enam`, `weur`, `eeur`, `apac`, `oc` |
+| `WorkloadRuntime` | `container`, `worker` (on `cloudflare` only; `function` is `AIN112`) |
 | `Ingress` | `none`, `internal`, `public` |
 | `AwsNat` | `single`, `regional`, `none` |
 | `GcpEgress` | `privateRangesOnly`, `allTraffic` |

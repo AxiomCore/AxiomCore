@@ -60,6 +60,9 @@ each provider can be set once per environment (`AIN114`).
 | `gcp` | `region` | Such as `europe-west1`. |
 | `aws` | `permissionsBoundary` | Optional. An IAM managed-policy ARN attached as the permissions boundary of every role Axiom creates. See [Workload identities](/infrastructure/workload-identities#permissionsboundary-aws). |
 | `aws`, `gcp` | `verifyPrincipals` | Optional. A list of principals that may assume the workload identities: IAM principal ARNs on `aws`, members such as `serviceAccount:<email>` on `gcp`. Not allowed in a protected environment (`AIN233`). See [Workload identities](/infrastructure/workload-identities#verifyprincipals). |
+| `cloudflare` | `account` | Must be a `Parameters.<name>` reference whose value is 32 lower-case hex characters. A literal is `AIN123`. |
+| `cloudflare` | `zone` | Optional. A zone id, 32 lower-case hex characters. |
+| `cloudflare` | `compatibilityDate` | Optional. `YYYY-MM-DD`; defaults to the Worker runtime's date. See [Cloudflare](/infrastructure/cloudflare#provider-settings). |
 
 Values are a literal string or a `Parameters.<name>` of type `String`, never a
 deferred value (`AIN260`).

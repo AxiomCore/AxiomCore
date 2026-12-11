@@ -5,12 +5,15 @@ pageType: reference
 ---
 
 `axiom infra` checks, builds, formats and inspects infrastructure projects,
-and generates a backend's deployment files for an emulated environment. Every
-subcommand on this page works offline: it reads and writes local files, never
+and generates a backend's deployment files. Every subcommand on this page
+except a live `link` works offline: it reads and writes local files, never
 contacts a cloud provider and never reads cloud credentials or Axiom Cloud
-login. The commands that plan and apply an emulated environment in the local
-sandbox are on [Plan and apply](/infrastructure/plan-and-apply) and
-[Sandbox](/infrastructure/sandbox).
+login. The commands that plan and apply an environment are on
+[Plan and apply](/infrastructure/plan-and-apply) and
+[Sandbox](/infrastructure/sandbox). The commands for live environments,
+`approve`, `adopt` and `state`, are on [Approvals](/infrastructure/approvals),
+[External resources](/infrastructure/external-resources#adopt-an-existing-resource)
+and [State stores](/infrastructure/state-stores#axiom-infra-state).
 
 <StatusNote status="experimental" title="Experimental, not yet released">
 The `axiom infra` commands are Experimental and are not in any released Axiom
@@ -368,11 +371,13 @@ workload with `directory`, `environment`, `workload`, `files`,
 
 ### Live environments and dry runs
 
-Only emulated environments are written. A live environment needs `--dry-run`:
+A live link reads the `outputs.json` written by the environment's last live
+apply, so apply the environment first. It refuses a grant that is not in the
+approved set of the last apply with `AIN350`: plan and apply the authority
+change, then link again. Live linking is Experimental and tested against
+emulators only; see [Live environments](/infrastructure/live-environments).
 
-```text title="Output: axiom infra link --env production"
-Error: AIN112: `production` is a live environment; linking a live environment is available in a later release (use --dry-run to see the derivation)
-```
+`--dry-run` shows the derivation for any environment without writing files:
 
 `--dry-run` builds nothing, so it links what is already built. The package and
 the backend's lock entry must match the project as it compiles now; otherwise
@@ -511,9 +516,8 @@ A backend that imports an infrastructure package is different: `axiom run`
 runs it from the link step's files. See
 [Link and run](/infrastructure/link#run-a-backend-with-axiom-run).
 
-Planning and applying run against emulated environments only; see
-[Plan and apply](/infrastructure/plan-and-apply) and
-[Limits and availability](/infrastructure/limits).
+Planning and applying are on [Plan and apply](/infrastructure/plan-and-apply)
+and, for cloud accounts, [Live environments](/infrastructure/live-environments).
 
 ## Related
 

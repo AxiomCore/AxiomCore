@@ -50,6 +50,11 @@ pub async fn handle_doctor(json: bool, strict: bool) -> Result<()> {
     report
         .checks
         .extend(infra_doctor::checks(Path::new(&report.project_root)).await);
+    // Live infrastructure environments: credential source, account guard,
+    // state store and lock (IF8). Nothing is written.
+    report
+        .checks
+        .extend(super::infra_state::doctor_rows(Path::new(&report.project_root)).await);
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

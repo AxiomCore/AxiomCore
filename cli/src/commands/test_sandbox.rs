@@ -189,7 +189,8 @@ impl Setup {
         })?;
         let project = Project::load(&import.infra_root)?;
         let environment = project.environment(args.environment.as_deref())?;
-        // A live environment is refused (AIN112, DC4-8).
+        // A live environment is refused with the permanent AIN231 (DC8-1),
+        // before any credential is read.
         project.emulated(&environment)?;
         let plan = project.plan();
         // Classes before any engine: needsDocker or unsupported → exit 2.
@@ -469,7 +470,9 @@ impl TestRun {
         let secrets = sup.load_or_create_credentials()?.secrets();
         let config = EngineConfig { secrets, ..EngineConfig::test(&sup.paths.root, 0, Some(&sbx::aws_region(project.plan(), penv))) };
         let outcome = sup.up(&engine, &installed, config, &Say).await?;
-        sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, BTreeMap::new()).await?;
+        // DC8-20: the copy has no state yet, so every declared workload's
+        // user allows nothing until `apply` refreshes the keys.
+        sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, sbx::workload_policies(project, env)?).await?;
         Say.update(&format!(
             "AWS emulator {} on port {} (memory storage, ready in {} ms)",
             outcome.record.version,
@@ -484,6 +487,11 @@ impl TestRun {
         // The apply also loads the declared seeds of the resources it
         // created (`infra_seed`, DC5-16); a seed that fails fails the apply.
         let done = eng::cmd_apply(project, &self.environment, None, &AllowFlags::default(), false).await?;
+        // DC8-20: each workload's user with its derived policy; the backend
+        // child (`axiom run`) runs with its workload's key.
+        if self.endpoint.is_some() {
+            sbx::refresh_workload_keys(project, &self.environment).await?;
+        }
         let applied = done.json["results"].as_array().map(|r| r.iter().filter(|x| x["outcome"] == "applied").count()).unwrap_or(0);
         Say.update(&format!("plan applied ({applied} resource change(s))"));
         let seeded: Vec<&str> = done.json["seeds"]["loaded"].as_array().map(|l| l.iter().filter_map(|x| x["resource"].as_str()).collect()).unwrap_or_default();
@@ -565,6 +573,7 @@ impl TestRun {
             creds.deployer = None;
             creds.workloads.clear();
             infra_sandbox::util::write_json(&sup.paths.credentials(), &creds, 0o600)?;
+            // The state is removed below; `apply` mints the workload users again.
             sup.bootstrap(&engine, &endpoint, &region, BTreeMap::new()).await?;
         }
         let env_key = infra_model::identity::environment_key(&env, None);

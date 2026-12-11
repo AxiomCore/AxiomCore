@@ -10,8 +10,10 @@ provider settings and parameter values, and can change overridable arguments
 of individual resources.
 
 <StatusNote status="experimental" title="Experimental">
-Environments and overrides are Experimental. The compiler checks them and
-records them in the private plan; no environment is created yet.
+Environments and overrides are Experimental. Emulated environments run in
+the local [sandbox](/infrastructure/sandbox). Live environments are planned
+and applied against cloud accounts, tested against emulators and fake
+services only; see [Live environments](/infrastructure/live-environments).
 </StatusNote>
 
 ## Declare environments
@@ -56,6 +58,8 @@ each provider can be set once per environment (`AIN114`).
 | `aws` | `region` | Such as `ap-south-1` or `us-gov-west-1`. |
 | `gcp` | `project` | A Google Cloud project id: 6 to 30 characters, lower-case letters, digits and hyphens, starting with a letter. |
 | `gcp` | `region` | Such as `europe-west1`. |
+| `aws` | `permissionsBoundary` | Optional. An IAM managed-policy ARN attached as the permissions boundary of every role Axiom creates. See [Workload identities](/infrastructure/workload-identities#permissionsboundary-aws). |
+| `aws`, `gcp` | `verifyPrincipals` | Optional. A list of principals that may assume the workload identities: IAM principal ARNs on `aws`, members such as `serviceAccount:<email>` on `gcp`. Not allowed in a protected environment (`AIN233`). See [Workload identities](/infrastructure/workload-identities#verifyprincipals). |
 
 Values are a literal string or a `Parameters.<name>` of type `String`, never a
 deferred value (`AIN260`).
@@ -80,9 +84,11 @@ value, a value of the wrong type, or a value for an unknown parameter is
 
 ## Protected environments
 
-`protected: true` marks an environment where destructive changes need explicit
-approval once changes can be applied. The flag is recorded in the private plan,
-not the contract.
+`protected: true` marks an environment where every change set needs an
+approval by hash and is applied only from a saved file with `apply --plan`.
+The `--allow-*` switches are ignored there. See
+[Approvals](/infrastructure/approvals). The flag is recorded in the private
+plan, not the contract.
 
 The compiler warns with `AIN281` when a data-bearing resource (`bucket`,
 `collection`, `sqlDatabase`, `secret` or `encryptionKey`) has an effective
@@ -136,4 +142,5 @@ environment.
 ## Related
 
 - [Declarations](/infrastructure/declarations)
+- [Live environments](/infrastructure/live-environments)
 - [Composite kinds](/infrastructure/composite-kinds#override-an-inner-resource)

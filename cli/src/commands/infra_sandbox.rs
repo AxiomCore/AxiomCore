@@ -572,7 +572,10 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         let secrets = sup.load_or_create_credentials()?.secrets();
         let config = EngineConfig::local(&sup.paths.root, 0, Some(&aws_region(plan, penv)), secrets);
         let outcome = sup.up_locked(&engine, &installed, config, &Stderr).await?;
-        let creds = sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, BTreeMap::new()).await?;
+        // DC8-20: every workload's user with its derived policy (from the
+        // state of the last apply; `refresh_workload_keys` updates them
+        // after each apply).
+        let creds = sup.bootstrap(&engine, &outcome.endpoint, &outcome.record.region, workload_policies(p, env)?).await?;
         minted = !creds.deployer.access_key_id.is_empty();
         if minted {
             seed_target = Some((outcome.endpoint.clone(), outcome.record.region.clone(), creds.deployer.clone()));
@@ -771,14 +774,75 @@ const AWS_IDENTITY_VARIABLES: &[&str] = &[
     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 ];
 
+/// A policy that allows nothing: the inline policy of a declared workload
+/// with no approved cloud grant (IAM refuses a policy without statements).
+const DENY_ALL_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
+
+/// DC8-20: workload name → the inline policy of its sandbox user. Every
+/// workload the plan declares gets a user; its policy is rendered from the
+/// approved grants of its `identity.$workload.<name>` row in the
+/// environment's state by the renderer the live identity uses
+/// (`infra_aws::policy`), with the emulator's ARNs. A declared workload with
+/// no identity row (no approved cloud grant, or not applied yet) gets a
+/// policy that allows nothing. The implicit development workload is never
+/// recorded, so it has no user.
+pub(super) fn workload_policies(p: &Project, env: &str) -> std::result::Result<BTreeMap<String, String>, Fail> {
+    use infra_engine::StateStore;
+    use infra_model::catalog::identity_row;
+    use infra_model::enums::ResourceKind;
+    let short = |w: &str| w.strip_prefix("workload.").unwrap_or(w).to_owned();
+    let mut out: BTreeMap<String, String> = p.plan().workloads.iter().map(|w| (short(&w.id), DENY_ALL_POLICY.to_owned())).collect();
+    let env_key = infra_model::identity::environment_key(env, None);
+    let Some(state) = p.store()?.read(&env_key)? else { return Ok(out) };
+    for row in state.resources.iter().filter(|r| r.kind == ResourceKind::Identity && r.provider_kind == ProviderKind::Aws) {
+        let Some(workload) = identity_row::workload_of(&row.id) else { continue };
+        let props: infra_model::driver::Properties = row.properties.iter().map(|x| (x.name.clone(), x.value.clone())).collect();
+        let grants = identity_row::grants(&props).map_err(|e| Fail::new("AXINFRA_STATE_INVALID", format!("{}: {e}", row.id)))?;
+        let policy = infra_aws::policy::workload_policy_json(&grants)
+            .map_err(|e| Fail::new("AXINFRA_SANDBOX_POLICY", format!("the derived policy of {}: {}", row.id, e.message)))?;
+        out.insert(short(&workload), policy.unwrap_or_else(|| DENY_ALL_POLICY.to_owned()));
+    }
+    Ok(out)
+}
+
+/// DC8-20: mint or update the sandbox user of every workload with its
+/// derived policy (`workload_policies`). An existing workload key keeps
+/// working; only its policy changes. The deployer key is untouched and stays
+/// with the engine. Called after every apply to a sandbox and before a
+/// backend gets its key.
+pub(super) async fn refresh_workload_keys(p: &Project, env: &str) -> std::result::Result<infra_sandbox::engine::SandboxCredentials, Fail> {
+    let policies = workload_policies(p, env)?;
+    let r = eng::running(p, env).await?;
+    let engine = aws_engine()?;
+    let _lock = r.sup.lock("workload keys", &Stderr)?;
+    Ok(r.sup.bootstrap(&engine, &r.record.endpoint(), &r.record.region, policies).await?)
+}
+
 /// `axiom run` against a sandbox: give this process (and so the backend's
 /// cloud identity, read from the process environment) the sandbox's AWS
-/// endpoint, region and key, the values `axiom infra sandbox env` prints.
-/// Variables naming another AWS identity are removed first, so the
-/// backend never reaches a real account. Values are never printed.
-pub(crate) async fn use_aws_sandbox_identity(root: &Path, env: &str) -> Result<()> {
+/// endpoint and region and the key of the workload that runs the backend
+/// (DC8-20, VERIFY-ALL S3): its user carries only the workload's derived
+/// policy, so a call the workload was not granted is refused here as in the
+/// cloud. A backend no declared workload runs (the implicit development
+/// workload) gets the deployer key. Variables naming another AWS identity are
+/// removed first, so the backend never reaches a real account. Values are
+/// never printed.
+pub(crate) async fn use_aws_sandbox_identity(root: &Path, env: &str, backend_alias: &str) -> Result<()> {
+    let fail = |f: Fail| anyhow::anyhow!("{}: {}", f.code, f.message);
     let place = Place { root: root.to_path_buf(), env: env.to_owned() };
-    let vars = aws_vars(&place).await.map_err(|f| anyhow::anyhow!("{}: {}", f.code, f.message))?;
+    let mut vars = aws_vars(&place).await.map_err(fail)?;
+    let project = Project::load(root).map_err(fail)?;
+    if let axiom_lib::infrastructure::link::WorkloadSelector::Declared(id) = infra_link::run_workload(project.plan(), backend_alias) {
+        let name = id.strip_prefix("workload.").unwrap_or(id).to_owned();
+        let creds = refresh_workload_keys(&project, env).await.map_err(fail)?;
+        let key = creds
+            .workloads
+            .get(&name)
+            .ok_or_else(|| anyhow::anyhow!("AXINFRA_SANDBOX_NOT_READY: the sandbox for `{env}` minted no key for {id}"))?;
+        vars[2].1 = key.access_key_id.clone();
+        vars[3].1 = key.secret_access_key.clone();
+        eprintln!("AWS: the backend runs as {id} (sandbox user axiom-workload-{name}, its derived policy only).");
+    }
     for name in AWS_IDENTITY_VARIABLES {
         std::env::remove_var(name);
     }
@@ -897,6 +961,8 @@ async fn reset(p: &Project, env: &str, apply: bool) -> Res {
         c.deployer = None;
         c.workloads.clear();
         infra_sandbox::util::write_json(&sup.paths.credentials(), &c, 0o600)?;
+        // The state is retired below, so no workload has a derived policy
+        // yet: the apply that follows mints the workload users again.
         sup.bootstrap(&engine, &record.endpoint(), &record.region, BTreeMap::new()).await?;
         let retired = retire_state(p, env)?;
         // The data is gone: everything is seeded again by the apply below.
@@ -913,6 +979,7 @@ async fn reset(p: &Project, env: &str, apply: bool) -> Res {
     if apply {
         match eng::cmd_apply(p, env, None, &AllowFlags::default(), false).await {
             Ok(done) => {
+                refresh_workload_keys(p, env).await?;
                 j["apply"] = done.json;
                 human.push('\n');
                 human.push_str(&done.human);
@@ -1093,7 +1160,7 @@ mod tests {
             "provider cloud(kind: ProviderKind.aws, default: true)\nparameter account(type: String)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nenvironment prod(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-2\", account: Parameters.account)\n}\n",
         );
         let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()), watch: false }).await.err().expect("refused");
-        assert_eq!(fail.code, "AIN112", "{}", fail.message);
+        assert_eq!(fail.code, "AIN231", "{}", fail.message);
     }
 
     #[tokio::test]

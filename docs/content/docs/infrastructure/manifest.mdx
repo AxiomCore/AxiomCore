@@ -26,6 +26,8 @@ targets = ["server"]
 | `[projects.<alias>]` | no | Sibling projects that resources and workloads refer to. See below. |
 | `[packages.<alias>]` | no | Infrastructure packages this project imports. See below. |
 | `[terraform.<alias>]` | no | Terraform or OpenTofu roots read with `use terraform` (Experimental). See below. |
+| `[state]`, `[state.<environment>]` | no | Where live environments keep their state (Experimental). See [State stores](/infrastructure/state-stores#choose-a-store-the-state-table). Malformed entries are `AIN135`. |
+| `[approvers.<name>]` | no | Public keys that may sign approvals for a bucket state store (Experimental). See [Approvals](/infrastructure/approvals#signed-approvers-for-a-bucket-store-approvers). Malformed entries are `AIN135`. |
 
 ## The `projects` table
 
@@ -111,6 +113,9 @@ path = "../terraform/network"
 
 The `terraform` table is allowed only in an infrastructure manifest. In any
 other manifest type it is `AIN131`.
+
+The `state` and `approvers` tables are also allowed only in an
+infrastructure manifest (`AIN131` elsewhere). Neither changes the contract.
 
 ## Keys an infrastructure manifest refuses
 

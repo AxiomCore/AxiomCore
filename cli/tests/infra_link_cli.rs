@@ -350,9 +350,10 @@ fn dry_run_and_failures_write_nothing() {
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("AIN306"), "{}", text(&unknown));
     assert!(tree(&shop.generated()).is_empty());
 
+    // A live environment with no live apply yet: nothing to link against.
     let live = shop.link(&["--env", "production"]);
     assert!(!live.status.success());
-    assert!(String::from_utf8_lossy(&live.stderr).contains("AIN112"), "{}", text(&live));
+    assert!(String::from_utf8_lossy(&live.stderr).contains("AIN350"), "{}", text(&live));
     assert!(tree(&shop.generated()).is_empty());
 
     let undeclared = shop.link(&["--env", "staging"]);
@@ -623,19 +624,19 @@ fn b10_run_refuses_a_cache_the_development_host_cannot_serve_before_start() {
 
 #[test]
 fn live_environment_refusals_write_nothing() {
-    // `axiom infra link --env <live>` refuses before the infrastructure
-    // build is written.
+    // `axiom infra link --env <live>` with no live apply refuses before the
+    // infrastructure build is written.
     let shop = Shop::shop_full();
     let live = shop.link(&["--env", "production"]);
     assert!(!live.status.success());
-    assert!(String::from_utf8_lossy(&live.stderr).contains("AIN112"), "{}", text(&live));
+    assert!(String::from_utf8_lossy(&live.stderr).contains("AIN350"), "{}", text(&live));
     assert!(!shop.infra().join(".axiom").exists(), "{:?}", tree(&shop.infra()).keys().collect::<Vec<_>>());
     assert!(!shop.backend().join(".axiom").exists());
-    // So does `axiom run --env <live>`.
+    // `axiom run --env <live>` is refused for good (AIN231).
     let shop = Shop::bucket_variant();
     let out = axiom(&shop.backend(), &["run", "main.acore", "--env", "production", "--port", "1"], &[]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN112"), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN231"), "{}", text(&out));
     assert!(!shop.infra().join(".axiom").exists(), "{:?}", tree(&shop.infra()).keys().collect::<Vec<_>>());
     assert!(!shop.backend().join(".axiom").exists());
 }
@@ -648,7 +649,83 @@ fn run_env_alias_names_the_environment() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("AIN310"), "{}", text(&out));
     let out = axiom(&shop.backend(), &["run", "main.acore", "--env", "production", "--port", "1"], &[]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN112"), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AIN231"), "{}", text(&out));
+}
+
+/// C8-19 (fake apply): a live link writes the workload's files from the
+/// outputs and the approved authority a live apply left; a backend change
+/// that asks for more than was approved is `AIN350`, and nothing is written.
+#[test]
+fn c8_19_live_link_uses_the_applied_authority() {
+    use axiom_lib::infrastructure::Plan;
+    let shop = Shop::shop_full();
+    assert!(shop.link(&[]).status.success());
+    // The request a live link would make, from a dry run.
+    let dry = shop.link(&["--env", "production", "--dry-run", "--json"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let doc: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let record = &doc["links"][0]["record"];
+    let workload = record["workload"].as_str().unwrap().to_owned();
+    let grants: Vec<String> = record["authorityRequest"]["grants"].as_array().unwrap().iter().map(|g| g.as_str().unwrap().to_owned()).collect();
+    assert!(!grants.is_empty(), "{record}");
+    let cloud: Vec<serde_json::Value> = record["cloudGrants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| serde_json::json!({"grant": c["grant"], "provider": c["provider"], "action": c["action"], "logicalTarget": c["logicalTarget"]}))
+        .collect();
+    let mut plan = Plan::from_canonical_bytes(&std::fs::read(shop.infra().join(".axiom/contracts/infra.plan.json")).unwrap()).unwrap();
+    plan.normalize();
+    // What `axiom infra apply --env production` writes: the outputs, with
+    // every attribute the backend's adapters read, and the approved set.
+    write_shop_outputs(&shop.infra(), "production", axiom_lib::infrastructure::Mode::Live, "acme-uploads");
+    {
+        use axiom_lib::infrastructure::outputs::{AttributeValue, Outputs};
+        use axiom_lib::infrastructure::TypedValue;
+        let path = shop.generated().join("production/outputs.json");
+        let mut o = Outputs::from_canonical_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let mut wanted: Vec<(String, String)> = record["configuration"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| Some((c["source"]["resource"].as_str()?.to_owned(), c["source"]["attribute"].as_str()?.to_owned())))
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        o.attributes = wanted.into_iter().map(|(resource, attribute)| AttributeValue { value: TypedValue::String(format!("live-{resource}-{attribute}")), resource, attribute }).collect();
+        std::fs::write(&path, o.to_canonical_bytes().unwrap()).unwrap();
+    }
+    let approved = |grants: &[String]| {
+        serde_json::json!({
+            "format": "axiom-infrastructure-approved/v1",
+            "namespace": plan.namespace,
+            "environment": "production",
+            "state": {"lineage": "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b", "serial": "1"},
+            "approvedAuthority": [{
+                "workload": workload, "grants": grants, "cloudGrants": cloud, "method": "hash",
+                "changeSha256": "a".repeat(64), "approvedBy": "approver:alice", "approvedAt": "2026-12-09T10:00:00Z"
+            }]
+        })
+        .to_string()
+    };
+    let env_dir = shop.generated().join("production");
+    std::fs::write(env_dir.join("approved.json"), approved(&grants)).unwrap();
+    let live = shop.link(&["--env", "production", "--json"]);
+    assert!(live.status.success(), "{}", text(&live));
+    let doc: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    let files: Vec<String> = doc["links"][0]["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_owned()).collect();
+    assert!(files.iter().any(|f| f.ends_with("deployment.json")) && files.iter().any(|f| f.ends_with("link.json")), "{files:?}");
+    assert_eq!(doc["links"][0]["record"]["approval"]["method"], "hash", "{doc}");
+    for f in &files {
+        assert!(Path::new(f).starts_with(&env_dir), "{f}");
+    }
+    // The backend now asks for a grant that was not approved.
+    std::fs::write(env_dir.join("approved.json"), approved(&grants[1..])).unwrap();
+    let before = tree(&env_dir);
+    let widened = shop.link(&["--env", "production"]);
+    assert!(!widened.status.success());
+    assert!(String::from_utf8_lossy(&widened.stderr).contains("AIN350"), "{}", text(&widened));
+    assert_eq!(tree(&env_dir), before, "a refused live link writes nothing");
 }
 
 // ----------------------------------------------- frontend --env (B12, D2)

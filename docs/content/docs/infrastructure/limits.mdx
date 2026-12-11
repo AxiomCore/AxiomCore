@@ -50,7 +50,6 @@ refuses each one with `AIN112`.
   [Upload events](/infrastructure/object-events).
 - Networks, ingress, hostnames, certificates, registries, identity providers,
   sites, alerts and notifications.
-- Provider-native resources (`native`, and `external native`).
 - Provider kinds other than `aws`, `gcp` and `local`, and environment instances.
 </StatusNote>
 
@@ -60,11 +59,10 @@ refuses each one with `AIN112`.
 | `workload` arguments `labels`, `name`, `network`, `on`, `options`, `registry`, `removal`, `renamedFrom`, `runAs`, `logRetention` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
-| `external native`, `external identity` | `AIN112` |
+| `external native` of a SaaS type, `external identity` | `AIN112` |
 | `network`, `ingress`, `hostname`, `certificate`, `registry` | `AIN112` |
 | `identity`, `site` | `AIN112` |
 | `alert`, `notification` | `AIN112` |
-| `native` | `AIN112` |
 | `environment(instances:)` | `AIN112` |
 | `ProviderKind.axiomCloud`, `cloudflare`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
 | `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |

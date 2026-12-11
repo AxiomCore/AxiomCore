@@ -260,7 +260,7 @@ impl Watch {
         let env = self.env.clone();
         let planned = async {
             let (target, _run) = eng::target(p, &env).await?;
-            let imports = p.imports(&env)?;
+            let imports = p.imports(&env, None)?;
             eng::compute(p, &env, &target, &imports, false, false).await
         }
         .await;

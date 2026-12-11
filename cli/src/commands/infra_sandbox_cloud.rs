@@ -498,10 +498,23 @@ pub(super) async fn show(start: &Path, named: Option<&str>, args: &CloudArgs, re
             let key = infra_sandbox::sigv4::AccessKey::new(c.aws.access_key_id.expose().to_owned(), c.aws.secret_access_key.expose().to_owned());
             let penv = p.emulated(&env)?;
             let region = super::infra_sandbox::aws_region(p.plan(), penv);
-            let t = eng::hosted_target(&p, &env, &c.endpoint, &region, &key)?;
+            let creds = eng::HostedCredentials { aws: &key, gcp: Some((c.gcp.token.expose(), c.gcp.expires_at.as_str())) };
+            let t = eng::hosted_target(&p, &env, &c.endpoint, &region, &creds)?;
+            drop(creds);
+            drop(key);
             drop(c);
             let names = eng::hosted_physical_names(&p, &env, &t).await?;
+            drop(t);
             let phys = names.get(&id).cloned().ok_or_else(|| Fail::new("AXINFRA_SANDBOX_INSPECT", format!("{id} has no physical name in `{env}`")))?;
+            // The instance's read-only views read its AWS engine only; a GCP resource is named
+            // (so it can be read with `env --cloud`'s token) but not shown.
+            if resource_provider_kind(p.plan(), &id) == Some(ProviderKind::Gcp) {
+                return Err(Fail::new(
+                    "AXINFRA_SANDBOX_INSPECT",
+                    format!("{id} is a GCP resource (`{phys}` in the hosted sandbox); hosted sandbox views show AWS buckets, queues, collections and mail"),
+                )
+                .data(json!({"resource": id, "physicalName": phys, "provider": "gcp", "cloud": true})));
+            }
             let view = match (kind, &req.object) {
                 (ResourceKind::Bucket, None) => {
                     q.push(("bucket", phys.clone()));
@@ -590,6 +603,12 @@ pub(super) async fn show(start: &Path, named: Option<&str>, args: &CloudArgs, re
     j["cloud"] = json!(true);
     j["startRetries"] = json!(starting);
     Ok(Done::ok(j, human))
+}
+
+/// The provider kind of the plan resource `id` (`<kind>.<name>`).
+fn resource_provider_kind(plan: &infra_model::plan::Plan, id: &str) -> Option<ProviderKind> {
+    let r = plan.resources.iter().find(|r| r.id == id)?;
+    plan.provider(&r.provider).map(|x| x.kind)
 }
 
 #[cfg(test)]

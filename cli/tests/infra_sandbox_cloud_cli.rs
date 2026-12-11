@@ -19,6 +19,9 @@
 //!   sandbox, succeeds through it while it is live (`deployment.json` `egressHosts` names its
 //!   gateway host, attested as the workload), and is `AIN372` again after `down`.
 //!
+//! - F1 (with the `infra-gcp` feature and laxiom's GCP engine): the same round trip for a GCP
+//!   project through the gateway's bearer token, and C15-10 for the tokens.
+//!
 //! Needs the `hosted-sandbox-test-domain` feature (the local provisioner's endpoints are
 //! `http://<instance>.sbx.localhost:<port>`).
 use serde_json::{json, Value};
@@ -369,6 +372,155 @@ async fn hosted_sandbox_round_trip_against_laxiom() {
     files_containing(&profile, &canaries, &mut found);
     assert!(found.is_empty(), "credentials written to {found:?}");
     eprintln!("C15-10: searched {} and {} for 4 canaries: none found", proj.display(), profile.display());
+}
+
+const GCP_SOURCE: &str = "project(id: \"demo.hostedgcp\", version: \"1.0.0\")\nmodule demo.hostedgcp\n\nprovider cloud(kind: ProviderKind.gcp, default: true)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nbucket uploads()\n";
+
+/// IF15 F1, against laxiom with the GCP engine: the hosted GCP binding. `up --cloud` on a GCP
+/// project; `env --cloud` hands out the endpoint and the gateway's bearer token (in memory);
+/// `show --cloud` names the bucket with the CLI's hosted GCP target (the instance's views read
+/// AWS only, so it is refused with the name); the bucket answers through the gateway with the
+/// token and only with it; C15-4 (a kill drops a write, the cold start re-applies the plan);
+/// reset and down; C15-10 for the tokens.
+#[cfg(feature = "infra-gcp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_gcp_sandbox_round_trip_against_laxiom() {
+    let Some(lx) = laxiom() else {
+        eprintln!("skipped: set AXIOM_TEST_LAXIOM_ENV and AXIOM_TEST_LOCALPROV_GATEWAY_BIN (laxiom with a GCP engine)");
+        return;
+    };
+    let (_d, profile, proj) = workspace(GCP_SOURCE, &lx.project, &lx.token);
+    let run = |args: &[&str]| {
+        let out = axiom(&lx.url, &profile, &proj, args);
+        let v = json_of(args, &out);
+        assert!(out.status.success(), "{args:?}: {v}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+        v
+    };
+    let st = run(&["infra", "sandbox", "status", "--cloud", "--env", "sandbox", "--json"]);
+    if !st["sandbox"].is_null() && st["sandbox"]["status"] != "deleted" {
+        run(&["infra", "sandbox", "down", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+        wait_status(&run, |s| s.is_null() || s["status"] == "deleted").await;
+    }
+
+    let t0 = Instant::now();
+    let up = run(&["infra", "sandbox", "up", "--cloud", "--env", "sandbox", "--json"]);
+    eprintln!("up --cloud (gcp) ready in {:?}", t0.elapsed());
+    assert_eq!(up["sandbox"]["status"], "ready", "{up}");
+    let endpoint = up["sandbox"]["endpoint"].as_str().unwrap().trim_end_matches('/').to_owned();
+    assert!(endpoint.starts_with("http://sbx-") && endpoint.contains(".sbx.localhost:"), "{endpoint}");
+    let revision = up["sandbox"]["revision"].as_u64().unwrap();
+
+    // env --cloud: GCP variables only (the plan uses no AWS provider).
+    let env1 = run(&["infra", "sandbox", "env", "--cloud", "--env", "sandbox", "--json"]);
+    assert_eq!(env1["variables"]["AXIOM_SANDBOX_GCP_ENDPOINT"].as_str().map(|e| e.trim_end_matches('/')), Some(endpoint.as_str()), "{env1}");
+    assert!(env1["variables"]["AWS_ACCESS_KEY_ID"].is_null(), "{env1}");
+    assert!(env1["gcpTokenExpiresAt"].as_str().is_some_and(|e| !e.is_empty()), "{env1}");
+    let token1 = env1["variables"]["AXIOM_SANDBOX_GCP_TOKEN"].as_str().unwrap().to_owned();
+    assert!(token1.len() > 40, "a signed token");
+
+    // show --cloud: the hosted GCP target names the bucket, then refuses the view.
+    let args = ["infra", "sandbox", "show", "bucket.uploads", "--cloud", "--env", "sandbox", "--json"];
+    let out = axiom(&lx.url, &profile, &proj, &args);
+    let shown = json_of(&args, &out);
+    assert!(!out.status.success(), "{shown}");
+    assert_eq!(shown["error"]["code"], "AXINFRA_SANDBOX_INSPECT", "{shown}");
+    assert_eq!(shown["provider"], "gcp", "{shown}");
+    let bucket = shown["physicalName"].as_str().unwrap().to_owned();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&token1) && !String::from_utf8_lossy(&out.stderr).contains(&token1));
+
+    // The bucket, through the gateway: only with the bearer token.
+    let client = infra_sandbox::http::loopback_client(Duration::from_secs(30));
+    let bucket_url = format!("{endpoint}/storage/v1/b/{bucket}");
+    let get = |token: Option<String>| {
+        let (client, url) = (client.clone(), bucket_url.clone());
+        async move {
+            let mut req = client.get(&url);
+            if let Some(t) = token {
+                req = req.bearer_auth(t);
+            }
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.text().await.unwrap())
+        }
+    };
+    let (status, body) = get(Some(token1.clone())).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["name"], bucket.as_str(), "{body}");
+    let (status, body) = get(None).await;
+    assert_eq!((status, body.as_str()), (401, ""), "no credential: 401, empty body");
+    // Flip one signature character well inside the last segment (the final base64url
+    // character carries padding bits only).
+    let mut forged: Vec<char> = token1.chars().collect();
+    let i = forged.len() - 10;
+    forged[i] = if forged[i] == 'A' { 'B' } else { 'A' };
+    let forged: String = forged.into_iter().collect();
+    let (status, body) = get(Some(forged)).await;
+    assert_eq!((status, body.as_str()), (401, ""), "a tampered token: 401, empty body");
+
+    // A write with the token, then C15-4: kill the instance; the next request cold-starts it
+    // (503 Retry-After while it re-applies the plan); the bucket is back, the object is gone.
+    let upload = format!("{endpoint}/upload/storage/v1/b/{bucket}/o?uploadType=media&name=after-start.txt");
+    let put = client.post(&upload).bearer_auth(&token1).header("content-type", "text/plain").body("not persisted").send().await.unwrap();
+    assert_eq!(put.status().as_u16(), 200, "{}", put.text().await.unwrap());
+    let objects = format!("{bucket_url}/o");
+    let names = |v: &Value| v["items"].as_array().map(|a| a.iter().filter_map(|o| o["name"].as_str().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default();
+    let listed: Value = client.get(&objects).bearer_auth(&token1).send().await.unwrap().json().await.unwrap();
+    assert_eq!(names(&listed), ["after-start.txt"], "{listed}");
+    let groups = gateway_groups(&lx.gateway_bin);
+    assert_eq!(groups.len(), 1, "one running instance: {groups:?}");
+    for g in &groups {
+        let _ = Command::new("/bin/kill").args(["-KILL", &format!("-{g}")]).status();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !gateway_groups(&lx.gateway_bin).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gateway_groups(&lx.gateway_bin).is_empty(), "the instance is gone");
+    let (mut starting, deadline) = (0u32, Instant::now() + Duration::from_secs(120));
+    let listed: Value = loop {
+        let r = client.get(&objects).bearer_auth(&token1).send().await;
+        match r {
+            Ok(r) if r.status().as_u16() == 503 => {
+                assert!(r.headers().get("retry-after").is_some(), "503 carries Retry-After");
+                starting += 1;
+            }
+            Ok(r) if r.status().is_success() => break r.json().await.unwrap(),
+            Ok(r) => panic!("cold start: {} {}", r.status(), r.text().await.unwrap_or_default()),
+            Err(_) => starting += 1,
+        }
+        assert!(Instant::now() < deadline, "cold start timed out");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert!(starting >= 1, "the first request waited out the cold start");
+    assert!(names(&listed).is_empty(), "nothing persisted across the restart: {listed}");
+    eprintln!("C15-4 (gcp): cold start answered after {starting} retries; the bucket is back and empty");
+    assert_eq!(run(&["infra", "sandbox", "status", "--cloud", "--env", "sandbox", "--json"])["sandbox"]["revision"].as_u64(), Some(revision));
+
+    // reset: a new revision; credentials are fetched again and the bucket answers.
+    let reset = run(&["infra", "sandbox", "reset", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+    assert_eq!(reset["sandbox"]["status"], "resetting", "{reset}");
+    wait_status(&run, |s| s["status"] == "ready" && s["revision"].as_u64() == Some(revision + 1)).await;
+    let env2 = run(&["infra", "sandbox", "env", "--cloud", "--env", "sandbox", "--json"]);
+    let token2 = env2["variables"]["AXIOM_SANDBOX_GCP_TOKEN"].as_str().unwrap().to_owned();
+    let (status, body) = get(Some(token2.clone())).await;
+    assert_eq!(status, 200, "{body}");
+
+    let down = run(&["infra", "sandbox", "down", "--cloud", "--env", "sandbox", "--yes", "--json"]);
+    assert!(matches!(down["sandbox"]["status"].as_str(), Some("deleting" | "deleted")), "{down}");
+    wait_status(&run, |s| s.is_null() || s["status"] == "deleted").await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !gateway_groups(&lx.gateway_bin).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gateway_groups(&lx.gateway_bin).is_empty(), "no instance left after down");
+
+    // C15-10 (gcp): no token on disk in the project, its .axiom folder, or the profile ($HOME).
+    let canaries = vec![token1, token2];
+    let mut found = Vec::new();
+    files_containing(&proj, &canaries, &mut found);
+    files_containing(&profile, &canaries, &mut found);
+    assert!(found.is_empty(), "credentials written to {found:?}");
+    eprintln!("C15-10 (gcp): searched {} and {} for 2 token canaries: none found", proj.display(), profile.display());
 }
 
 async fn wait_status(run: &impl Fn(&[&str]) -> Value, done: impl Fn(&Value) -> bool) {

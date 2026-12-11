@@ -431,21 +431,85 @@ pub async fn ensure(root: &Path) -> std::result::Result<String, Fail> {
     }
 }
 
+/// How long a stopping sink gets after SIGTERM before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long `stop` waits for the process to be gone after SIGKILL.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// True when `pid`'s command line is this sandbox's sink: the hidden
+/// `infra sandbox notify-sink` with this `--port` and this `--dir`. Used when
+/// the sink does not answer its health check in time (a loaded machine), so
+/// the process is still found and stopped, and a reused pid is never
+/// signalled.
+fn is_sink_process(pid: i32, root: &Path, port: u16) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("/bin/ps").args(["-ww", "-o", "command=", "-p", &pid.to_string()]).env_clear().output() else {
+        return false;
+    };
+    let cmd = String::from_utf8_lossy(&out.stdout);
+    let mut dirs = vec![root.display().to_string()];
+    if let Ok(c) = root.canonicalize() {
+        dirs.push(c.display().to_string());
+    }
+    cmd.contains("notify-sink") && cmd.contains(&format!("--port {port} ")) && dirs.iter().any(|d| cmd.contains(&format!("--dir {d}")))
+}
+
+/// Reap `pid` if it is a child of this process (no-op otherwise), so a
+/// stopped sink never lingers as a zombie.
+fn reap(pid: i32) {
+    let _ = infra_sandbox::process::try_reap(pid);
+    #[cfg(unix)]
+    {
+        let mut status = 0;
+        // SAFETY: plain waitpid with WNOHANG on one pid; ECHILD (not our child) is ignored.
+        let _ = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    }
+}
+
 /// Stop this sandbox's sink, if one runs (the port stays recorded). Returns
 /// the stopped pid.
+///
+/// The process is found through its health answer or, when that times out
+/// (the sink is slow on a loaded machine), through its command line. It gets
+/// SIGTERM, then SIGKILL after [`STOP_GRACE`], and is reaped: `stop` never
+/// leaves the sink running.
 pub async fn stop(root: &Path) -> Option<i32> {
     let r = read_record(root)?;
-    // Only the process that proves it is this sandbox's sink is signalled.
-    if !answers(root, r.port).await {
+    let pid = if answers(root, r.port).await {
+        infra_sandbox::process::port_listener(r.port).or(r.pid)
+    } else {
+        [infra_sandbox::process::port_listener(r.port), r.pid].into_iter().flatten().find(|p| is_sink_process(*p, root, r.port))
+    };
+    let Some(pid) = pid else {
         if r.pid.is_some() {
             let _ = write_record(root, &SinkRecord { port: r.port, pid: None });
         }
         return None;
-    }
-    let pid = infra_sandbox::process::port_listener(r.port).or(r.pid)?;
-    infra_sandbox::process::terminate_group(pid, pid, Duration::from_secs(3));
+    };
+    stop_pid(pid);
     let _ = write_record(root, &SinkRecord { port: r.port, pid: None });
     Some(pid)
+}
+
+/// SIGTERM to the sink's group, SIGKILL after the grace, then wait for it to
+/// be gone and reap it.
+fn stop_pid(pid: i32) {
+    use infra_sandbox::process;
+    if !process::terminate_group(pid, pid, STOP_GRACE) {
+        // Not its own group leader, or still alive after the group SIGKILL.
+        #[cfg(unix)]
+        // SAFETY: SIGKILL to one pid that was checked to be this sandbox's sink.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        reap(pid);
+        if !process::wait_gone(pid, KILL_WAIT) {
+            eprintln!("warning: the notification sink (pid {pid}) did not exit after SIGKILL");
+        }
+    }
+    reap(pid);
 }
 
 /// Whether the plan has a `notification` on this provider (the sink is only
@@ -461,6 +525,21 @@ pub fn plan_needs_sink(plan: &infra_model::plan::Plan, provider: &str) -> bool {
 pub fn read_records(root: &Path) -> Vec<Record> {
     let Ok(text) = std::fs::read_to_string(root.join(NOTIFICATIONS_FILE)) else { return Vec::new() };
     text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// Whether this sandbox's sink confirmed the subscription of notification
+/// `name` (the row name, `notification.ops` → `ops`): the latest
+/// confirmation record for it, on `topic` when the row names its topic, says
+/// confirmed. The engine records a notification's `status` at apply time,
+/// often before the sink has confirmed; `status` reads this instead of
+/// calling the emulator.
+pub fn sink_confirmed(records: &[Record], name: &str, topic: Option<&str>) -> bool {
+    records
+        .iter()
+        .rev()
+        .filter(|r| r.kind == "confirmation" && r.notification == name)
+        .find(|r| topic.is_none_or(|t| r.payload.get("TopicArn").and_then(Value::as_str) == Some(t)))
+        .is_some_and(|r| r.confirmed == Some(true))
 }
 
 /// The DC11-12 fidelity sentence, once per distinct declared target.
@@ -701,6 +780,64 @@ mod tests {
         let n = notes(&[r("b@x.y"), r("a@x.y"), r("b@x.y")]);
         assert_eq!(n, vec!["Notifications were delivered to the local sink, not to `a@x.y`.", "Notifications were delivered to the local sink, not to `b@x.y`."]);
         assert_eq!(notes(&[]).len(), 1);
+    }
+
+    #[test]
+    fn sink_confirmed_reads_the_latest_confirmation_of_the_topic() {
+        let c = |name: &str, topic: &str, ok: bool| Record {
+            notification: name.into(),
+            kind: "confirmation".into(),
+            confirmed: Some(ok),
+            payload: json!({"Type": "SubscriptionConfirmation", "TopicArn": topic}),
+            ..Default::default()
+        };
+        let recs = vec![c("ops", "arn:t1", false), c("ops", "arn:t1", true), c("oncall", "arn:t2", false), c("ops", "arn:old", false)];
+        assert!(sink_confirmed(&recs, "ops", Some("arn:t1")), "the later confirmation wins");
+        assert!(!sink_confirmed(&recs, "ops", None), "without a topic the latest record (arn:old, refused) counts");
+        assert!(!sink_confirmed(&recs, "oncall", Some("arn:t2")));
+        assert!(!sink_confirmed(&recs, "ops", Some("arn:other")), "another topic's confirmation does not count");
+        assert!(!sink_confirmed(&recs, "missing", None));
+        let delivery = Record { notification: "x".into(), kind: "notification".into(), confirmed: Some(true), ..Default::default() };
+        assert!(!sink_confirmed(&[delivery], "x", None), "only confirmation records count");
+    }
+
+    /// C11-9 follow-up: a sink that does not answer its health check (a
+    /// loaded machine) is still found by its command line, killed after the
+    /// grace when it ignores SIGTERM, and reaped; a recorded pid that is not
+    /// this sandbox's sink is never signalled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_kills_a_sink_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let port = infra_sandbox::process::free_port().unwrap();
+        let spawn = |argv0: &str, port: u16, root: &Path| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "trap '' TERM; while :; do sleep 1; done", argv0, "--port", &port.to_string(), "--dir"]).arg(root);
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            cmd.spawn().unwrap()
+        };
+        // Not this sandbox's sink (another program reused the pid): left alone.
+        let mut other = spawn("something-else", port, &root);
+        write_record(&root, &SinkRecord { port, pid: Some(other.id() as i32) }).unwrap();
+        assert_eq!(stop(&root).await, None);
+        assert!(other.try_wait().unwrap().is_none(), "a foreign process is not signalled");
+        assert_eq!(read_record(&root).unwrap().pid, None);
+        let _ = other.kill();
+        let _ = other.wait();
+
+        // This sandbox's sink, silent on its port and ignoring SIGTERM.
+        let child = spawn("notify-sink", port, &root);
+        let pid = child.id() as i32;
+        write_record(&root, &SinkRecord { port, pid: Some(pid) }).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(stop(&root).await, Some(pid));
+        assert!(t.elapsed() >= STOP_GRACE, "SIGTERM was ignored, so it was killed after the grace");
+        assert!(!infra_sandbox::process::alive(pid), "the sink is gone and reaped");
+        // SAFETY: probe only.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "no zombie left");
+        assert_eq!(read_record(&root).unwrap(), SinkRecord { port, pid: None });
+        drop(child);
     }
 
     /// End to end on loopback: a fake SNS confirms through the sink, the

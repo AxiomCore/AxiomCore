@@ -93,6 +93,14 @@ An alert's metric target and its notifications must be on one provider kind
 (`AIN202`). `errorRate` and `latencyP95` need a workload on `aws` or `gcp`
 (`AIN296`).
 
+On Google Cloud, `errorRate` is evaluated in 60-second windows: each window's
+share of failed requests is compared with `above`. The failures need to be
+spread across those windows. A burst of failures that all arrive at once may
+never open the alert. In the sandbox, 20 failures sent at once did not open a
+Google Cloud `errorRate` alert within 5 minutes, while the same burst fired
+the AWS alarm in about a minute. To test an `errorRate` alert, send failing
+requests steadily for a few minutes.
+
 ## What each cloud creates
 
 | Declaration | AWS | Google Cloud |
@@ -114,6 +122,11 @@ a confirmation to the e-mail address or the webhook URL. Until it is
 confirmed, `axiom infra apply` and `axiom infra status` show the notification
 as `awaitingConfirmation`. This is not a failure: the alert exists and its
 notifications start once the receiver confirms.
+
+In the sandbox, the local sink confirms each subscription itself, a moment
+after `apply` creates it. `axiom infra status` reads the sink's record, so a
+notification the sink has confirmed is no longer listed as
+`awaitingConfirmation`.
 
 ### What a webhook receives
 

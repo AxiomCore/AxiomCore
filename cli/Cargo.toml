@@ -46,6 +46,8 @@ infra-engine = { path = "../../axiom-infra/crates/infra-engine" }
 infra-sandbox = { path = "../../axiom-infra/crates/infra-sandbox" }
 infra-aws = { path = "../../axiom-infra/crates/infra-aws" }
 infra-signers = { path = "../../axiom-infra/crates/infra-signers" }
+# IF16 TFCLI: driven Terraform roots and adoption (the OpenTofu runner).
+infra-terraform = { path = "../../axiom-infra/crates/infra-terraform" }
 infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
 # IF8 (DC8-7): remote state stores (S3, GCS) with envelope encryption.
 infra-state = { path = "../../axiom-infra/crates/infra-state" }
@@ -114,8 +116,15 @@ libc = "0.2"
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.
 libc = "0.2"
+# IF16 TFCLI: `tests/infra_adopt_terraform_cli.rs` reads Floci through infra-aws (http 1).
+http = "1.4"
 
 # The large derived command tree otherwise retains oversized temporary builder
 # frames in unoptimized test code. Exercise the parser with release-like frames.
 [profile.test.package.axiom-cli]
 opt-level = 1
+
+# IF16: infra-terraform depends on the engine's byte copy of axiom-terraform
+# (TD-1), acore on its own. The engine copy's version ends in `-engine`, so
+# the two are distinct packages in this lockfile (no `[patch]`); no public
+# API of infra-terraform carries the crate's types.

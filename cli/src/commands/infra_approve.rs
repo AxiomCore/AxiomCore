@@ -357,6 +357,7 @@ async fn approve_cloud(p: &Project, env: &str, args: &ApproveArgs<'_>, prompt: &
 #[cfg(test)]
 mod tests {
     use super::super::infra_engine::{dispatch, AllowFlags, Decision, EngineCommand};
+    use super::super::infra_driven::DrivenFlags;
     use super::super::infra_state::fake::{self, Fake, ACCOUNT, BUCKET, CALLER};
     use super::*;
     use infra_engine::{EnvironmentClass, RunKind};
@@ -404,7 +405,7 @@ mod tests {
     /// reads only the risks). Returns the file and its digest.
     async fn risky_change(w: &World, env: &str, class: RiskClass) -> (PathBuf, Sha256Digest) {
         let out = w.dir.path().join(format!("{env}-{}.json", class.as_str()));
-        dispatch(w.dir.path(), EngineCommand::Plan { env: Some(env), out: Some(&out), refresh: false }).await.unwrap_or_else(fail_done);
+        dispatch(w.dir.path(), EngineCommand::Plan { env: Some(env), out: Some(&out), refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         let mut c = ChangeSet::from_canonical_bytes(&std::fs::read(&out).unwrap()).unwrap();
         let resource = c.actions[0].resource.clone();
         c.risks = vec![Risk::new(class, resource)];
@@ -416,7 +417,7 @@ mod tests {
     }
 
     async fn apply(w: &World, env: &str, file: &Path, allow: AllowFlags) -> Res {
-        dispatch(w.dir.path(), EngineCommand::Apply { env: Some(env), plan: Some(file), allow }).await
+        dispatch(w.dir.path(), EngineCommand::Apply { env: Some(env), plan: Some(file), allow, wait: false, driven: &DrivenFlags::default() }).await
     }
 
     /// The decision let the apply through: it either finished or failed at
@@ -656,7 +657,7 @@ mod tests {
 
         // Staging: the store is Cloud; a lock another member holds refuses the apply.
         let out = w.dir.path().join("staging.json");
-        dispatch(w.dir.path(), EngineCommand::Plan { env: Some("staging"), out: Some(&out), refresh: false }).await.unwrap_or_else(fail_done);
+        dispatch(w.dir.path(), EngineCommand::Plan { env: Some("staging"), out: Some(&out), refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         let member = BlockingInfraClient::new(&c.url, Credential::Session(SessionToken::new(c.member.as_str()).unwrap())).unwrap();
         let staging = EnvironmentRef::new(&c.project, "staging").unwrap();
         let grant = member.lock(&staging, &LockRequest::new("int8-holder", "apply"), &IdempotencyKey::generate()).unwrap();

@@ -142,6 +142,8 @@ pub enum InfraAction {
         /// Re-read every resource from the cloud before comparing.
         #[arg(long)]
         refresh: bool,
+        #[command(flatten)]
+        driven: super::infra_driven::DrivenFlags,
     },
     /// Create, update and delete resources so the environment matches the project (Experimental).
     ///
@@ -163,6 +165,8 @@ pub enum InfraAction {
         /// Without it, apply exits 0 with a "waiting" summary.
         #[arg(long)]
         wait: bool,
+        #[command(flatten)]
+        driven: super::infra_driven::DrivenFlags,
     },
     /// Compare the cloud with state (Experimental).
     ///
@@ -183,6 +187,8 @@ pub enum InfraAction {
         env: Option<String>,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
+        #[command(flatten)]
+        driven: super::infra_driven::DrivenFlags,
     },
     /// Print an environment's outputs, as the last complete apply wrote them (Experimental).
     Outputs {
@@ -234,26 +240,6 @@ pub enum InfraAction {
         #[arg(long)]
         revoke: bool,
     },
-    /// Plan taking over existing cloud resources instead of creating them (Experimental).
-    ///
-    /// Each RESOURCE=IDENTIFIER names a declared resource and the existing
-    /// resource's name, ARN, URL or full GCP name. The resource must match
-    /// the declaration exactly. Nothing is applied: save the change set with
-    /// --out and apply it with `apply --plan`.
-    Adopt {
-        /// Environment (default: the single emulated environment).
-        #[arg(long = "env", value_name = "NAME")]
-        env: Option<String>,
-        /// `<resource>=<identifier>`, for example bucket.files=acme-files.
-        #[arg(value_name = "RESOURCE=IDENTIFIER", required = true)]
-        resources: Vec<String>,
-        /// Adopt a resource that carries no Axiom ownership tag.
-        #[arg(long)]
-        allow_unowned: bool,
-        /// Write the change set here, for `apply --plan`.
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
-    },
     /// Inspect an environment's state, break a stale lock, or print the document (Experimental).
     State {
         #[command(subcommand)]
@@ -276,6 +262,27 @@ pub enum InfraAction {
         #[command(subcommand)]
         action: super::infra_sandbox::SandboxAction,
     },
+    /// Write the project's resources as Terraform files (Experimental).
+    ///
+    /// `--format tf-json` writes declarative `.tf.json` files for one
+    /// environment under `--out` and records their digests in
+    /// `.axiom/terraform/emit.lock.json`; an edited file then fails
+    /// `axiom infra check` (AIN489). Kinds with no Terraform form (AIN490)
+    /// stop the export. Axiom never applies the files.
+    Export(super::infra_export::ExportArgs),
+    /// Take over existing cloud resources, or move Terraform-owned resources under Axiom (Experimental).
+    ///
+    /// RESOURCE=IDENTIFIER names a declared resource and the existing
+    /// resource's name, ARN, URL or full GCP name; the resource must match the
+    /// declaration exactly. Nothing is applied: save the change set with
+    /// --out and apply it with `apply --plan`.
+    ///
+    /// `--from-terraform <alias>` reads the root's fresh evidence, compares,
+    /// writes the `removed`/`import` review file and checks that Terraform
+    /// forgot the resource, then makes the row Axiom's with removal
+    /// protection. Every step only reads the cloud. `--rollback` backs out;
+    /// `--release` hands an adopted resource back to Terraform.
+    Adopt(super::infra_adopt::AdoptArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -322,6 +329,10 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_engine::run(&start, engine_command(&args.action), args.json).await
         }
+        InfraAction::Adopt(adopt) => {
+            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
+            super::infra_adopt::run(&start, adopt, args.json).await
+        }
         InfraAction::Sandbox { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
             super::infra_sandbox::run(&start, action, args.json).await
@@ -337,11 +348,6 @@ pub async fn handle(args: &InfraArgs) -> Result<()> {
                 revoke: *revoke,
             };
             super::infra_approve::run(&start, &a, args.json).await
-        }
-        InfraAction::Adopt { env, resources, allow_unowned, out } => {
-            let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
-            let a = super::infra_adopt::AdoptArgs { env: env.as_deref(), resources, allow_unowned: *allow_unowned, out: out.as_deref() };
-            super::infra_adopt::run(&start, &a, args.json).await
         }
         InfraAction::State { action } => {
             let start = args.project.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -421,6 +427,7 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         InfraAction::Import(import) => {
             super::infra_import::execute(import, args.project.as_deref(), args.entry.as_deref(), args.json)
         }
+        InfraAction::Export(export) => super::infra_export::execute(export, args.project.as_deref(), args.entry.as_deref(), args.json),
         InfraAction::Plan { .. }
         | InfraAction::Apply { .. }
         | InfraAction::Drift { .. }
@@ -429,7 +436,7 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
         | InfraAction::Dns { .. }
         | InfraAction::Status { .. }
         | InfraAction::Approve { .. }
-        | InfraAction::Adopt { .. }
+        | InfraAction::Adopt(_)
         | InfraAction::State { .. }
         | InfraAction::Logs(_)
         | InfraAction::Sandbox { .. } => bail!("internal: the engine commands run through `handle`"),
@@ -440,10 +447,12 @@ pub fn execute(args: &InfraArgs) -> Result<()> {
 fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_> {
     use super::infra_engine::EngineCommand;
     match action {
-        InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
-        InfraAction::Apply { env, plan, allow, wait } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait },
+        InfraAction::Plan { env, out, refresh, driven } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh, driven },
+        InfraAction::Apply { env, plan, allow, wait, driven } => {
+            EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait, driven }
+        }
         InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
-        InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
+        InfraAction::Destroy { env, allow, driven } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow, driven },
         InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },
         InfraAction::Dns { env } => EngineCommand::Dns { env: env.as_deref() },
         InfraAction::Status { env } => EngineCommand::Status { env: env.as_deref() },
@@ -456,7 +465,8 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
         | InfraAction::Lock
         | InfraAction::Import(_)
         | InfraAction::Approve { .. }
-        | InfraAction::Adopt { .. }
+        | InfraAction::Export(_)
+        | InfraAction::Adopt(_)
         | InfraAction::State { .. }
         | InfraAction::Logs(_)
         | InfraAction::Sandbox { .. } => unreachable!("not an engine command"),

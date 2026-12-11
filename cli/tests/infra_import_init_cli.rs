@@ -131,7 +131,7 @@ fn amends_project_lists_promotable_instances_and_compiles() {
     let o = ws.axiom(&["init", "apps/infra", "--module", "axiom-terraform", "--from", "terraform/main"]);
     assert!(o.status.success(), "{}", text(&o));
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.contains("9 resources, 8 promotable; 9 commented-out `from:` lines, 1 note"), "{out}");
+    assert!(out.contains("9 resources, 9 promotable; 10 commented-out `from:` lines, 1 note"), "{out}");
 
     let entries: Vec<String> =
         std::fs::read_dir(ws.base.join("apps/infra")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -161,7 +161,8 @@ fn amends_project_lists_promotable_instances_and_compiles() {
     ] {
         assert!(main.contains(line), "missing `{line}` in:\n{main}");
     }
-    assert!(!main.contains("aws_sqs_queue"), "a queue is not promotable:\n{main}");
+    // INT16: the AWS queue promotes (part 60 §4.4).
+    assert!(main.contains("// queue jobs(from: Terraform.aws_sqs_queue.jobs)"), "{main}");
     assert!(
         main.lines().filter(|l| !l.starts_with("//") && !l.is_empty()).all(|l| !l.contains("from:")),
         "TF6: nothing is promoted by the generated file:\n{main}"

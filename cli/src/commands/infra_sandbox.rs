@@ -732,15 +732,24 @@ fn warn_unignored(root: &Path) {
 
 /// The external GCP emulator of a GCP plan, or why there is none.
 async fn gcp_engine(env: &str) -> std::result::Result<Value, Fail> {
+    if !cfg!(feature = "infra-gcp") {
+        return Err(Fail::new(
+            "AXINFRA_ENGINE_PLATFORM",
+            format!("`{env}` uses Google Cloud, and the managed GCP sandbox engine is not available on this platform yet"),
+        ));
+    }
+    gcp_emulator(env).await
+}
+
+/// The GCP emulator named by `AXIOM_INFRA_GCP_ENDPOINT` (loopback only), if
+/// it answers. Driven Terraform roots use it without the GCP driver.
+async fn gcp_emulator(env: &str) -> std::result::Result<Value, Fail> {
     let unavailable = || {
         Fail::new(
             "AXINFRA_ENGINE_PLATFORM",
             format!("`{env}` uses Google Cloud, and the managed GCP sandbox engine is not available on this platform yet"),
         )
     };
-    if !cfg!(feature = "infra-gcp") {
-        return Err(unavailable());
-    }
     let Some(endpoint) = std::env::var(eng::GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()) else {
         return Err(unavailable());
     };
@@ -767,7 +776,17 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
     let resources = planned_resources(plan)?;
     let classes = check_classes(&resources)?;
     let uses = |k: ProviderKind| plan.providers.iter().any(|x| x.kind == k);
-    let gcp = if uses(ProviderKind::Gcp) { Some(gcp_engine(env).await?) } else { None };
+    // Driven Terraform roots (IF16 TD-6) use the GCP emulator named by
+    // AXIOM_INFRA_GCP_ENDPOINT through their override file, not the driver.
+    let driven = super::infra_driven::has_driven(plan);
+    let gcp_for_driven = driven && std::env::var(eng::GCP_ENDPOINT_ENV).ok().is_some_and(|v| !v.is_empty());
+    let gcp = if uses(ProviderKind::Gcp) {
+        Some(gcp_engine(env).await?)
+    } else if gcp_for_driven {
+        Some(gcp_emulator(env).await?)
+    } else {
+        None
+    };
     warn_unignored(p.root());
 
     let mut engines = Vec::new();
@@ -818,7 +837,7 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
             "storage": r.storage.as_str(), "permissions": "enforced", "docker": false,
         }));
     }
-    if engines.is_empty() {
+    if engines.is_empty() && !driven {
         return Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("`{env}` declares no AWS or GCP provider; there is nothing to start")));
     }
     let mut class_map: BTreeMap<String, String> = classes.iter().map(|(r, c)| (r.clone(), c.as_str().to_owned())).collect();
@@ -838,6 +857,7 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
         human.push(format!("Classes: {}", class_map.iter().map(|(r, c)| format!("{r} {c}")).collect::<Vec<_>>().join(", ")));
     }
     // The fidelity report once something is applied (probes are read-only).
+    let mut j_driven: Option<Value> = None;
     let mut j = json!({
         "environment": env,
         "sandboxDir": sandbox_paths(p.root(), env).root,
@@ -848,10 +868,27 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
     if !emulator_map.is_empty() {
         j["emulatorClasses"] = json!(emulator_map);
     }
+    // Driven roots (IF16 TD-6): what they will target in this sandbox;
+    // a hosted sandbox or an AWS engine without a deployer key refuses here.
+    if driven {
+        let t = p.supervisor(env).driven_targets()?;
+        let roots: Vec<&str> = infra_engine::driven::driven_roots(plan).iter().map(|r| r.root.as_str()).collect();
+        let gcp_url = gcp.as_ref().and_then(|g| g["endpoint"].as_str().map(str::to_owned));
+        j_driven = Some(json!({"roots": roots, "stateDir": t.state_dir.join(infra_sandbox::supervisor::DRIVEN_STATE_DIR),
+                               "aws": t.aws.as_ref().map(|a| a.endpoint.clone()), "gcp": gcp_url}));
+        human.push(format!(
+            "Driven Terraform roots: {} (state under {}; apply with `axiom infra apply --env {env}`)",
+            roots.join(", "),
+            t.state_dir.join(infra_sandbox::supervisor::DRIVEN_STATE_DIR).display()
+        ));
+    }
+    if let Some(d) = j_driven.take() {
+        j["driven"] = d;
+    }
     // GCP-only: a report only when function workloads are substituted (C12-9).
     let target = target.ok().filter(|(t, run)| run.is_some() || !super::infra_functions::substituted(t, plan).is_empty());
     if let Some((target, run)) = target {
-        if let Ok((fidelity, text)) = eng::fidelity_report(p, env, &target, run.as_ref()).await {
+        if let Ok((fidelity, text)) = eng::fidelity_report(p, env, &target, run.as_ref(), Vec::new()).await {
             if !fidelity.is_null() {
                 j["fidelity"] = fidelity;
                 human.push(text.trim_end().to_owned());
@@ -1195,6 +1232,8 @@ async fn reset(p: &Project, env: &str, apply: bool) -> Res {
         let (record, _, sup) = running_at(&place).await?;
         let _lock = sup.lock("infra sandbox reset", &Stderr)?;
         engine.reset(&record.endpoint()).await?;
+        // Driven roots' state described resources the reset wiped (IF16 TD-6).
+        sup.reset_driven_state()?;
         // Reset wipes IAM too: mint the keys again.
         let mut c = sup.load_or_create_credentials()?;
         c.deployer = None;

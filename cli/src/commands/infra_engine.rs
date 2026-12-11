@@ -20,10 +20,16 @@
 //! commands keep refusing a live environment, now with the permanent
 //! `AIN231`, before any credential is read.
 //!
+//! Driven Terraform roots (IF16) are planned and applied with the rest of
+//! the environment, by OpenTofu under their own backend (`infra_driven`):
+//! against the sandbox's emulators in an emulated environment, against the
+//! roots' own backends in a live one.
+//!
 //! Conventions: `--json` prints exactly one JSON object on stdout; progress
 //! and human text go to stderr/stdout as in the other `infra` commands.
 //! Exit codes: 0 ok, 1 failure, 2 drift found, 3 interrupted apply (rows
 //! left in an intermediate status), 4 approval required or refused.
+use super::infra_driven::{self, DrivenFlags};
 use super::infra_functions;
 use super::infra_link::{self, InfraProject};
 use super::infra_local;
@@ -262,10 +268,10 @@ impl AllowFlags {
 
 /// One engine command.
 pub enum EngineCommand<'a> {
-    Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool },
-    Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags, wait: bool },
+    Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool, driven: &'a DrivenFlags },
+    Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags, wait: bool, driven: &'a DrivenFlags },
     Drift { env: Option<&'a str> },
-    Destroy { env: Option<&'a str>, allow: AllowFlags },
+    Destroy { env: Option<&'a str>, allow: AllowFlags, driven: &'a DrivenFlags },
     Outputs { env: Option<&'a str> },
     Status { env: Option<&'a str> },
     /// `axiom infra dns` (manual DNS mode records, IF9 DC9-14).
@@ -296,17 +302,17 @@ pub async fn run(start: &Path, command: EngineCommand<'_>, as_json: bool) -> Res
 pub(super) async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
     let project = Project::load(start)?;
     match command {
-        EngineCommand::Plan { env, out, refresh } => {
+        EngineCommand::Plan { env, out, refresh, driven } => {
             let env = project.environment(env)?;
-            cmd_plan(&project, &env, out, refresh).await
+            cmd_plan(&project, &env, out, refresh, driven).await
         }
-        EngineCommand::Apply { env, plan, allow, wait } => {
+        EngineCommand::Apply { env, plan, allow, wait, driven } => {
             let env = project.environment(env)?;
-            cmd_apply_with(&project, &env, plan, &allow, false, wait).await
+            cmd_apply_with(&project, &env, plan, &allow, false, wait, driven).await
         }
-        EngineCommand::Destroy { env, allow } => {
+        EngineCommand::Destroy { env, allow, driven } => {
             let env = project.environment(env)?;
-            cmd_apply(&project, &env, None, &allow, true).await
+            cmd_apply_driven(&project, &env, None, &allow, true, driven).await
         }
         EngineCommand::Drift { env } => {
             let env = project.environment(env)?;
@@ -353,6 +359,22 @@ impl Project {
 
     pub(super) fn root(&self) -> &Path {
         &self.infra.root
+    }
+
+    /// Driven roots' inputs (workspace, var files, TD-14 overrides).
+    pub(super) fn driven_inputs(&self) -> &infra_driven::DrivenInputs {
+        &self.infra.driven
+    }
+
+    /// Whether `env` is a live environment this build can plan and apply:
+    /// its plan holds only driven Terraform roots and read-only
+    /// Terraform-origin rows (IF16), with no workload.
+    pub(super) fn live_driven_only(&self, env: &str) -> bool {
+        let plan = self.plan();
+        plan.environment(env).is_some_and(|e| e.mode == PlanMode::Live)
+            && plan.workloads.is_empty()
+            && plan.resources.iter().all(|r| matches!(r.origin, infra_model::plan::Origin::Terraform { .. }))
+            && (infra_driven::has_driven(plan) || !plan.resources.is_empty())
     }
 
     /// The environment named, else the single emulated one.
@@ -1007,7 +1029,56 @@ pub(super) async fn engine_target(p: &Project, env: &str) -> std::result::Result
         let (target, run) = target(p, env).await?;
         return Ok(Bound { target, run, store: Store::Local(p.store()?), live: None });
     }
+    // IF16 (development builds only): a live environment of driven roots and
+    // read-only Terraform-origin rows against a loopback emulator, with no
+    // credential read (the CLI tests of live driven roots and adoption).
+    if test_live_endpoint().is_some() && p.live_driven_only(env) {
+        return Ok(Bound { target: test_live_driven_target(p, env)?, run: None, store: Store::Local(p.store()?), live: None });
+    }
     live_target(p, env, penv).await
+}
+/// The target of a live environment that holds only driven roots and
+/// read-only Terraform-origin rows (IF16), in a development build pointed at
+/// a loopback emulator by `AXIOM_INFRA_TEST_LIVE_AWS_ENDPOINT` (fixed
+/// throwaway keys, no credential read), which the CLI tests use. Otherwise a
+/// live environment is bound by [`live_target`] (IF8).
+fn test_live_driven_target(p: &Project, env: &str) -> std::result::Result<Target, Fail> {
+    let plan = p.plan();
+    let penv = plan.environment(env).ok_or_else(|| Fail::new("AIN310", format!("environment `{env}` is not declared")))?;
+    let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
+    for prov in &plan.providers {
+        if !plan.resources.iter().any(|r| r.provider == prov.id) {
+            continue;
+        }
+        let endpoint = test_live_endpoint();
+        match (prov.kind, endpoint) {
+            (ProviderKind::Aws, Some(url)) => {
+                let identity = aws_identity(&AccessKey { access_key_id: "test".into(), secret_access_key: "test".into() })?;
+                let driver = Arc::new(infra_aws::AwsDriver::new(identity, infra_aws::AwsDriverConfig::default()));
+                let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(url), "us-east-1", "000000000000")?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            _ => {
+                return Err(Fail::new(
+                    "AIN112",
+                    format!("`{env}` is a live environment that reads resources through provider `{}`; reading live clouds is available in a later release", prov.id),
+                ));
+            }
+        }
+    }
+    Ok(t)
+}
+
+/// Development builds only: a loopback AWS emulator standing in for a live
+/// account (CLI tests of live driven roots and adoption; never a credential).
+#[cfg(debug_assertions)]
+fn test_live_endpoint() -> Option<String> {
+    std::env::var("AXIOM_INFRA_TEST_LIVE_AWS_ENDPOINT").ok().filter(|u| infra_driven::is_loopback_url(u))
+}
+
+#[cfg(not(debug_assertions))]
+fn test_live_endpoint() -> Option<String> {
+    None
 }
 
 /// A provider setting of `penv` as a string (parameters resolved).
@@ -1415,6 +1486,7 @@ pub(super) fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
         "authority": authority,
         "approval": c.approval.required.as_str(),
         "notes": notes,
+        "terraformRoots": infra_driven::roots_json(&c.terraform_roots),
     });
     // IF9 DC9-7: the change set's reachability section, in its own shape
     // (part 40 §2.6). Omitted when the change set has none.
@@ -1426,7 +1498,7 @@ pub(super) fn change_json(c: &ChangeSet, sha: &str, notes: &[String]) -> Value {
 
 pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
     let mut s = format!("Change set for `{}` ({}):\n", c.environment, &sha[..12]);
-    if c.actions.is_empty() {
+    if c.actions.is_empty() && c.terraform_roots.is_empty() {
         s.push_str("  no resources\n");
     }
     for a in &c.actions {
@@ -1443,6 +1515,7 @@ pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
         s.push_str(&line);
         s.push('\n');
     }
+    s.push_str(&infra_driven::roots_human(&c.terraform_roots));
     if !c.authority.is_empty() {
         s.push_str("Authority:\n");
         for a in &c.authority {
@@ -1463,11 +1536,12 @@ pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
 pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
     let store = p.store()?;
     let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
-    compute_with(p, env, target, &store, imports, destroy, refresh, inputs).await
+    compute_with(p, env, target, &store, imports, destroy, refresh, inputs, None).await
 }
 
 /// [`compute`] against any store, with the link inputs already computed
-/// (refusals first, C12-4); function rows are packaged here.
+/// (refusals first, C12-4); function rows are packaged here; `driven` is
+/// the OpenTofu runner for driven roots (IF16).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compute_with(
     p: &Project,
@@ -1478,6 +1552,7 @@ pub(super) async fn compute_with(
     destroy: bool,
     refresh: bool,
     mut inputs: LinkInputs,
+    driven: Option<&infra_terraform::TofuRunner>,
 ) -> std::result::Result<Planned, Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
@@ -1494,6 +1569,7 @@ pub(super) async fn compute_with(
         req.derived = inputs.derived.clone();
     }
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
+    req.driven = driven.map(|r| r as &dyn infra_engine::DrivenRoots);
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
 
@@ -1505,14 +1581,19 @@ pub(super) fn live_json(bound: &Bound) -> Value {
     }
 }
 
-async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> Res {
+async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, flags: &DrivenFlags) -> Res {
     // The link step first: a plan a function host cannot serve (or any
     // other link refusal) fails before a sandbox or driver is reached.
     let inputs = p.link_inputs(env).await?;
     let bound = engine_target(p, env).await?;
     let imports = p.imports(env)?;
     check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
-    let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, inputs).await?;
+    let tofu = driven_runner(p, env, bound.run.as_ref(), flags)?;
+    let planned = compute_with(p, env, &bound.target, bound.store.as_dyn(), &imports, false, refresh, inputs, tofu.as_ref()).await;
+    let planned = match planned {
+        Ok(x) => x,
+        Err(f) => return Err(with_driven_log(f, tofu.as_ref())),
+    };
     let sha = planned.change_sha256.to_hex();
     let builds = image_warnings(p, env, &planned.change_set)?;
     let mut notes = planned.notes.clone();
@@ -1532,16 +1613,61 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
         j["out"] = json!(path);
         human.push_str(&format!("Wrote {}\n", path.display()));
     }
+    if let Some(r) = &tofu {
+        for line in r.log() {
+            human.push_str(&format!("note: {line}\n"));
+        }
+        j["drivenLog"] = json!(r.log());
+    }
     Ok(Done::ok(j, human))
 }
 
+/// The OpenTofu runner for `env`'s driven roots, if the plan has any: the
+/// sandbox's emulators in an emulated environment, the roots' own backends
+/// in a live one.
+fn driven_runner(p: &Project, env: &str, _run: Option<&Running>, flags: &DrivenFlags) -> std::result::Result<Option<infra_terraform::TofuRunner>, Fail> {
+    if !infra_driven::has_driven(p.plan()) {
+        return Ok(None);
+    }
+    let mode = p.plan().environment(env).map(|e| e.mode).unwrap_or(PlanMode::Emulated);
+    let emulators = if mode == PlanMode::Emulated { Some(infra_driven::emulators(p, env)?) } else { None };
+    infra_driven::runner(p, env, mode, flags, emulators)
+}
+
+/// A failure with the runner's notes (accepted foreign applies, allowed
+/// provisioners) attached.
+fn with_driven_log(f: Fail, runner: Option<&infra_terraform::TofuRunner>) -> Fail {
+    match runner {
+        Some(r) if !r.log().is_empty() => {
+            let mut data = if f.data.is_object() { f.data.clone() } else { json!({}) };
+            data["drivenLog"] = json!(r.log());
+            f.data(data)
+        }
+        _ => f,
+    }
+}
+
+/// `apply`/`destroy` with driven roots: as [`cmd_apply`], with the runner.
+pub(super) async fn cmd_apply_driven(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool, driven: &DrivenFlags) -> Res {
+    cmd_apply_with(p, env, change_file, flags, destroy, false, driven).await
+}
+
 pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
-    cmd_apply_with(p, env, change_file, flags, destroy, false).await
+    cmd_apply_with(p, env, change_file, flags, destroy, false, &DrivenFlags::default()).await
 }
 
 /// `apply` with `--wait` (IF9 DC9-13): rows left waiting are polled in this
-/// run until they finish or the provider's ceiling passes.
-pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool, wait: bool) -> Res {
+/// run until they finish or the provider's ceiling passes; `driven_flags`
+/// configure the OpenTofu runner of driven roots (IF16).
+pub(super) async fn cmd_apply_with(
+    p: &Project,
+    env: &str,
+    change_file: Option<&Path>,
+    flags: &AllowFlags,
+    destroy: bool,
+    wait: bool,
+    driven_flags: &DrivenFlags,
+) -> Res {
     let class = EnvironmentClass::of(p.declared(env)?, None);
     // DC8-14: a protected environment applies only a saved change set, whose
     // bytes are what was approved. Refused before any credential is read.
@@ -1560,6 +1686,8 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     let mut inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
     let bound = engine_target(p, env).await?;
     let (target, run, store, live) = (&bound.target, &bound.run, &bound.store, &bound.live);
+    let tofu = driven_runner(p, env, run.as_ref(), driven_flags)?;
+    let tofu = tofu.as_ref();
     inputs.package(p, target)?;
     // Part 70 §3.3: an apply holds the sandbox lock, so `up`, `reset`,
     // `down` and `destroy` wait for it (and it waits for them).
@@ -1582,7 +1710,7 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
         None => {
             check_gcp_role_budget(p, env, &bound, inputs.authority.as_deref()).await?;
             let linked = LinkInputs { authority: inputs.authority.clone(), derived: inputs.derived.clone(), ..Default::default() };
-            let planned = compute_with(p, env, target, store.as_dyn(), &imports, destroy, false, linked).await?;
+            let planned = compute_with(p, env, target, store.as_dyn(), &imports, destroy, false, linked, tofu).await.map_err(|f| with_driven_log(f, tofu))?;
             (planned.change_set, planned.notes)
         }
     };
@@ -1656,6 +1784,7 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     req.derived = if destroy { None } else { inputs.derived.clone() };
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
     req.wait = wait.then(WaitPolicy::default);
+    req.driven = tofu.map(|r| r as &dyn infra_engine::DrivenRoots);
     if live.is_some() {
         base["live"] = live_json(&bound);
     }
@@ -1665,40 +1794,41 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
             if let Some(r) = run {
                 let _ = r.sup.set_status(SandboxStatus::Ready, None);
             }
-            let fail = Fail::from(e);
+            let fail = with_driven_log(Fail::from(e), tofu);
             if live.is_none() {
                 apply_event(p, env, &change, &sha, Some(&fail));
             }
-            return Err(fail.data(base));
+            let mut data = base;
+            if let Some(log) = fail.data.get("drivenLog") {
+                data["drivenLog"] = log.clone();
+            }
+            return Err(fail.data(data));
         }
     };
     let results: Vec<Value> = summary
         .results
         .iter()
         .map(|r| {
-            let (outcome, detail) = match &r.outcome {
-                Outcome::Noop => ("noop", Value::Null),
-                Outcome::Applied => ("applied", Value::Null),
-                Outcome::Retained => ("retained", Value::Null),
-                Outcome::Scheduled { until } => ("scheduled", json!({"until": until})),
-                Outcome::Failed { error } => ("failed", json!({"code": error.code, "message": error.message})),
-                Outcome::Skipped { blocked_by } => ("skipped", json!({"blockedBy": blocked_by})),
-                Outcome::NeedsReplan { reason } => ("needsReplan", json!({"reason": reason})),
-                Outcome::Waiting { reason: WaitReason::AwaitingValidation { records } } => {
-                    ("waiting", json!({"awaitingValidation": true, "records": record_lines(records)}))
-                }
-                Outcome::Waiting { reason: WaitReason::InProgress { operation, message } } => {
-                    ("waiting", json!({"operation": operation, "message": message}))
-                }
-                Outcome::Blocked { blocked_by } => ("blocked", json!({"blockedBy": blocked_by})),
-            };
+            let (outcome, detail) = outcome_json(&r.outcome);
             json!({"resource": r.resource, "action": r.action.as_str(), "outcome": outcome, "detail": detail})
         })
         .collect();
     let retained: Vec<String> = summary.results.iter().filter(|r| r.outcome == Outcome::Retained).map(|r| r.resource.clone()).collect();
     let scheduled: Vec<String> =
         summary.results.iter().filter(|r| matches!(r.outcome, Outcome::Scheduled { .. })).map(|r| r.resource.clone()).collect();
+    let root_results: Vec<Value> = summary
+        .terraform_roots
+        .iter()
+        .map(|r| {
+            let (outcome, detail) = outcome_json(&r.outcome);
+            json!({"root": r.root, "outcome": outcome, "detail": detail})
+        })
+        .collect();
     base["results"] = json!(results);
+    base["terraformRootResults"] = json!(root_results);
+    if let Some(r) = tofu {
+        base["drivenLog"] = json!(r.log());
+    }
     base["complete"] = json!(summary.complete);
     base["serial"] = json!(summary.serial.0.to_string());
     base["retained"] = json!(retained);
@@ -1712,6 +1842,11 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     human.push_str(&reach_human(&change, &[]));
     for w in &builds {
         human.push_str(&format!("Warning: {w}\n"));
+    }
+    for r in &summary.terraform_roots {
+        let (outcome, detail) = outcome_json(&r.outcome);
+        let detail = if detail.is_null() { String::new() } else { format!(" ({})", detail) };
+        human.push_str(&format!("  → terraform root {} {outcome}{detail}\n", r.root));
     }
     for r in &summary.results {
         let outcome = match &r.outcome {
@@ -1792,10 +1927,21 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
             return Err(f.data(base));
         }
     }
+    let driven_fidelity = tofu.map(|r| r.driven_fidelity()).unwrap_or_default();
     // IF12 C12-9: a GCP-only emulated environment has no supervised engine,
     // but its substituted function workloads still get a fidelity report.
     if run.is_none() && live.is_none() && !infra_functions::substituted(target, p.plan()).is_empty() {
-        match fidelity_report(p, env, target, None).await {
+        match fidelity_report(p, env, target, None, driven_fidelity.clone()).await {
+            Ok((j, h)) => {
+                base["fidelity"] = j;
+                human.push_str(&h);
+            }
+            Err(f) => base["fidelityError"] = json!(f.message),
+        }
+    } else if run.is_none() && !driven_fidelity.is_empty() {
+        // IF16: an emulated environment with driven roots and no AWS sandbox
+        // (a GCP emulator): the report has the driven entries only.
+        match driven_only_fidelity(p, env, driven_fidelity.clone()) {
             Ok((j, h)) => {
                 base["fidelity"] = j;
                 human.push_str(&h);
@@ -1805,7 +1951,7 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     }
     if let Some(r) = run {
         let _ = r.sup.set_status(SandboxStatus::Applied, Some(&change.plan_sha256.to_hex()));
-        match fidelity_report(p, env, target, Some(r)).await {
+        match fidelity_report(p, env, target, Some(r), driven_fidelity).await {
             Ok((j, h)) => {
                 base["fidelity"] = j;
                 human.push_str(&h);
@@ -2091,7 +2237,13 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::result::Result<()
 }
 
 /// Probe every ready row and write the fidelity report beside the sandbox.
-pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run: Option<&Running>) -> std::result::Result<(Value, String), Fail> {
+pub(super) async fn fidelity_report(
+    p: &Project,
+    env: &str,
+    target: &Target,
+    run: Option<&Running>,
+    driven: Vec<infra_model::fidelity::TerraformDrivenFidelity>,
+) -> std::result::Result<(Value, String), Fail> {
     let plan_doc = p.plan();
     let cx = EnvContext::new(plan_doc, env, None)?;
     let store = p.store()?;
@@ -2147,12 +2299,16 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
         resources,
         terraform: p.infra.terraform_fidelity.clone(),
     };
-    let report = fidelity::build(&input)?;
-    let bytes = fidelity::canonical_bytes(&report)?;
+    let mut report = fidelity::build(&input)?;
     let path = match run {
         Some(run) => run.sup.paths.fidelity(),
         None => p.supervisor(env).paths.fidelity(),
     };
+    // IF16: without new driven entries (a probe-only report from `sandbox
+    // up`), keep the ones the last apply recorded.
+    let driven = if driven.is_empty() { previous_driven(&path) } else { driven };
+    fidelity::add_terraform_driven(&mut report, driven)?;
+    let bytes = fidelity::canonical_bytes(&report)?;
     write_private(&path, &bytes)?;
     let human = fidelity::render_human(&report, &|_| "AWS emulator");
     let j = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
@@ -2163,6 +2319,59 @@ pub(super) async fn fidelity_report(p: &Project, env: &str, target: &Target, run
         .filter_map(|(r, _, e)| e.map(|e| (r, json!(e))))
         .collect();
     Ok((json!({"path": path, "healthy": report.healthy(), "report": j, "emulatorClasses": emulator}), format!("{human}\n")))
+}
+
+/// The `terraformDriven` entries of the fidelity report at `path`, if any.
+fn previous_driven(path: &Path) -> Vec<infra_model::fidelity::TerraformDrivenFidelity> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("terraformDriven").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+/// The fidelity report of an emulated environment whose only sandbox use is
+/// driven roots against the GCP emulator: no engine record, the
+/// `terraformDriven` entries.
+fn driven_only_fidelity(p: &Project, env: &str, driven: Vec<infra_model::fidelity::TerraformDrivenFidelity>) -> std::result::Result<(Value, String), Fail> {
+    let input = ReportInput {
+        environment: env.into(),
+        mode: SandboxMode::Local,
+        plan_sha256: Document::sha256(p.plan())?.to_hex(),
+        generated_at: infra_sandbox::util::now_rfc3339(),
+        permissions: Permissions::NotEnforced,
+        docker: false,
+        engines: vec![],
+        resources: vec![],
+        terraform: p.infra.terraform_fidelity.clone(),
+    };
+    let mut report = fidelity::build(&input)?;
+    fidelity::add_terraform_driven(&mut report, driven)?;
+    let bytes = fidelity::canonical_bytes(&report)?;
+    let path = p.supervisor(env).paths.fidelity();
+    write_private(&path, &bytes)?;
+    let human = fidelity::render_human(&report, &|_| "GCP emulator");
+    let j = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    Ok((json!({"path": path, "healthy": report.healthy(), "report": j}), format!("{human}\n")))
+}
+
+/// `(outcome word, detail)` of one apply outcome.
+fn outcome_json(o: &Outcome) -> (&'static str, Value) {
+    match o {
+        Outcome::Noop => ("noop", Value::Null),
+        Outcome::Applied => ("applied", Value::Null),
+        Outcome::Retained => ("retained", Value::Null),
+        Outcome::Scheduled { until } => ("scheduled", json!({"until": until})),
+        Outcome::Failed { error } => ("failed", json!({"code": error.code, "message": error.message})),
+        Outcome::Skipped { blocked_by } => ("skipped", json!({"blockedBy": blocked_by})),
+        Outcome::NeedsReplan { reason } => ("needsReplan", json!({"reason": reason})),
+        Outcome::Waiting { reason: WaitReason::AwaitingValidation { records } } => {
+            ("waiting", json!({"awaitingValidation": true, "records": record_lines(records)}))
+        }
+        Outcome::Waiting { reason: WaitReason::InProgress { operation, message } } => ("waiting", json!({"operation": operation, "message": message})),
+        Outcome::Blocked { blocked_by } => ("blocked", json!({"blockedBy": blocked_by})),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2895,8 +3104,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
         for command in [
-            EngineCommand::Plan { env: Some("production"), out: None, refresh: false },
-            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default(), wait: false },
+            EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() },
+            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default(), wait: false, driven: &DrivenFlags::default() },
             EngineCommand::Drift { env: Some("production") },
         ] {
             let name = command.name();
@@ -2913,8 +3122,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), &SOURCE.replace("environment production(mode: EnvironmentMode.live)", "environment production(mode: EnvironmentMode.live, protected: true)"));
         for command in [
-            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags { allow_destroy: true, ..Default::default() } },
-            EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
+            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags { allow_destroy: true, ..Default::default() }, wait: false, driven: &DrivenFlags::default() },
+            EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default(), driven: &DrivenFlags::default() },
         ] {
             let name = command.name();
             let fail = dispatch(dir.path(), command).await.err().unwrap_or_else(|| panic!("{name} must fail"));
@@ -2986,12 +3195,12 @@ mod tests {
         live_project(dir.path(), LIVE_EMPTY);
         for var in ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AXIOM_INFRA_GCP_ENDPOINT"] {
             test_live(LiveEnv::from_pairs([(var, "http://127.0.0.1:4566")]), GuardEndpoints::public(), None);
-            let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("refused");
+            let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("refused");
             assert_eq!(fail.code, creds::ENDPOINT_OVERRIDE, "{var}: {}", fail.message);
         }
         // No credential at all is a credential error once no override is set.
         test_live(LiveEnv::from_pairs([("HOME", "/nonexistent"), ("AWS_CONFIG_FILE", "/nonexistent"), ("AWS_EC2_METADATA_DISABLED", "true")]), GuardEndpoints::public(), None);
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("refused");
         assert_eq!(fail.code, creds::CREDENTIALS, "{}", fail.message);
     }
 
@@ -3008,7 +3217,7 @@ mod tests {
             route("versioning", None, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
         ]);
         test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("mismatch");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("mismatch");
         assert_eq!(fail.code, creds::ACCOUNT_MISMATCH, "{}", fail.message);
         assert!(fail.message.contains("210987654321") && fail.message.contains(ACCOUNT), "{}", fail.message);
         let seen = server.seen();
@@ -3028,7 +3237,7 @@ mod tests {
             route("versioning", None, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
         ]);
         test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         assert_eq!(done.json["actions"].as_array().map(Vec::len), Some(1), "{}", done.json);
         assert_eq!(done.json["actions"][0]["action"], "create", "{}", done.json);
         assert_eq!(done.json["live"]["credentials"]["cloud"], "environment", "{}", done.json);
@@ -3041,7 +3250,7 @@ mod tests {
         assert!(!dir.path().join(".axiom/infrastructure/state").exists());
         // A saved change set records the bucket store kind.
         let out = dir.path().join("change.json");
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: Some(&out), refresh: false }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: Some(&out), refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         let change = ChangeSet::from_canonical_bytes(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(change.state.store, infra_model::change::StateStore::Bucket, "{}", done.json);
         assert_eq!(change.mode, PlanMode::Live);
@@ -3063,7 +3272,7 @@ mod tests {
     async fn plan_without_a_sandbox_names_the_sandbox() {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), SOURCE);
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false }).await.err().expect("no sandbox");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("no sandbox");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_NOT_READY", "{}", fail.message);
     }
 
@@ -3091,7 +3300,7 @@ mod tests {
         for source in [AWS_DB, LOCAL_DB] {
             let dir = tempfile::tempdir().unwrap();
             db_project(dir.path(), source);
-            let done = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false })
+            let done = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, driven: &DrivenFlags::default() })
                 .await
                 .unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
             let actions = done.json["actions"].as_array().unwrap();
@@ -3141,7 +3350,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             db_project(&root, source);
-            let done = dispatch(&root, EngineCommand::Apply { env: Some(env), plan: None, allow: AllowFlags::default(), wait: false }).await.unwrap_or_else(fail);
+            let done = dispatch(&root, EngineCommand::Apply { env: Some(env), plan: None, allow: AllowFlags::default(), wait: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail);
             assert_eq!(done.json["complete"], true, "{}", done.json);
             assert_eq!(done.json["probes"][0]["probe"], "passed", "{}", done.json);
             assert_eq!(servers_under(&root).len(), 1, "one postmaster: {:?}", servers_under(&root));
@@ -3149,9 +3358,9 @@ mod tests {
             assert!(outputs.contains("databaseName") && outputs.contains("127.0.0.1"), "{outputs}");
             let drift = dispatch(&root, EngineCommand::Drift { env: Some(env) }).await.unwrap_or_else(fail);
             assert_eq!(drift.exit, exit::OK, "{}", drift.json);
-            let again = dispatch(&root, EngineCommand::Plan { env: Some(env), out: None, refresh: false }).await.unwrap_or_else(fail);
+            let again = dispatch(&root, EngineCommand::Plan { env: Some(env), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail);
             assert_eq!(again.json["actions"].as_array().map(|a| a.iter().filter(|x| x["action"] != "noop").count()), Some(0), "{}", again.json);
-            let gone = dispatch(&root, EngineCommand::Destroy { env: Some(env), allow: AllowFlags::default() }).await.unwrap_or_else(fail);
+            let gone = dispatch(&root, EngineCommand::Destroy { env: Some(env), allow: AllowFlags::default(), driven: &DrivenFlags::default() }).await.unwrap_or_else(fail);
             assert_eq!(gone.json["complete"], true, "{}", gone.json);
             assert!(servers_under(&root).is_empty(), "no postmaster after destroy: {:?}", servers_under(&root));
             let kept = root.join(".axiom/infrastructure/local-engine/sqlDatabase");

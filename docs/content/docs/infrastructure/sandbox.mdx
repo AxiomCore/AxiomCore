@@ -427,6 +427,48 @@ Before any request, the CLI refuses:
 - a resource with no hosted engine, such as a `sqlDatabase`, with
   `AXINFRA_SANDBOX_CLASS`. Use `axiom infra sandbox up` locally instead.
 
+### Hosted sandboxes from GitHub Actions
+
+In a GitHub Actions job, the `--cloud` commands sign in with the job's
+identity, not with `axiom login`. The CLI fetches the job's OIDC token and
+exchanges it with Axiom Cloud for a short-lived CI token. The token is limited
+to one project and one environment. No Axiom secret is stored in the
+repository, and `GITHUB_TOKEN` is never used.
+
+You need:
+
+- a CI trust policy for the repository and the environment, with the role
+  `deployer` (a `planner` token is read-only);
+- `permissions: id-token: write` on the job;
+- `AXIOM_CLOUD_PROJECT`, set to the project slug. CI never reads the folder
+  link, because that link is stored with your login;
+- `AXIOM_CLOUD_OIDC_AUDIENCE`, set to the policy's audience. You can leave it
+  out when `AXIOM_CLOUD_PROJECT` is the project id and the policy keeps the
+  default audience.
+
+```yaml title=".github/workflows/sandbox.yml"
+permissions:
+  contents: read
+  id-token: write
+env:
+  AXIOM_CLOUD_PROJECT: my-project
+  AXIOM_CLOUD_OIDC_AUDIENCE: https://api.axiomcore.dev/ci/<project id>
+steps:
+  - uses: actions/checkout@v4
+  - run: axiom infra sandbox up --cloud --env sandbox --json
+```
+
+The CLI refuses these runs before it sends any request:
+
+- a pull request from a fork, and any `pull_request_target` run, with
+  `AXINFRA_CI_EVENT_REFUSED`. Code from a fork never gets the project's
+  identity;
+- a job without `id-token: write`, with `AXINFRA_CREDENTIALS`.
+
+If Axiom Cloud refuses the exchange, the command fails with
+`AXINFRA_API_CI_DENIED`. The usual cause is a trust policy that doesn't match
+the repository, the event or the audience.
+
 ### Hosted egress approvals
 
 In a live environment, a hosted backend reaches only the exact AWS and Google

@@ -395,14 +395,15 @@ is any argument other than `payload:` or `item:` on a `from:` resource.
 ### Native resources
 
 These come from `axiom infra check` and `axiom infra build` for `native`
-declarations on a `stripe`, `github`, `neon` or `vercel` provider, and for
-those providers' `credential` setting. They are Experimental and verified on
-emulators and fake vendor services only.
+declarations and for the `credential` setting of a `stripe`, `github`,
+`neon` or `vercel` provider. They are Experimental and verified on emulators
+and fake vendor services only. See
+[SaaS vendors and native resources](/infrastructure/saas-and-native).
 
 | Code | Message | Severity | What to do |
 | --- | --- | --- | --- |
-| `AIN246` | Unknown native type `"{type}"`; did you mean `"{suggestion}"`? (or: the native types are `{list}`) | error | Use one of the listed types. An AWS Cloud Control type (`AWS::Service::Type`) is `AIN112`. |
-| `AIN247` | `{type}` has no property `{name}`; did you mean `{suggestion}`? (or: its properties are `{list}`) | error | Use a property of the type. |
+| `AIN246` | Unknown native type `"{type}"`; did you mean `"{suggestion}"`? (or: the native types are `{list}`) | error | Use one of the listed types, or an AWS Cloud Control type (`AWS::Service::Type`) on an `aws` provider. |
+| `AIN247` | `{type}` has no property `{name}`; did you mean `{suggestion}`? (or: its properties are `{list}`). Or, on an AWS native type: `{name}` is not an AWS native property name: write the CloudFormation property in lowerCamel (`{camel}`); nested map keys are passed verbatim | error | Use a property of the type, or the lowerCamel form of the CloudFormation property. |
 | `AIN248` | `liveOnly` applies only to a native of a SaaS provider (stripe, github, neon, vercel), not `{kind}` | error | Remove `liveOnly`. |
 | `AIN249` | `{from}` is realised in emulated environment `{env}`, but `{to}` is `liveOnly` and omitted there; mark `{from}` `liveOnly: true` too, or refer to it only from an output | error | Mark the referring resource `liveOnly: true`, or read the value through an output. |
 | `AIN252` | `credential` of a `{kind}` provider must name a secret declared with purpose SecretPurpose.`{purpose}`, as in Secrets.`<name>`; found `{found}` | error | Point `credential` at a secret with that purpose. |
@@ -587,7 +588,6 @@ stable.
 | `AIN458` | Input JSON exceeds `{limit}` | error | Capture a smaller plan or state, for example per root. |
 | `AIN459` | State lineage changed since the previous capture (`{old}` → `{new}`) | warning | Check that the backend points at the state you expect. |
 | `AIN491` | Axiom never downloads `terraform`; use the managed OpenTofu or `--tool <path>` | error | Use the managed OpenTofu, or pass `--tool <path>` to an installed binary. |
-| `AIN484` | `{address}` has a `{provisioner}` provisioner; refused in driven mode without `--allow-provisioners` | error | Remove the provisioner, or pass `--allow-provisioners`. In a protected environment the flag is ignored, so remove it there. |
 
 #### Mapping and promotion
 
@@ -615,6 +615,33 @@ stable.
 | `AIN480` | `{address}` is owned by Terraform; Axiom does not write to it in `reference` mode | error | Change the resource in Terraform. |
 | `AIN496` | `{ref}` needs a value only known at tier `{tier}` (identity not in evidence) | error | Capture evidence for a tier that knows the value. |
 | `AIN497` | `terraform(...)` appears twice for root `{root}`, or appears inside an environment | error | Keep one top-level `terraform(...)` per root. |
+
+#### Driven roots, adoption and export
+
+`axiom infra check`, `plan`, `apply`, `destroy`, `adopt --from-terraform` and
+`export --format tf-json` print these codes. See
+[Adopt and convert Terraform](/infrastructure/terraform-adoption). In a
+driven root, a missing `.terraform.lock.hcl` (`AIN409`) is an error, and so
+is a lock file written by Terraform, which pins providers OpenTofu cannot
+install.
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN482` | Terraform root `{root}` was applied by another tool since Axiom's last apply (`{recorded}` → `{current}`); refused until `--accept-foreign-apply` | error | Check what the other applier changed, then run `plan` or `apply` again with `--accept-foreign-apply`, which records the new serial. |
+| `AIN483` | Terraform root `{root}` needs Terraform/OpenTofu `{constraint}`; the tool is `{version}`; Axiom refuses to upgrade | error | Relax the root's `required_version`, or pass `--tool <path>` to a binary that satisfies it. |
+| `AIN484` | `{address}` has a `{kind}` provisioner; driven mode refuses it without `--allow-provisioners` (and always in a protected environment) | warning from `check`, error from `plan`, `apply` and `destroy` | Remove the provisioner, or pass `--allow-provisioners` in an environment that is not protected. |
+| `AIN485` | Adoption plan for `{address}` is not zero-change: `{n}` differences (`{property}: cloud {value} ≠ declared {value}`); nothing was changed | error | Make the declaration match the cloud, or have the team converge the resource with Terraform, then run `adopt --from-terraform` again. Axiom never changes the resource to reach zero. |
+| `AIN486` | `{address}` has no mapping (no Terraform-promoted resource of the plan has this address); it stays in Terraform. Or: the project promotes no resource from Terraform root `{root}` | error | Promote the resource with `from: Terraform.<type>.<name>` first, or leave it with Terraform. |
+| `AIN487` | `{address}` is still in Terraform state (`{why}`); Axiom cannot take write ownership. Or: `{address}` is in Terraform state again | error | Have the team apply the review file's `removed` block and delete the `resource` block, then run `adopt --from-terraform` again. If Terraform holds it again, finish with `--release`. |
+| `AIN489` | `{file}` was emitted by `axiom infra export` and has been edited since. Or: `{file}` is recorded in the emit lock but is missing. Or: the emit lock cannot be read | error | Edit the Acore source and run `axiom infra export --format tf-json` again. |
+| `AIN490` | `{resource}` is a `{kind}`, which has no Terraform form in `export --format tf-json`. Also: a resource with provider `options:`, a reference to a resource with no Terraform form, a GCP scheduler, or an unknown environment | error | Export an environment whose resources all have a Terraform form, or remove the resource or its `options:` for that environment. Nothing was written. |
+| `AIN493` | Backend `{type}` of Terraform root `{root}` cannot lock state; driven mode refused for live environments (use `s3` with `use_lockfile`, `gcs`, `pg`, `azurerm`, `consul`, `kubernetes` or `http` with `lock_address`) | error | Move the root's state to a backend that can lock. |
+| `AIN495` | Removed block for `{address}` would destroy it (plan action `{actions}`); it must say `lifecycle { destroy = false }`. Or: `{address}` left Terraform state and `{name}` is gone from the cloud: it was destroyed, not forgotten | error | Fix the `removed` block before the team applies. If the resource was destroyed, roll the adoption back. |
+
+`AIN481`, `AIN488`, `AIN492`, `AIN494` and `AIN498` are reserved and not
+reported. `AIN499` stands for a Terraform reader finding whose code this
+compiler does not list. It should never appear; if it does, report it with
+the message.
 
 ### Identity, sites and host fit
 
@@ -689,9 +716,10 @@ stable.
 | `AXINFRA_ADOPT_MISMATCH` | `axiom infra adopt`: observed properties differ from the declaration: `{names}` | Change the declaration or the resource so that they match, then adopt again. |
 | `AXINFRA_ADOPT_UNOWNED` | The resource exists in the cloud and is not owned by this project and environment; the message names its owner, if another Axiom project | Remove or rename the existing resource, or give this resource another name. To take it over, use `axiom infra adopt` with `--allow-unowned`; see [Adopt an existing resource](/infrastructure/external-resources#adopt-an-existing-resource). |
 | `AXINFRA_ADOPT_WRITER_CONFLICT` | The change set would write a resource this project only reads: `external`, from an imported project, or a Terraform resource in reference mode | Change the resource in the project that owns it. |
-| `AXINFRA_ADOPT_RELEASE_PENDING` | `axiom infra adopt`: a rollback or release from the last adoption step waits until Terraform holds the resource again with a zero-change plan | Run the Terraform plan and apply for the root, then adopt again. |
-| `AXINFRA_ADOPT_DRIVEN_ROOT` | `axiom infra adopt --from-terraform` names a Terraform root with `ownership: driven`; Axiom already applies that root itself | Adopt from a root in reference mode, or change the root's ownership first. |
-| `AXINFRA_SINK_FAILED` | Sink `{id}`: the secret sink could not be opened or written, with the provider's message | Read the message, check the sink's credentials, then apply again. |
+| `AXINFRA_ADOPT_DRIVEN_ROOT` | `adopt --from-terraform` or `--release` names Terraform root `{root}`, which has `ownership: driven`: Axiom already applies it. Nothing was read or changed | Switch the root to `ownership: reference` first. `--rollback` is still allowed. See [Adopt and convert Terraform](/infrastructure/terraform-adoption#driven-roots-are-refused). |
+| `AXINFRA_ADOPT_RELEASE_PENDING` | `{address}` is not in Terraform state, or Terraform's plan for it is not zero-change; Axiom keeps its read-only row until Terraform holds it again. Nothing was changed or deleted | Have the team restore the `resource` block and apply the review file's `import` block, then run the command again. |
+| `AXINFRA_SECRET_VALUE_UNAVAILABLE` | `{property}` takes the value of `{secret}`, and the value cannot be read; nothing is sent rather than a placeholder | Bind the secret for the environment in `AxiomSecrets.toml` with an `environment` or `dotenv` source. See [Secret values](/infrastructure/saas-and-native#secret-values). |
+| `AXINFRA_SINK_FAILED` | Writing a version of sink secret `{secret}` failed, or the sink has no state row or cannot hold versions | Fix the sink secret, then apply again. A lost Stripe signing secret is recovered by replacing the endpoint. See [Credentials a vendor returns](/infrastructure/saas-and-native#credentials-a-vendor-returns). |
 
 ### Networks, domains and image builds
 

@@ -111,11 +111,12 @@ cannot bind D1 yet. See [Cloudflare](/infrastructure/cloudflare#limits).
 
 `terraform(ownership: TerraformOwnership.driven)` is no longer refused: a
 driven root is planned and applied with the project; see
-[Import Terraform](/infrastructure/terraform#how-it-fits). `native` resources
-of the `stripe`, `github`, `neon` and `vercel` provider kinds are accepted
-too, with the codes under
-[Native resources](/reference/error-codes#native-resources). Both are
-Experimental and verified on emulators and fake vendor services only.
+[Driven roots](/infrastructure/terraform-adoption#driven-roots). `native`
+resources of the `stripe`, `github`, `neon` and `vercel` provider kinds, and
+`native` and `external native` of an AWS Cloud Control type, are accepted
+too; see [SaaS vendors and native resources](/infrastructure/saas-and-native).
+Both are Experimental and verified on emulators and fake vendor services
+only.
 
 `domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any
 other unknown word is `AIN110` with the nearest known word.

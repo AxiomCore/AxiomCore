@@ -1,0 +1,389 @@
+---
+title: SaaS vendors and native resources
+description: Declare Stripe webhook endpoints, GitHub repository secrets and webhooks, Neon projects and Vercel projects as native resources, keep vendor credentials and secret values out of state, and use AWS Cloud Control types with native and external native.
+pageType: guide
+---
+
+`native` declares a resource that has no portable Acore kind. It covers two
+groups:
+
+- **SaaS vendors.** Nine curated types on the `stripe`, `github`, `neon` and
+  `vercel` provider kinds, each with a closed property schema and typed
+  attributes.
+- **AWS native types.** Any AWS Cloud Control type (`AWS::Service::Type`) on
+  an `aws` provider, passed through untyped. `external native` reads an
+  existing one.
+
+Vendor credentials and secret values are read at apply time from your
+secret source and never stored in the plan, the change set, state or logs.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators and vendor fakes only">
+Native resources are Experimental and are not in any released Axiom CLI yet.
+Types, properties and output can change between releases.
+The SaaS drivers are verified against local fakes of the vendor APIs only:
+no run has called Stripe, GitHub, Neon or Vercel, and the vendor field names
+are not checked against the live services. AWS native types are verified on
+emulators only: no run has used a real AWS account.
+</StatusNote>
+
+## Declare a vendor provider
+
+A SaaS provider is declared like any other, and each environment that
+realises its resources names a credential:
+
+```acore title="infra/main.acore"
+project(id: "shop.infra", version: "1.0.0")
+
+provider cloud(kind: ProviderKind.aws, default: true)
+provider pay(kind: ProviderKind.stripe)
+parameter account(type: String, default: "123456789012")
+
+environment production(mode: EnvironmentMode.live) {
+  provider cloud(account: Parameters.account, region: "eu-west-1")
+  provider pay(credential: Secrets.stripeKey)
+}
+environment sandbox(mode: EnvironmentMode.emulated) {
+  provider pay(credential: Secrets.stripeTestKey)
+}
+
+secret stripeKey(purpose: SecretPurpose.authenticateHttp)
+secret stripeTestKey(purpose: SecretPurpose.authenticateHttp)
+secret stripeWebhook(purpose: SecretPurpose.verifyToken)
+
+native hook(on: Providers.pay, type: "Stripe::WebhookEndpoint", properties: {
+  url: "https://api.example.com/webhooks/stripe",
+  enabledEvents: ["checkout.session.completed", "invoice.paid"],
+  signingSecretTo: Secrets.stripeWebhook,
+})
+
+output hookId(value: Natives.hook.id)
+```
+
+- `credential` must name a secret with purpose `authenticateHttp`
+  (`AIN252`). A live environment whose natives use the provider must set it
+  (`AIN221`).
+- `on:` must name a provider of the type's vendor (`AIN200`).
+- An unknown type is `AIN246`, and an unknown property is `AIN247`.
+- Attributes are read as `Natives.<name>.<attribute>`.
+
+### Where credential values come from
+
+The CLI reads the credential's value for the environment from the project's
+`AxiomSecrets.toml`, with an `environment` or `dotenv` source:
+
+```toml title="infra/AxiomSecrets.toml"
+format = "axiom-secret-bindings/v1"
+
+[environments.production.secrets.stripeKey]
+source = "environment"
+key = "STRIPE_API_KEY"
+
+[environments.sandbox.secrets.stripeTestKey]
+source = "dotenv"
+file = ".env.sandbox"
+key = "STRIPE_TEST_KEY"
+```
+
+Any other source fails with `AXINFRA_CREDENTIALS`, as do a missing binding, an
+unset variable and an empty value. The value is held in memory for the
+driver only. It never enters the plan, change set, state, fidelity report,
+outputs, logs or an error; errors name the provider and the secret, never
+the value.
+
+Declaring a credential grants nothing. A backend that imports the
+credential secret is an authority widening in the change set, approved like
+any other.
+
+## Vendor types
+
+| Type | Provider kind | Properties (required in bold) | Attributes |
+| --- | --- | --- | --- |
+| `Stripe::WebhookEndpoint` | `stripe` | **`url`**, **`enabledEvents`**, `description`, `apiVersion`, `signingSecretTo` | `id` |
+| `GitHub::RepositorySecret` | `github` | **`repository`**, **`name`**, **`value`** | `name`, `updatedAt` |
+| `GitHub::RepositoryWebhook` | `github` | **`repository`**, **`url`**, **`events`**, `active`, `contentType`, `secret` | `id` |
+| `Neon::Project` | `neon` | `name`, `pgVersion`, `regionId` | `id` |
+| `Neon::Branch` | `neon` | **`project`**, `name`, `parent` | `id`, `host` |
+| `Neon::Database` | `neon` | **`project`**, **`branch`**, **`name`**, **`ownerName`**, `connectionSecretTo` | `id`, `name` |
+| `Vercel::Project` | `vercel` | **`name`**, `framework` | `id` |
+| `Vercel::EnvironmentVariable` | `vercel` | **`project`**, **`key`**, **`value`**, **`target`**, `type` | `id` |
+| `Vercel::Domain` | `vercel` | **`project`**, **`name`** | `name`, `verified` |
+
+`url`, `value` (Vercel), `project`, `branch` and `parent` may hold values
+known only after apply, such as `Natives.site.id` or
+`$"https://{Natives.main.host}"`. Native properties have no per-environment
+overrides.
+
+### How changes apply
+
+A change to one of these properties replaces the resource; every other
+property is updated in place:
+
+| Type | Replaced on change |
+| --- | --- |
+| `Stripe::WebhookEndpoint` | `apiVersion`, `signingSecretTo` |
+| `GitHub::RepositorySecret` | `repository`, `name` |
+| `GitHub::RepositoryWebhook` | `repository` |
+| `Neon::Project` | `pgVersion`, `regionId` |
+| `Neon::Branch` | `project`, `parent` |
+| `Neon::Database` | `project`, `branch`, `name`, `ownerName` |
+| `Vercel::EnvironmentVariable` | `project`, `key` |
+| `Vercel::Domain` | `project`, `name` |
+
+A replacement carries the `replace` risk, approved like any other; see
+[Risks and approval](/infrastructure/plan-and-apply#risks-and-approval).
+
+### Ownership
+
+Most vendor APIs have no tags, so ownership is recorded per type:
+
+- a Stripe webhook endpoint carries the project's owner hash in its
+  `metadata`;
+- a Vercel environment value carries it in its `comment`;
+- every other type is owned through its state row alone. Creating one whose
+  name is already taken, such as a GitHub secret name, a Neon branch or a
+  Vercel domain, fails; Axiom does not take it over.
+
+### Vendor notes
+
+- **Stripe.** A create sends an idempotency key, so a create retried after a
+  lost answer still makes one endpoint.
+- **GitHub.** A secret value is encrypted with the repository's public key
+  before it is sent. A change to a secret made outside Axiom shows in its
+  `updatedAt` attribute.
+- **Neon.** The driver waits for each Neon operation to finish before the
+  next call. `ownerName` names an existing role; a project's default role is
+  `neondb_owner`. Deletes run database, then branch, then project. Neon has
+  no idempotency key, so a project create whose answer was lost cannot be
+  recognised later.
+- **Vercel.** `target` is a set of `production`, `preview` and
+  `development`; `type` is `plain`, `encrypted` (the default) or
+  `sensitive`. A domain Vercel cannot verify yet waits for validation; see
+  [below](#resources-awaiting-validation).
+
+## Secret values
+
+A GitHub secret's `value` and a GitHub webhook's `secret` take a secret
+reference, never a literal:
+
+```acore title="Acore excerpt"
+secret deployKey(purpose: SecretPurpose.signRequest)
+
+native deploy(on: Providers.code, type: "GitHub::RepositorySecret", liveOnly: true, properties: {
+  repository: "example/shop",
+  name: "DEPLOY_KEY",
+  value: Secrets.deployKey,
+})
+```
+
+The value is resolved from `AxiomSecrets.toml`, with the same sources and
+rules as a credential, and only when it is needed:
+
+- **Plan** compares a keyed digest of the current value with the digest in
+  state. A changed value plans an `update`; an unchanged one, nothing.
+- **Apply** gives the value to the driver alone, in a buffer that is cleared
+  when the call returns. State keeps only the digest, `hmac-sha256:…`.
+- Without the value, `apply` fails with `AXINFRA_SECRET_VALUE_UNAVAILABLE`
+  before any call. A placeholder is never sent.
+
+These properties are never read back from the vendor, so a value changed
+outside Axiom is not seen as drift.
+
+### The digest key
+
+The digest is an HMAC-SHA256 keyed per project, so a weak value cannot be
+guessed from state. The key is never written to state, the plan or an error:
+
+- If `AxiomSecrets.toml` binds `axiomInfraDigestKey` for the environment,
+  that is the key. It must be at least 32 bytes. Bind it when CI or a team
+  shares remote state, so every machine computes the same digests.
+- Otherwise the CLI generates `.axiom/secrets/infra-digest.env` on first use:
+  32 random bytes, readable by its owner only. Keep it out of version
+  control.
+
+A machine with a different key sees every stored digest as changed and
+re-sends each value once.
+
+```toml title="infra/AxiomSecrets.toml (excerpt)"
+[environments.production.secrets.axiomInfraDigestKey]
+source = "environment"
+key = "AXIOM_INFRA_DIGEST_KEY"
+```
+
+## Credentials a vendor returns
+
+Two types return a credential: Stripe's webhook signing secret, returned
+only when the endpoint is created, and a Neon database's connection URI,
+which includes a password. Each has a sink property that names a declared
+secret to receive it:
+
+| Property | Type | Secret purpose |
+| --- | --- | --- |
+| `signingSecretTo` | `Stripe::WebhookEndpoint` | `verifyToken` |
+| `connectionSecretTo` | `Neon::Database` | `connectDatabase` |
+
+A sink naming a secret of another purpose is `AIN253`. After each create or
+update, `apply` writes the value as a new version of that secret, to the
+secret's own store (AWS Secrets Manager, Google Cloud Secret Manager or Axiom
+Cloud) or, when `AxiomSecrets.toml` binds it to a `dotenv` source, to that
+file. State keeps only the version id.
+
+If the write fails (`AXINFRA_SINK_FAILED`), or the apply stops between the
+create and the write, Axiom no longer has the value:
+
+- a Stripe signing secret exists only at creation, so the next plan
+  replaces the endpoint, and the change set names the sink property as the
+  reason;
+- a Neon connection URI can be read again, so the next plan updates the
+  database.
+
+Without a sink property the value is dropped, and the apply summary says so.
+
+## Sandboxes and `liveOnly`
+
+| Vendor | In an emulated environment |
+| --- | --- |
+| Stripe | Runs in Stripe's own test mode. The credential must be a test key (`sk_test_` or `rk_test_`). A live key is refused before any call, and so is a test key in a live environment. |
+| GitHub, Neon, Vercel | No test mode. A resource on one fails with `AXINFRA_SANDBOX_CLASS` before any engine starts, unless it is `liveOnly: true`. |
+
+`liveOnly: true` pins a resource to live environments. In an emulated
+environment it is left out, and the fidelity report lists it as
+`skipped (liveOnly)`:
+
+```acore title="Acore excerpt"
+native site(on: Providers.front, type: "Vercel::Project", liveOnly: true, properties: {name: "shop-web", framework: "nextjs"})
+```
+
+- `liveOnly` applies only to a native on a SaaS provider (`AIN248`).
+- A resource realised in an emulated environment cannot refer to a
+  `liveOnly` one (`AIN249`): mark it `liveOnly` too. An output may refer to
+  one; it has no value in that environment.
+
+## Resources awaiting validation
+
+Some resources exist but cannot be used until something outside Axiom
+confirms them. A Vercel domain stays unverified until its DNS record is in
+place. `apply` then:
+
+1. records the domain as `awaitingValidation`, not as done, and not as a
+   failure;
+2. reports the resources that depend on it as `waiting` and does not call
+   them;
+3. applies everything else and exits with status 0, naming what awaits
+   validation.
+
+Afterwards:
+
+- `status` lists the resources awaiting validation and the resources blocked
+  by them;
+- `drift` reports them and exits with status 3;
+- the next `plan` and `apply` check each one again, and once it is
+  validated, apply the resources waiting on it.
+
+`apply --wait` keeps checking, starting every 5 seconds and slowing to
+30 seconds, until each one is validated, then applies the waiting resources
+in the same run. `--wait-minutes <MINUTES>` sets how long it waits (default:
+the provider's limit — 72 hours on AWS, 24 hours elsewhere).
+A resource still unvalidated then stays `awaitingValidation`, and the apply
+still succeeds. Each waiting resource in a chain can use the whole wait, and
+the apply holds the sandbox lock while it waits.
+
+## Removal
+
+A `native` resource takes `removal:` like any other managed resource:
+
+| Resource | Default `removal` |
+| --- | --- |
+| `Neon::Project`, `Neon::Branch`, `Neon::Database` | `retain`: they hold data. |
+| Other vendor types | `destroy`. |
+| AWS native types | `retain`: without a schema, Axiom cannot tell whether a type holds data. |
+
+Removing a declaration with `retain` leaves the resource in the cloud and
+removes its state row. Write `removal: RemovalPolicy.destroy` to delete it on removal,
+or `RemovalPolicy.protect` to refuse any delete or replacement.
+
+## AWS native resources
+
+Any AWS Cloud Control type can be declared on an `aws` provider:
+
+```acore title="infra/main.acore (excerpt)"
+native jobs(on: Providers.cloud, type: "AWS::SQS::Queue", properties: {
+  queueName: "jobs",
+  visibilityTimeout: 45,
+  redrivePolicy: {deadLetterTargetArn: Natives.dead.arn, maxReceiveCount: 5},
+})
+native dead(on: Providers.cloud, type: "AWS::SQS::Queue", properties: {queueName: "jobs-dead"}, removal: RemovalPolicy.destroy)
+native assets(on: Providers.cloud, type: "AWS::S3::Bucket", properties: {
+  bucketName: "assets",
+  versioningConfiguration: {Status: "Enabled"},
+  tags: [{Key: "team", Value: "shop"}],
+})
+
+output jobsUrl(value: Natives.jobs.identifier)
+```
+
+- **Untyped.** No CloudFormation schema is read or shipped, so properties are
+  passed through as written. Top-level names are lowerCamel
+  (`queueName` for `QueueName`; a PascalCase or hyphenated top-level name is
+  `AIN247`). Keys inside records and list items are passed verbatim, as
+  CloudFormation spells them.
+- **Every property change is a replacement.** Axiom creates, reads and
+  deletes through Cloud Control and never updates in place, so a change
+  carries the `replace` risk (`--allow-replace` in CI).
+- **Attributes** are `Output<String>` values: `identifier` (the Cloud
+  Control primary identifier, such as a queue's URL or a bucket's name) and
+  each top-level scalar of the resource's read model, in lowerCamel.
+- **Drift** compares only the properties you declared. Defaults and
+  read-only properties the provider adds are not drift. A resource deleted
+  outside Axiom is reported as drift.
+- **Ownership.** Axiom's ownership tags are added to `Tags` for the types
+  that take them; other types are owned through their state row.
+- **Sandboxes.** In an emulated environment, AWS native types run in the
+  local sandbox's AWS emulator.
+- **Removal** defaults to `retain`; see [Removal](#removal).
+
+A Cloud Control type on a provider that is not `aws` is `AIN200`. There is no
+`native` for Google Cloud.
+
+### Read an existing AWS resource
+
+`external native` reads an existing AWS resource of any Cloud Control type
+by its primary identifier, with one `GetResource` call at plan time. Axiom
+never creates, changes or deletes it:
+
+```acore title="infra/main.acore (excerpt)"
+external native legacy(on: Providers.cloud, type: "AWS::SQS::Queue", id: "https://sqs.eu-west-2.amazonaws.com/123456789012/legacy")
+
+output legacyName(value: Natives.legacy.queueName)
+```
+
+When the resource does not exist, the plan is refused and nothing is
+created. `external native` of a SaaS type is not available yet (`AIN112`).
+See [External resources](/infrastructure/external-resources).
+
+## Codes
+
+| Code | When |
+| --- | --- |
+| `AIN200` | `on:` names a provider of another kind than the type needs. |
+| `AIN221` | A live environment sets no credential for a SaaS provider its natives use. |
+| `AIN246` | Unknown native type. |
+| `AIN247` | Unknown property, or an AWS native top-level name that is not lowerCamel. |
+| `AIN248` | `liveOnly` on a resource that is not a SaaS native. |
+| `AIN249` | A realised resource refers to a `liveOnly` one. |
+| `AIN252` | `credential` names a secret without purpose `authenticateHttp`. |
+| `AIN253` | A sink names a secret of the wrong purpose. |
+| `AXINFRA_CREDENTIALS` | The credential's value cannot be read from `AxiomSecrets.toml`. |
+| `AXINFRA_SANDBOX_CLASS` | A GitHub, Neon or Vercel resource without `liveOnly` in an emulated environment. |
+| `AXINFRA_SECRET_VALUE_UNAVAILABLE` | A secret value needed by `apply` cannot be read. |
+| `AXINFRA_SINK_FAILED` | A returned credential could not be written to its sink secret. |
+
+See [Native resources](/reference/error-codes#native-resources) and
+[Infrastructure engine codes](/reference/error-codes#infrastructure-engine-and-sandbox-codes-axinfra).
+
+## Related
+
+- [Declarations](/infrastructure/declarations)
+- [Plan and apply](/infrastructure/plan-and-apply)
+- [Live environments](/infrastructure/live-environments)
+- [External resources](/infrastructure/external-resources)
+- [Runtime secrets](/backend/runtime-secrets): the `AxiomSecrets.toml` format

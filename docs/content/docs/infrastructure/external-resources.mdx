@@ -81,21 +81,11 @@ it, or fix the identifier, first.
 axiom infra: AXINFRA_EXTERNAL_MISSING: workload.api depends on external bucket.legacy, and `arn:aws:s3:::acme-legacy-staging` was not found; Axiom never creates an external resource. Create it (or fix the id) first. Nothing was planned or applied
 ```
 
-### An existing AWS resource of any Cloud Control type
-
 `external native` reads an existing AWS resource of any Cloud Control type
-by its primary identifier (an SQS queue's URL, a bucket's name), with one
-`GetResource` at plan time. Its attributes are `Output<String>` values,
-one per top-level scalar of the read model, named in lowerCamel, plus
-`identifier`:
-
-```acore title="main.acore"
-external native legacy(on: Providers.cloud, type: "AWS::SQS::Queue", id: "https://sqs.eu-west-2.amazonaws.com/123456789012/legacy")
-output legacyName(value: Natives.legacy.queueName)
-```
-
-`external native` of a SaaS type (`Stripe::WebhookEndpoint` and the other
-curated types) and `external identity` are not available yet (`AIN112`).
+by its primary identifier; see
+[Read an existing AWS resource](/infrastructure/saas-and-native#read-an-existing-aws-resource).
+`external native` of a SaaS type and `external identity` are not available
+yet (`AIN112`).
 
 ## Protect a resource
 

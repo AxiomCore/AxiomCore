@@ -237,7 +237,7 @@ Create, update and delete resources so the environment matches the project.
 | `--allow-exposure` | Allow changes that widen public exposure. |
 | `--allow-authority-increase` | Allow a workload's authority to widen. |
 | `--strict-flags` | Require each flagged risk's `--allow-*` switch even though emulated environments approve it automatically. |
-| `--wait` | Keep polling rows that are waiting, such as a certificate awaiting DNS validation, until they finish or the provider's limit passes, then apply the rows blocked on them. See [Waiting for validation](/infrastructure/ingress-and-domains#waiting-for-validation). |
+| `--wait` | Keep polling rows that are waiting, such as a certificate awaiting DNS validation or a native resource awaiting validation, until they finish or the provider's limit passes, then apply the rows blocked on them. See [Waiting for validation](/infrastructure/ingress-and-domains#waiting-for-validation) and [Resources awaiting validation](/infrastructure/saas-and-native#resources-awaiting-validation). |
 | `--wait-minutes <MINUTES>` | With `--wait`: how long to wait, in minutes. Default: the provider's limit (72 hours on AWS, 24 hours elsewhere). Rows still waiting then stay waiting; the apply succeeds. |
 | `--expires <DURATION>` | With `--instance`: how long a new instance lives, such as `12h` or `3d`. The default and the ceiling are the template's `maxAge`. On a later apply, moves the expiry within that ceiling. See [Expiry](/infrastructure/instances#expiry). |
 | `--no-cost` | Skip the cost estimate when `apply` plans now. |

@@ -1,0 +1,325 @@
+---
+title: Adopt and convert Terraform
+description: Draft an Acore project from a Terraform root with import convert, move Terraform-owned resources under Axiom one step at a time with adopt --from-terraform, roll back or release them, run driven roots, and export Terraform files.
+pageType: guide
+---
+
+[Import Terraform](/infrastructure/terraform) leaves Terraform as the owner
+of every resource it reads. This page covers moving resources the other way:
+
+- `axiom infra import convert` writes a draft Acore project from a root;
+- `axiom infra adopt --from-terraform` moves promoted resources from
+  Terraform to Axiom, one step per run, and `--rollback` and `--release` move
+  them back;
+- a `driven` root is planned and applied by Axiom with the managed OpenTofu;
+- `axiom infra export --format tf-json` writes the project's resources as
+  Terraform files for a team that keeps its own pipeline.
+
+Adoption never changes or deletes a cloud resource. Every adoption step only
+reads the cloud, and Axiom never applies the Terraform files it writes.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Converting, adopting, driven roots and export are Experimental and are not in
+any released Axiom CLI yet. Commands, generated files and messages can change
+between releases.
+Verified on emulators only: no run has used a real AWS account, Google Cloud
+project or Cloudflare account. Every check ran the managed OpenTofu; a
+Terraform binary passed with `--tool` is not verified.
+</StatusNote>
+
+## Draft a project from a root
+
+`axiom infra import convert` reads a root the project already imports and
+writes a draft project into a new folder:
+
+```bash title="Terminal: infra/"
+axiom infra import convert --from terraform/main --out ../infra-draft
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--from <ALIAS>` | The root: its directory as written, its path or its alias. Needed when the project reads more than one root. |
+| `--out <DIR>` | The new project folder. It must be new or empty; a non-empty folder is refused. |
+| `--project-id <ID>` | `project(id:)` of the draft. Default: this project's id with `.draft` added. |
+
+The folder gets three files:
+
+| File | Contents |
+| --- | --- |
+| `main.acore` | A review header (generated, unreviewed, the root, the evidence tier and the coverage report's digest), `amends "axiom-terraform:<root>"`, `project(...)` and `terraform(...)`, then one declaration per resource the curated mapping can promote. |
+| `axiom-terraform-report.json` | The coverage report, the same as `axiom infra import report` prints. |
+| `AxiomDeps.toml` | `type = "infrastructure"`. |
+
+The draft promotes a resource only when `axiom infra check` would accept the
+same `from:` promotion, so the draft and the checker never disagree:
+
+- a promotable resource becomes `<kind> <name>(from: Terraform.<type>.<name>)`;
+- a secret is promoted without a `purpose`. A comment names the missing
+  argument, and `axiom infra check` fails with `AIN476` until you set it;
+- every other managed resource becomes a `// external Terraform.<address>`
+  comment line with its report result and, when promotion was refused, the
+  code and message. These stay Terraform's.
+
+`convert` never writes to the Terraform root. The draft is the starting point
+for adoption; adoption never rewrites it.
+
+## How adoption moves ownership
+
+Each Terraform resource instance has exactly one writer at a time. Adoption
+moves one instance from Terraform to Axiom through four intermediate
+positions, one position per run:
+
+```mermaid title="Positions of one instance during adoption"
+flowchart LR
+  T[T: Terraform writes] -->|1. read-only row| A1
+  A1 -->|2. zero change| A2
+  A2 -->|3. review file written| A3
+  A3 -->|4. Terraform forgot it| A4
+  A4 -->|5. zero change again| O[O: Axiom writes]
+  A1 & A2 & A3 -->|--rollback| T
+  O -->|--release| A4
+  A4 -->|--release or --rollback, once Terraform holds it| T
+```
+
+| Position | Axiom state | Who writes the resource |
+| --- | --- | --- |
+| `T` | No row. | Terraform. |
+| `A1`, `A2`, `A3` | A read-only row. Any change set that would write it is refused with `AXINFRA_ADOPT_WRITER_CONFLICT`. | Terraform. |
+| `A4` | A read-only row. Terraform has forgotten the resource. | Nobody. |
+| `O` | A writable row with `removal: protect`. | Axiom. |
+
+The steps, run with `axiom infra adopt --from-terraform <root> --env <live env>`:
+
+1. **`T` → `A1`.** The project must promote the address with `from:`
+   (`AIN486` otherwise), fresh state evidence must hold it, and a cloud read
+   must find it. Axiom writes a read-only state row.
+2. **`A1` → `A2`.** The cloud resource must match the declaration exactly.
+   Any difference is `AIN485`, listing each property as
+   `cloud … ≠ declared …`, and nothing moves. Axiom never changes the
+   resource to make the difference zero: change the declaration, or have the
+   team converge the resource with Terraform.
+3. **`A2` → `A3`.** Axiom writes a review file,
+   `.axiom/terraform/adopt/<alias>/adopt-<date>.tf`, with a
+   `removed { lifecycle { destroy = false } }` block and a reverse `import`
+   block for each instance. Your team adds the file to the root, deletes the
+   instance's `resource` block and applies with its own pipeline.
+4. **`A3` → `A4`.** A fresh plan capture must show `forget` for the address,
+   never `delete` (`AIN495`). A fresh state capture must no longer hold it
+   (`AIN487` until the team applies). The cloud read must still find the
+   resource; if it is gone, Terraform destroyed it (`AIN495`).
+5. **`A4` → `O`.** A second zero-change comparison catches anything that
+   changed during steps 3 and 4 (`AIN485`, and the instance stays at `A4`).
+   The row becomes writable and gets `removal: protect`.
+
+After step 5, edit the source by hand: replace the promoted
+`Terraform.<address>` reference with a native declaration of the resource,
+keeping its explicit name. The command prints this edit and never writes it.
+
+While an instance is at `A1` to `A3`, the adoption record
+`.axiom/terraform/<root>/adoption.json` keeps a copy of its `resource` block,
+so `from:` still resolves after the team deletes the block.
+
+### What adoption guarantees
+
+- **No change, no delete.** Every step makes read calls only. The engine
+  never creates, updates or deletes the resource during adoption, rollback or
+  release.
+- **One writer.** From `A1` on, a change set that would write the resource is
+  refused. At `A4` nobody writes it.
+- **Delete protection.** An adopted resource has `removal: protect`, so a
+  plan that would delete or replace it is refused with
+  `AXINFRA_CHANGE_PROTECTED`.
+- **The team's files stay the team's.** Axiom writes only under
+  `.axiom/terraform/`. It never edits the root and never applies the review
+  file.
+
+### Run it
+
+```bash title="Terminal: infra/"
+axiom infra adopt --from-terraform terraform/main --env production
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--from-terraform <ALIAS>` | The root: its alias, its directory as written or its path. |
+| `--env <NAME>` | A live environment. An emulated environment is refused with `AXINFRA_CHANGE_UNSUPPORTED`. |
+| `--address <ADDRESS>` | Only this Terraform address. Repeatable. Default: every resource the project promotes from the root. |
+| `--rollback` | Move the selected instances back. See [Roll back](#roll-back). |
+| `--release <ADDRESS>` | Hand an adopted instance back to Terraform. Repeatable. See [Release](#release-an-adopted-resource). |
+| `--tool <PATH>` | Run this `tofu` or `terraform` binary for the captures instead of the managed OpenTofu. Terraform is not verified. |
+
+Each run prints one line per instance with the move it made and the next
+command or edit:
+
+```text title="Output (excerpt): axiom infra adopt --from-terraform terraform/main --env production"
+  bucket.assets T -> A1 | next: run `axiom infra adopt --from-terraform` again: step 2 compares the declaration with the cloud (zero change)
+  queue.jobs A1 -> A1 [AIN485: adoption plan for `aws_sqs_queue.jobs` is not zero-change: 1 differences (retention: cloud {"durationMs":86400000} ≠ declared (default)); nothing was changed]
+  bucket.assets A3 -> A3 [AIN487: `aws_s3_bucket.assets` is still in Terraform state (the plan shows `forget`; the team has not applied it yet); Axiom cannot take write ownership]
+  bucket.assets A4 -> O | next: adopted: Axiom writes bucket.assets (removal: protect). Edit the source by hand: replace the promoted `Terraform.aws_s3_bucket.assets` reference with a native declaration of `bucket.assets` (keep its explicit name); the command never writes it
+```
+
+The command exits with status 0 when every selected instance moved, or was
+already where the run leaves it. It exits with status 1 on the first refusal,
+with its code and the per-instance report. `--json` adds `instances` (each
+with `from`, `to`, `refusal` and `next`), `reviewFile`, `planActions` and
+`adoptionRecord`.
+
+### Driven roots are refused
+
+Adoption is for roots with `ownership: TerraformOwnership.reference`. On a
+`driven` root, Axiom already applies the resources, and moving them between
+writers could make Axiom's own driven apply plan a delete. `adopt` and
+`--release` on a driven root fail with `AXINFRA_ADOPT_DRIVEN_ROOT` before
+any credential, capture or cloud read. Switch the root to
+`ownership: reference` first. `--rollback` is still allowed.
+
+## Roll back
+
+`--rollback` moves the selected instances back to `T`:
+
+| From | What happens |
+| --- | --- |
+| `A1`, `A2` | The read-only row is deleted. No cloud call. |
+| `A3` | A fresh Terraform state capture must still hold the resource. If the team already applied the `removed` block, Terraform no longer holds it, so rolling back would leave it owned by neither side: the run fails with `AXINFRA_ADOPT_RELEASE_PENDING`, keeps the row at `A3` and changes nothing. Have the team re-import it, or continue the adoption. |
+| `A4` | Allowed once Terraform holds the resource again with a zero-change plan for it; until then `AXINFRA_ADOPT_RELEASE_PENDING`. |
+| `O` | Refused. Use `--release`. |
+
+If the review file was added to the root, remove it before the team applies.
+
+## Release an adopted resource
+
+`--release <address>` hands an adopted instance (`O`) back to Terraform in
+two runs:
+
+1. The first run turns the row read-only again (`A4`) and writes
+   `release-<date>.tf` with the `import` block. The team restores the
+   `resource` block and applies the `import` block with its pipeline.
+2. The next `--release` run checks that Terraform state holds the resource
+   and that Terraform's plan is zero-change for it, then forgets the row.
+   Forgetting removes it from Axiom state only; nothing is destroyed. Until
+   then the run fails with `AXINFRA_ADOPT_RELEASE_PENDING`.
+
+```text title="Output (excerpt): axiom infra adopt --from-terraform terraform/main --env production --release aws_s3_bucket.assets"
+  bucket.assets O -> A4 | next: Axiom only reads bucket.assets now. Restore the `resource` block of `aws_s3_bucket.assets`, apply the review file's `import` block with your pipeline, then run `axiom infra adopt --release aws_s3_bucket.assets` again
+```
+
+After the release, restore the promoted `Terraform.<address>` reference in
+the source.
+
+## Driven roots
+
+`terraform(ownership: TerraformOwnership.driven)` makes the root one unit of
+the project's plan: `axiom infra plan`, `apply` and `destroy` run the managed
+OpenTofu on it.
+
+- **Plan.** `plan` runs `tofu init` and `tofu plan` in a private copy of the
+  root. The change set gets one `terraformRoot` action with the tool, the
+  add, change, destroy, replace and forget counts, each address and its
+  action, the risks and the digest of the sanitised plan. The binary plan
+  file is deleted.
+- **Apply.** `apply` plans again and refuses with `AXINFRA_CHANGE_STALE`
+  when that plan's digest differs from the approved change set's, before
+  OpenTofu applies anything. Driven roots are applied before the project's
+  other resources.
+- **Risks.** They are conservative: a delete is `destroy`, a delete and
+  create is `replace`, data-bearing types also carry `dataLoss`, IAM-family
+  types carry `authorityIncrease`, firewall, ingress, public-access and ACL
+  types carry `exposure`, and an update or delete of a type in none of these
+  tables carries `replace`.
+- **Emulated environments.** The private copy gets an override file that
+  points the providers at the local sandbox and keeps the root's state in the
+  sandbox folder. The team's files are never edited. A resource type the
+  sandbox does not serve is refused with `AXINFRA_SANDBOX_CLASS`, which lists
+  the types. Hosted sandboxes refuse driven roots.
+- **Live environments.** The root's own backend holds its state; Axiom never
+  copies it. Before the first apply the root needs a `.terraform.lock.hcl`
+  (`AIN409` is an error for a driven root), a `required_version` the managed
+  OpenTofu satisfies (`AIN483`), a backend that can lock state (`AIN493`) and
+  no provisioners (`AIN484`).
+- **One applier.** Axiom records the root's state serial and lineage. If
+  another tool applied the root since, `plan` fails with `AIN482` until you
+  pass `--accept-foreign-apply`, which records the new serial. Two
+  concurrent applies of one root: one proceeds and the other fails with
+  `AXINFRA_STATE_LOCKED`.
+
+`plan`, `apply` and `destroy` take three switches for driven roots:
+
+| Option | Meaning |
+| --- | --- |
+| `--allow-provisioners` | Allow provisioners (`local-exec` and others). Ignored, with the refusal kept, in a protected environment. |
+| `--accept-foreign-apply` | Accept state that another applier changed since Axiom's last apply (`AIN482`); the new serial is recorded. |
+| `--tool <PATH>` | Use this `tofu` or `terraform` binary instead of the managed OpenTofu. Local only; Terraform is not verified. |
+
+A lock file written by Terraform pins providers from the Terraform registry,
+whose packages have other checksums than OpenTofu's. The run fails with
+`AIN409` naming `tofu providers lock`; run it in the root.
+
+The backends that can lock state are `s3` with `use_lockfile` or a DynamoDB
+table, `gcs`, `pg`, `azurerm`, `consul`, `kubernetes` and `http` with
+`lock_address`. `local` locks on one machine only, so a project with a live
+environment cannot use it for a driven root.
+
+## Export Terraform files
+
+`axiom infra export --format tf-json` writes one environment's resources as
+declarative `.tf.json` files, for a team that applies with its own
+Terraform pipeline:
+
+```bash title="Terminal: infra/"
+axiom infra export --format tf-json --env production --out terraform/production
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--format tf-json` | The only format. |
+| `--env <NAME>` | The environment. Default: the single environment. |
+| `--out <DIR>` | A folder inside the project. Default: `terraform/<env>`. |
+
+Buckets, queues, topics, subscriptions, collections, secret containers,
+encryption keys, schedulers and notifications have a Terraform form. Any
+other resource, such as a workload or a database, or a resource with provider
+`options:`, is `AIN490`, and nothing is written. A secret is exported as its
+container only, never a version or a value.
+
+Each file starts with a generated header, and
+`.axiom/terraform/emit.lock.json` records its digest. A file edited by hand
+makes `axiom infra check` fail with `AIN489`; edit the Acore source and
+export again. Axiom never applies the files.
+
+## The engine reads Terraform as the compiler does
+
+The compiler and the engine read Terraform roots with the same reader. The
+engine keeps a byte-for-byte copy of the compiler's reader, its provider
+catalogs and their licences, pinned to one compiler revision. A check script,
+`tf-sync-check`, fails the engine's build when any of those files differs, so
+a plan the compiler checked is read the same way when it is applied.
+
+## Codes
+
+| Code | When |
+| --- | --- |
+| `AIN482` | A driven root was applied by another tool since Axiom's last apply. |
+| `AIN483` | A driven root's `required_version` is not met by the managed OpenTofu. |
+| `AIN484` | A driven root has a provisioner. |
+| `AIN485` | Adoption: the cloud resource differs from the declaration. |
+| `AIN486` | Adoption: the address is not promoted by the project. |
+| `AIN487` | Adoption: the address is still in Terraform state. |
+| `AIN489` | An exported file was edited. |
+| `AIN490` | A resource has no Terraform form to export. |
+| `AIN493` | A driven root's backend cannot lock state. |
+| `AIN495` | A `removed` block would destroy the resource, or did. |
+| `AXINFRA_ADOPT_DRIVEN_ROOT` | `adopt` or `--release` on a driven root. |
+| `AXINFRA_ADOPT_RELEASE_PENDING` | A rollback or release waits until Terraform holds the resource again. |
+
+Messages and fixes are in
+[Error codes](/reference/error-codes#driven-roots-adoption-and-export) and
+[Infrastructure engine codes](/reference/error-codes#apply-drift-and-outputs).
+
+## Related
+
+- [Import Terraform](/infrastructure/terraform)
+- [Terraform evidence](/infrastructure/terraform-evidence)
+- [Promote Terraform resources](/infrastructure/terraform-promotion)
+- [External resources](/infrastructure/external-resources#adopt-an-existing-resource):
+  adopting a resource that no Terraform root owns
+- [Plan and apply](/infrastructure/plan-and-apply)

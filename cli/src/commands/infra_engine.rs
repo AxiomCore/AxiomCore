@@ -601,9 +601,9 @@ impl Project {
     /// checks refuse the plan here, before any engine or driver is reached
     /// (C12-4); in an emulated environment its release inputs are staged for
     /// [`LinkInputs::package`].
-    pub(super) async fn link_inputs(&self, env: &str) -> std::result::Result<LinkInputs, Fail> {
+    pub(super) async fn link_inputs(&self, env: &str, instance: Option<&str>) -> std::result::Result<LinkInputs, Fail> {
         let stage = self.plan().environment(env).is_some_and(|e| e.mode == PlanMode::Emulated);
-        let links = infra_link::plan_mode_links(&self.infra, env, None, stage).await.map_err(Fail::cli)?;
+        let links = infra_link::plan_mode_links(&self.infra, env, instance, stage).await.map_err(Fail::cli)?;
         Ok(match links {
             Some(l) => LinkInputs {
                 authority: Some(l.records.iter().map(WorkloadAuthority::from_link).collect()),
@@ -874,9 +874,16 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 let routed = Arc::new(infra_local::Routed::new(aws.clone(), local.clone()));
                 // IF12: function rows only where the emulator runs Lambda (the
                 // test-only process executor, DC12-18); the user sandbox
-                // substitutes them (DC12-17).
-                let functions = has_functions(plan) && infra_functions::lambda_served(&r.record.endpoint).await;
-                let driver = Arc::new(infra_functions::FunctionHost::new(routed, aws, functions));
+                // substitutes them (DC12-17). Container workloads (IF10) always
+                // stay on `Routed` while function workloads route to `aws`.
+                let function_ids: BTreeSet<String> = plan
+                    .workloads
+                    .iter()
+                    .filter(|w| w.runtime == infra_model::enums::WorkloadRuntime::Function)
+                    .map(|w| w.id.clone())
+                    .collect();
+                let functions = !function_ids.is_empty() && infra_functions::lambda_served(&r.record.endpoint).await;
+                let driver = Arc::new(infra_functions::FunctionHost::new(routed, aws, functions, function_ids));
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(r.record.endpoint.clone()), &r.record.region, &r.record.account_id)?;
                 t.providers.insert(prov.id.clone(), b);
             }
@@ -929,11 +936,6 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
         }
     }
     Ok((t, run))
-}
-
-/// True when the plan declares a `runtime: function` workload.
-fn has_functions(plan: &Plan) -> bool {
-    plan.workloads.iter().any(|w| w.runtime == infra_model::enums::WorkloadRuntime::Function)
 }
 
 
@@ -1896,7 +1898,7 @@ pub(super) fn change_human(c: &ChangeSet, sha: &str) -> String {
 
 pub(super) async fn compute(p: &Project, env: &str, target: &Target, imports: &[ImportedOutputs], destroy: bool, refresh: bool) -> std::result::Result<Planned, Fail> {
     let store = p.store()?;
-    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
+    let inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env, None).await? };
     compute_with(p, env, target, &store, imports, destroy, refresh, inputs, &Sel::plain(env), None).await
 }
 
@@ -1947,7 +1949,7 @@ pub(super) async fn compute_with(
     }
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
     req.driven = driven.map(|r| r as &dyn infra_engine::DrivenRoots);
-    let release = if destroy { None } else { with_launch(p, env, release(p, env, Some(&state))?).await? };
+    let release = if destroy { None } else { with_launch(p, env, sel.inst(), release(p, env, Some(&state))?).await? };
     req.release = release;
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
@@ -1963,7 +1965,7 @@ pub(super) fn live_json(bound: &Bound) -> Value {
 async fn cmd_plan(p: &Project, env: &str, sel: &Sel, out: Option<&Path>, refresh: bool, flags: &DrivenFlags) -> Res {
     // The link step first: a plan a function host cannot serve (or any
     // other link refusal) fails before a sandbox or driver is reached.
-    let inputs = p.link_inputs(env).await?;
+    let inputs = p.link_inputs(env, sel.inst()).await?;
     let op = if refresh { LiveOp::Read } else { LiveOp::Plan };
     let bound = engine_target_op(p, env, op).await?;
     let imports = p.imports(env, sel.inst())?;
@@ -2116,7 +2118,7 @@ pub(super) async fn cmd_apply_with(
     }
     // The link step first (refusals before any engine, C12-4); a destroy
     // derives nothing.
-    let mut inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env).await? };
+    let mut inputs = if destroy { LinkInputs::default() } else { p.link_inputs(env, sel.inst()).await? };
     let bound = engine_target_op(p, env, LiveOp::Apply).await?;
     let (target, run, store, live) = (&bound.target, &bound.run, &bound.store, &bound.live);
     let tofu = driven_runner(p, env, run.as_ref(), driven_flags)?;
@@ -2131,11 +2133,11 @@ pub(super) async fn cmd_apply_with(
     let plan_doc = p.plan();
     // DC10-18: a workload whose link is behind the applied plan is not rolled out.
     if !destroy {
-        let stale = infra_link::stale_links(p.infra(), env).map_err(Fail::cli)?;
+        let stale = infra_link::stale_links(p.infra(), env, sel.inst()).map_err(Fail::cli)?;
         // No cycle (VERIFY10): refuse only when `infra link` would succeed
         // now; a link that needs this apply's outputs is done by the apply
         // itself (L10-LINK-1).
-        let linkable = !stale.is_empty() && relinks(p, env) && link_would_succeed(p, env).await;
+        let linkable = !stale.is_empty() && relinks(p, env) && link_would_succeed(p, env, sel.inst()).await;
         if !stale.is_empty() && !linkable {
             eprintln!(
                 "Note: the link of {} is behind the applied plan and cannot run before this apply; apply links again before rollout.",
@@ -2143,10 +2145,11 @@ pub(super) async fn cmd_apply_with(
             );
         }
         if let Some((w, linked, now)) = stale.first().filter(|_| linkable) {
+            let inst_flag = sel.inst().map(|i| format!(" --instance {i}")).unwrap_or_default();
             return Err(Fail::new(
                 "AXINFRA_LINK_HOST_MISMATCH",
                 format!(
-                    "{w} was linked against plan {} but plan {} is applied; run `axiom infra link --env {env}` before apply{}",
+                    "{w} was linked against plan {} but plan {} is applied; run `axiom infra link --env {env}{inst_flag}` before apply{}",
                     &linked[..12.min(linked.len())],
                     &now[..12.min(now.len())],
                     if stale.len() > 1 { format!(" ({} workloads)", stale.len()) } else { String::new() }
@@ -2262,7 +2265,7 @@ pub(super) async fn cmd_apply_with(
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
     // IF10 hand-off (CLI10-A): image/package digests, schema digests and
     // site content digests, the same inputs the change set was planned with.
-    req.release = if destroy { None } else { with_launch(p, env, release(p, env, store.as_dyn().read(&cx.env_key)?.as_ref())?).await? };
+    req.release = if destroy { None } else { with_launch(p, env, sel.inst(), release(p, env, store.as_dyn().read(&cx.env_key)?.as_ref())?).await? };
     req.wait = wait.then(|| WaitPolicy { ceiling_ms: sel.wait_ceiling_ms, ..WaitPolicy::default() });
     req.driven = tofu.map(|r| r as &dyn infra_engine::DrivenRoots);
     // IF14 instances: one clock for the expiry and the approval record; a
@@ -2515,10 +2518,10 @@ pub(super) async fn cmd_apply_with(
             }
             Err(f) => base["fidelityError"] = json!(f.message),
         }
-        // Seeds of resources this apply created (IF5 DC5-16). Instances
-        // are not seeded (seeds are per environment).
-        if !destroy && sel.instance.is_none() {
-            let seeded = super::infra_seed::load(p, env, r.record.endpoint(), &r.record.region, &r.deployer, &super::infra_seed::Scope::New).await;
+        // Seeds of resources this apply created (IF5 DC5-16), scoped to
+        // the applied environment or template instance.
+        if !destroy {
+            let seeded = super::infra_seed::load(p, env, sel.inst(), r.record.endpoint(), &r.record.region, &r.deployer, &super::infra_seed::Scope::New).await;
             match seeded {
                 Ok(Some((j, h))) => {
                     base["seeds"] = j;
@@ -2538,20 +2541,21 @@ pub(super) async fn cmd_apply_with(
             }
             // Outputs were written from state before the seeds: pin each
             // secret's current (seeded) version for the link step.
-            if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, r.record.endpoint(), &r.record.region, &r.deployer).await {
+            if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, sel.inst(), r.record.endpoint(), &r.record.region, &r.deployer).await {
                 base["secretVersionsError"] = json!(f.message);
             }
         }
     }
     if relinks {
         let after = std::fs::read(p.instance_dir(env, sel.inst()).join("outputs.json")).ok();
-        let stale = infra_link::stale_links(p.infra(), env).map(|v| !v.is_empty()).unwrap_or(true);
+        let stale = infra_link::stale_links(p.infra(), env, sel.inst()).map(|v| !v.is_empty()).unwrap_or(true);
         if after != outputs_before || stale {
-            match post_apply_relink(p, env).await {
+            let inst_flag = sel.inst().map(|i| format!(" --instance {i}")).unwrap_or_default();
+            match post_apply_relink(p, env, sel.inst()).await {
                 Ok(done) => {
                     base["linkedAfterApply"] = json!({"linked": done.linked, "refused": done.refused});
                     for r in &done.refused {
-                        human.push_str(&format!("Warning: link after apply refused {r}; run `axiom infra link --env {env}` once it is fixed\n"));
+                        human.push_str(&format!("Warning: link after apply refused {r}; run `axiom infra link --env {env}{inst_flag}` once it is fixed\n"));
                     }
                 }
                 Err(e) => {
@@ -3101,14 +3105,14 @@ fn relink_hook(p: &Project, env: &str, instance: Option<&str>, run: Option<&Runn
                     let bytes = Document::to_canonical_bytes(&outputs).map_err(|e| format!("outputs: {e}"))?;
                     write_private(&dir.join("outputs.json"), &bytes).map_err(|f| f.message)?;
                     let p = Project::load(&root).map_err(|f| f.message)?;
-                    if instance.is_none() {
-                        if let Some((endpoint, region, deployer)) = &aws {
-                            super::infra_seed::refresh_secret_versions(&p, &env, endpoint.clone(), region, deployer).await.map_err(|f| f.message)?;
-                        }
+                    if let Some((endpoint, region, deployer)) = &aws {
+                        super::infra_seed::refresh_secret_versions(&p, &env, instance.as_deref(), endpoint.clone(), region, deployer)
+                            .await
+                            .map_err(|f| f.message)?;
                     }
                     super::infra_seed::refresh_gcp_secret_versions(&p, &env, instance.as_deref()).await.map_err(|f| f.message)?;
                     let outputs = infra_link::read_outputs(&dir).map_err(|e| format!("{e:#}"))?.ok_or("outputs.json is missing")?;
-                    let done = infra_link::relink_environment(&root, &env, &outputs).await.map_err(|e| format!("{e:#}"))?;
+                    let done = infra_link::relink_environment(&root, &env, instance.as_deref(), &outputs).await.map_err(|e| format!("{e:#}"))?;
                     if !done.refused.is_empty() {
                         eprintln!("Link before rollout refused {}", done.refused.join("; "));
                     }
@@ -3121,24 +3125,24 @@ fn relink_hook(p: &Project, env: &str, instance: Option<&str>, run: Option<&Runn
     })
 }
 
-/// Would `axiom infra link --env <env>` succeed now (every declared workload
-/// links with the environment's current outputs)? Writes nothing.
-async fn link_would_succeed(p: &Project, env: &str) -> bool {
-    let Ok(Some(outputs)) = infra_link::read_outputs(&p.instance_dir(env, None)) else { return false };
-    matches!(infra_link::relink_environment_with(&p.infra().root, env, &outputs, false).await, Ok(d) if d.refused.is_empty())
+/// Would `axiom infra link --env <env> [--instance <inst>]` succeed now (every
+/// declared workload links with the environment/instance's current outputs)? Writes nothing.
+async fn link_would_succeed(p: &Project, env: &str, instance: Option<&str>) -> bool {
+    let Ok(Some(outputs)) = infra_link::read_outputs(&p.instance_dir(env, instance)) else { return false };
+    matches!(infra_link::relink_environment_with(&p.infra().root, env, instance, &outputs, false).await, Ok(d) if d.refused.is_empty())
 }
 
 /// The link after an apply (ruling L10-LINK-1), with the outputs it wrote.
-async fn post_apply_relink(p: &Project, env: &str) -> anyhow::Result<infra_link::Relinked> {
-    let Some(outputs) = infra_link::read_outputs(&p.instance_dir(env, None))? else { return Ok(infra_link::Relinked::default()) };
-    infra_link::relink_environment(&p.infra().root, env, &outputs).await
+async fn post_apply_relink(p: &Project, env: &str, instance: Option<&str>) -> anyhow::Result<infra_link::Relinked> {
+    let Some(outputs) = infra_link::read_outputs(&p.instance_dir(env, instance))? else { return Ok(infra_link::Relinked::default()) };
+    infra_link::relink_environment(&p.infra().root, env, instance, &outputs).await
 }
 
 /// IF10 launch hand-off (CLI10-B): `release` with each container
 /// workload's launch configuration ([`infra_link::launch_configurations`]),
 /// when the environment's outputs give every value.
-pub(super) async fn with_launch(p: &Project, env: &str, release: Option<Release>) -> std::result::Result<Option<Release>, Fail> {
-    let (launch, concurrency) = infra_link::launch_and_concurrency(&p.infra, env).await.map_err(Fail::cli)?;
+pub(super) async fn with_launch(p: &Project, env: &str, instance: Option<&str>, release: Option<Release>) -> std::result::Result<Option<Release>, Fail> {
+    let (launch, concurrency) = infra_link::launch_and_concurrency(&p.infra, env, instance).await.map_err(Fail::cli)?;
     if launch.is_empty() && concurrency.is_empty() {
         return Ok(release);
     }
@@ -3425,7 +3429,7 @@ async fn cmd_drift(p: &Project, env: &str, sel: &Sel) -> Res {
     };
     // Derived rows (schedules, delivery record stores) are compared like
     // declared ones.
-    let derived = p.link_inputs(env).await?.derived;
+    let derived = p.link_inputs(env, sel.inst()).await?.derived;
     // IF9: the derived network rows and wiring (ENG9-NET), and the image
     // rows kept from state, exactly as plan and apply build the context.
     let cx = cx.with_networks(target)?.with_derived(derived.as_deref(), &state)?.with_images(target, None, &state)?;

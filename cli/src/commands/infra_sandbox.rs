@@ -139,6 +139,10 @@ pub enum SandboxAction {
     /// scanned (or looked up with --key/--sort), topics list subscriptions,
     /// subscriptions, secrets and keys show their settings. A secret's value
     /// appears only with --reveal, on a terminal or in a new --out file.
+    ///
+    /// `notifications` lists what reached the local notification sink: in a
+    /// sandbox every `notification` is delivered there, never to its
+    /// declared target. With --follow, keeps printing new deliveries.
     Show {
         /// Resource id, bare name or `mail`.
         #[arg(value_name = "RESOURCE")]
@@ -176,12 +180,16 @@ pub enum SandboxAction {
         /// Write the object, or with --reveal the secret value, to this new file (mode 0600).
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
+        /// Keep printing new deliveries until interrupted (notifications).
+        #[arg(long)]
+        follow: bool,
     },
     /// Delete every message in a sandbox queue.
     ///
     /// Asks for confirmation on a terminal; without one, --yes is required.
     Purge {
-        /// Queue id or bare name, for example `queue.jobs`.
+        /// Queue id or bare name, for example `queue.jobs`; add `.deadLetter`
+        /// (`jobs.deadLetter`) to empty its dead-letter queue.
         #[arg(value_name = "QUEUE")]
         resource: String,
         /// Environment (default: the single emulated environment).
@@ -190,6 +198,16 @@ pub enum SandboxAction {
         /// Purge without asking.
         #[arg(long)]
         yes: bool,
+    },
+    /// The local notification sink of one sandbox (started by the CLI).
+    #[command(hide = true)]
+    NotifySink {
+        /// The sandbox folder.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        /// The loopback port.
+        #[arg(long, value_name = "PORT")]
+        port: u16,
     },
 }
 
@@ -205,6 +223,7 @@ impl SandboxAction {
             Self::Destroy { .. } => "sandbox destroy",
             Self::Show { .. } => "sandbox show",
             Self::Purge { .. } => "sandbox purge",
+            Self::NotifySink { .. } => "sandbox notify-sink",
         }
     }
 }
@@ -343,8 +362,31 @@ pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<
             };
         }
     }
+    if let SandboxAction::NotifySink { dir, port } = action {
+        return super::infra_notify_sink::run_process(dir, *port).await;
+    }
+    if let SandboxAction::Show { resource, env, limit, follow, .. } = action {
+        if resource == super::infra_notify_sink::SHOW_WORD {
+            let found = Place::find(start, env.as_deref()).and_then(|(place, _)| refuse_stale(&place.root, &place.env).map(|()| place));
+            let place = match found {
+                Ok(place) => place,
+                Err(fail) => return eng::emit(name, as_json, Err(fail)),
+            };
+            let root = sandbox_paths(&place.root, &place.env).root;
+            if *follow {
+                return match super::infra_notify_sink::follow(&root, &place.env, *limit, as_json).await {
+                    Ok(()) => Ok(()),
+                    Err(fail) => eng::emit(name, false, Err(fail)),
+                };
+            }
+            return eng::emit(name, as_json, super::infra_notify_sink::show(&root, &place.env, *limit));
+        }
+        if *follow {
+            return eng::emit(name, as_json, Err(Fail::new("AXINFRA_SANDBOX_INSPECT", "--follow is only for `show notifications`")));
+        }
+    }
     let result = match action {
-        SandboxAction::Show { resource, object, env, limit, prefix, next, key, sort, to, id, reveal, out } => {
+        SandboxAction::Show { resource, object, env, limit, prefix, next, key, sort, to, id, reveal, out, .. } => {
             let req = super::infra_show::ShowRequest {
                 resource: resource.clone(),
                 object: object.clone(),
@@ -402,7 +444,9 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
             let (place, project) = Place::find(start, env.as_deref())?;
             destroy(&place, project.as_ref()).await
         }
-        SandboxAction::Show { .. } | SandboxAction::Purge { .. } => unreachable!("`run` sends show and purge to infra_show"),
+        SandboxAction::Show { .. } | SandboxAction::Purge { .. } | SandboxAction::NotifySink { .. } => {
+            unreachable!("`run` sends show and purge to infra_show, and runs the sink itself")
+        }
     }
 }
 
@@ -873,9 +917,11 @@ fn shell_quote(v: &str) -> String {
     }
 }
 
-/// The log files of a sandbox, newest first per provider.
+/// The log files of a sandbox, newest first per provider, then the
+/// workloads' forwarded lines (`workload-<name>.log`, IF11 DC11-2).
 fn log_files(paths: &SandboxPaths) -> Vec<PathBuf> {
-    ["aws", "gcp"].iter().flat_map(|p| [paths.engine_log(p), paths.stdout_log(p)]).filter(|f| f.is_file()).collect()
+    let engines = ["aws", "gcp"].iter().flat_map(|p| [paths.engine_log(p), paths.stdout_log(p)]).filter(|f| f.is_file());
+    engines.chain(super::infra_logfwd::workload_logs(paths)).collect()
 }
 
 fn logs(place: &Place, lines: usize) -> Res {
@@ -1033,7 +1079,9 @@ async fn stop_local(place: &Place) -> std::result::Result<Vec<String>, Fail> {
 }
 
 async fn down(place: &Place) -> Res {
-    let Stopped { pids, ports, held } = stop_and_check(place, false)?;
+    let sink = super::infra_notify_sink::stop(&sandbox_paths(&place.root, &place.env).root).await;
+    let Stopped { mut pids, ports, held } = stop_and_check(place, false)?;
+    pids.extend(sink);
     let local = stop_local(place).await?;
     let env = &place.env;
     let mut human = if pids.is_empty() {
@@ -1066,7 +1114,9 @@ async fn destroy(place: &Place, project: Option<&Project>) -> Res {
             return Err(Fail::new("AXINFRA_SANDBOX_IDENTITY", format!("engine process(es) {alive:?} of the stale sandbox are still running after the stop")));
         }
     }
+    let sink = super::infra_notify_sink::stop(&sandbox_paths(&place.root, &place.env).root).await;
     let Stopped { mut pids, .. } = stop_and_check(place, true)?;
+    pids.extend(sink);
     pids.extend(legacy_pids);
     let local = stop_local(place).await?;
     let retired = match project {

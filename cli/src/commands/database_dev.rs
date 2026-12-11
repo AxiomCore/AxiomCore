@@ -1607,6 +1607,9 @@ pub async fn run_backend_with(
             }
             Err(_) => None,
         };
+        // IF11 DC11-2: the server's stderr also goes to the workload's log
+        // file and the sandbox's log service, until the server stops.
+        let _logs = super::infra_logfwd::forward_backend(&session.import.infra_root, &session.infra.plan, &session.environment, &session.alias).await;
         println!("Development API key: {token}");
         println!("Backend: http://{host}:{port}");
         // Cloud provider cores build blocking HTTP clients, which must not be

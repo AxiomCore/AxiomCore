@@ -1366,6 +1366,14 @@ pub async fn relink_environment_with(root: &Path, environment: &str, outputs: &O
     }
     if write {
         write_links(&links)?;
+        // As `axiom infra link` (INT10-FIX): each `axiomCloud` site's
+        // hand-off bundle.
+        let projects: BTreeMap<String, PathBuf> = infra.manifest.projects.iter().map(|(a, r)| (a.clone(), infra.root.join(&r.path))).collect();
+        for (site, place, written) in super::infra_axiom::write_site_bundles(&infra.root, &infra.plan, &projects, environment)? {
+            if !written {
+                eprintln!("Site {site} not bundled: {place}");
+            }
+        }
     }
     Ok(done)
 }

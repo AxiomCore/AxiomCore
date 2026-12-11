@@ -68,10 +68,10 @@ environment production(mode: EnvironmentMode.live, protected: true) {
 
 | Declaration | On `cloudflare` | Notes |
 | --- | --- | --- |
-| `bucket` | An R2 bucket | `options: Cloudflare.R2.Bucket(jurisdiction:, locationHint:)`. `jurisdiction` is `default`, `eu` or `fedramp`; `locationHint` is `wnam`, `enam`, `weur`, `eeur`, `apac` or `oc`. Both are fixed at creation: a change replaces the bucket. CORS, lifecycle and versioning are not applied. |
-| `queue` | A Queue | `deadLetter` is refused; see [Limits](#limits). |
-| `collection` | A Workers KV namespace | `key`, `sort` and `expiry` are kept in state, because KV cannot report them. `expiry` is applied on each `put`. See [Differences](#differences-from-the-other-providers). |
-| `sqlDatabase` with `engine: SqlEngine.d1` | A D1 database | Provisioned only: a backend cannot bind it yet (`AIN362`). |
+| `bucket` | An R2 bucket | `options: Cloudflare.R2.Bucket(jurisdiction:, locationHint:)`. `jurisdiction` is `default`, `eu` or `fedramp`; `locationHint` is `wnam`, `enam`, `weur`, `eeur`, `apac` or `oc`. Both are fixed at creation: a change replaces the bucket. `access`, `versioning`, `expire`, `cors`, `encryption` and `labels` are refused unless left at their defaults; see [Limits](#limits). |
+| `queue` | A Queue | `deadLetter` and `encryption` are refused; `visibility`, `retention`, `ordering` and `labels` are refused unless left at their defaults. See [Limits](#limits). |
+| `collection` | A Workers KV namespace | `key`, `sort` and `expiry` are kept in state, because KV cannot report them. `expiry` is applied on each `put`. `recovery` and `labels` are refused unless left at their defaults. See [Differences](#differences-from-the-other-providers). |
+| `sqlDatabase` with `engine: SqlEngine.d1` | A D1 database | Provisioned only: a backend cannot bind it yet (`AIN362`). Takes `project`, `engine` and empty `labels` only: `size`, `storage`, `highAvailability`, `backupRetention` and `encryption` are refused, even at their defaults. |
 | `workload` with `runtime: WorkloadRuntime.worker` | A Worker script | Uploaded from the release that `axiom server verify-bundle` checked. Secrets are bound separately and never written to state. The `workers.dev` address is switched off after each upload. |
 | `hostname` | One proxied DNS record in `zone` | Carries Axiom's ownership comment. If the zone is not in the account, the record is not written: it is shown for you to create (manual DNS mode). |
 | `ingress` | Worker routes in `zone` | One route per hostname and path. A new route makes the Worker publicly reachable, so the change carries the `exposure` risk. |
@@ -85,7 +85,7 @@ Every other kind is refused on `cloudflare` with `AIN201`: `topic`,
 a PostgreSQL engine. `SqlEngine.d1` on any other provider is `AIN201`. A
 `workload` on `cloudflare` must use `runtime: WorkloadRuntime.worker`, and a
 Worker runs on a `cloudflare` provider only; either mismatch is `AIN201`.
-A `queue` on `cloudflare` with `deadLetter` is `AIN201` too.
+A property that Cloudflare cannot apply is `AIN201` too, on the declaration and on an environment `override`; see [Limits](#limits).
 
 The message names the kind and what the provider realises, for example
 `Provider fit: topic is not supported by cloudflare for shop.worker.events
@@ -274,9 +274,20 @@ The rules below are what the CLI checks today, before any call:
 
 ## Limits
 
-- **`deadLetter` on a Cloudflare queue is refused.** Cloudflare Queues
-  dead-letter queues are not managed in this release, so the compiler refuses
-  the argument:
+- **Properties Cloudflare cannot apply are refused.** The compiler refuses
+  with `AIN201` every property the engine would refuse at apply, on the
+  declaration and on an environment `override`. On a bucket, queue or
+  collection, a value equal to the default is accepted; a D1 database takes
+  `project`, `engine` and empty `labels` only.
+
+  | Kind | Refused |
+  | --- | --- |
+  | `bucket` | `access`, `versioning`, `expire`, `cors`, `encryption`, `labels` |
+  | `queue` | `deadLetter`, `visibility`, `retention`, `ordering`, `encryption`, `labels` |
+  | `collection` | `recovery`, `labels` |
+  | `sqlDatabase` (D1) | `size`, `storage`, `highAvailability`, `backupRetention`, `encryption`, non-empty `labels` |
+
+  Cloudflare Queues dead-letter queues are not managed in this release:
 
   ```text title="Output: axiom infra plan"
   error[AIN201]: Provider fit: deadLetter is not supported by cloudflare for Queues.orders (a Cloudflare queue has no dead-letter queue in this release; remove `deadLetter`)

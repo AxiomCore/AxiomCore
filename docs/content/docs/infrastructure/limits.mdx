@@ -81,8 +81,9 @@ a live one with `AIN231`, which is permanent, not a later release.
 The `cloudflare` provider kind is Experimental and verified on emulators and
 local Workers only. It realises `bucket`, `queue`, `collection`,
 `sqlDatabase` with `SqlEngine.d1` and Worker workloads; any other kind on it
-is `AIN201`. On Cloudflare, `deadLetter` on a queue is refused at apply with
-`AXINFRA_CHANGE_UNSUPPORTED`, a Worker cannot consume a queue, and a backend
+is `AIN201`. On Cloudflare, a property the provider cannot apply (for
+example `deadLetter` or a non-default `visibility` on a queue) is `AIN201`,
+a Worker cannot consume a queue, and a backend
 cannot bind D1 yet. See [Cloudflare](/infrastructure/cloudflare#limits).
 
 `domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any

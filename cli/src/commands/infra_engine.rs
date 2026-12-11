@@ -2112,7 +2112,7 @@ pub(super) async fn cmd_apply_with(
         }
     };
     let sha = change.change_sha256()?.to_hex();
-    let cx = EnvContext::new(plan_doc, env, None)?;
+    let cx = EnvContext::new(plan_doc, env, sel.inst())?;
     // A protected environment refuses fallback A before anything is applied.
     let builds = if destroy { Vec::new() } else { image_warnings(p, env, &change)? };
     let mut notes = notes;

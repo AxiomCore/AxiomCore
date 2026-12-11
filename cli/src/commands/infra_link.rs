@@ -1026,6 +1026,19 @@ pub async fn infra_link(
     }
     if !dry_run {
         write_links(&links)?;
+        // INT10-FIX (C10-25): each `axiomCloud` site's hand-off bundle (the
+        // frontend's built output), which the apply uploads and whose
+        // manifest digest is the site row's `bundleSha256`.
+        if instance.is_none() {
+            let projects: BTreeMap<String, PathBuf> = infra.manifest.projects.iter().map(|(a, r)| (a.clone(), infra.root.join(&r.path))).collect();
+            for (site, place, written) in super::infra_axiom::write_site_bundles(&infra.root, &infra.plan, &projects, &environment)? {
+                if written {
+                    eprintln!("Site bundle for {site}: {place}");
+                } else {
+                    eprintln!("Site {site} not bundled: {place}");
+                }
+            }
+        }
     }
     report(&links, as_json, dry_run)
 }

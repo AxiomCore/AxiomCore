@@ -145,9 +145,56 @@ impl LocalDriver {
             let Some(record) = Self::read_record(&dir)? else { continue };
             let Some(pg) = record.postgres else { continue };
             let port = running_port(&dir.join("data")).unwrap_or(pg.port);
-            return Ok(super::infra_sandbox_local::LocalDatabase { dir, port, database: pg.database });
+            return Ok(super::infra_sandbox_local::LocalDatabase { dir, port, database: pg.database, user: None });
         }
         Err(err(ErrorCategory::Validation, super::infra_sandbox_local::MIGRATION_FAILED, format!("{database_id} has no local server in this environment")))
+    }
+
+    /// The migration runner against `db`, then the row's record (IF10 CLI10-B).
+    async fn record_migration(&self, ctx: &Ctx, desired: &Desired, dir: &Path, db: &super::infra_sandbox_local::LocalDatabase) -> DriverResult<Reconciled> {
+        let (steps, mut attributes) =
+            super::infra_sandbox_local::run_migration(self.hooks.as_deref(), &ctx.ownership.logical_id, &desired.properties, db).await?;
+        let record = Record {
+            format: RECORD_FORMAT.into(),
+            kind: desired.kind,
+            physical_name: desired.identity.physical_name.clone(),
+            owner_hash: owner_hash(&ctx.ownership.project, &ctx.ownership.environment, &ctx.ownership.logical_id),
+            ownership: ctx.ownership.clone(),
+            properties: desired.properties.clone(),
+            postgres: None,
+            port: None,
+        };
+        Self::write_record(dir, &record)?;
+        attributes.extend(workload_attributes(&desired.identity.physical_name));
+        Ok(Reconciled {
+            identity: Identity { kind: desired.kind.as_str().into(), physical_name: record.physical_name.clone(), native_ids: Default::default() },
+            properties: record.properties,
+            attributes,
+            steps,
+            service_grants: Vec::new(),
+            members: Vec::new(),
+        })
+    }
+
+    /// INT10-FIX (C10-25): `migration.<d>` of a local Axiom Cloud sandbox. Its
+    /// `sqlDatabase` is the plane's (approximate), not a local server of this
+    /// driver, so the runner migrates `db`, the plane's placement of it
+    /// ([`infra_axiomcloud_local::LocalCloud::project_database`]); the row
+    /// is recorded here as for a local database.
+    pub async fn reconcile_migration_on(&self, ctx: &Ctx, desired: &Desired, observed: Observed, db: super::infra_sandbox_local::LocalDatabase) -> DriverResult<Reconciled> {
+        emulated_only(ctx)?;
+        if desired.kind != ResourceKind::Migration {
+            return Err(err(ErrorCategory::Validation, "LocalKindUnsupported", format!("{} is not a migration", desired.kind)));
+        }
+        if matches!(observed, Observed::Unowned { .. }) && desired.adoption.is_none() {
+            return Err(err(
+                ErrorCategory::AlreadyExists,
+                "LocalResourceUnowned",
+                format!("{} already exists locally for another owner", desired.identity.physical_name),
+            ));
+        }
+        let dir = self.resource_dir(desired.kind.as_str(), &desired.identity.physical_name)?;
+        self.record_migration(ctx, desired, &dir, &db).await
     }
 
     /// The PostgreSQL `major` tools folder, when installed.
@@ -368,28 +415,7 @@ impl Driver for LocalDriver {
                 ResourceKind::Migration => {
                     let db_id = infra_engine::migration::database_of(&ctx.ownership.logical_id).unwrap_or_default();
                     let db = self.local_database(ctx, &db_id)?;
-                    let (steps, mut attributes) =
-                        super::infra_sandbox_local::run_migration(self.hooks.as_deref(), &ctx.ownership.logical_id, &desired.properties, &db).await?;
-                    let record = Record {
-                        format: RECORD_FORMAT.into(),
-                        kind: desired.kind,
-                        physical_name: desired.identity.physical_name.clone(),
-                        owner_hash: owner_hash(&ctx.ownership.project, &ctx.ownership.environment, &ctx.ownership.logical_id),
-                        ownership: ctx.ownership.clone(),
-                        properties: desired.properties.clone(),
-                        postgres: None,
-                        port: None,
-                    };
-                    Self::write_record(&dir, &record)?;
-                    attributes.extend(workload_attributes(&desired.identity.physical_name));
-                    Ok(Reconciled {
-                        identity: Identity { kind: desired.kind.as_str().into(), physical_name: record.physical_name.clone(), native_ids: Default::default() },
-                        properties: record.properties,
-                        attributes,
-                        steps,
-                        service_grants: Vec::new(),
-                        members: Vec::new(),
-                    })
+                    self.record_migration(ctx, desired, &dir, &db).await
                 }
                 _ => {
                     // IF10 CLI10-B: a stand-in (site, local issuer) keeps one loopback port.
@@ -1198,7 +1224,15 @@ pub(super) fn free_port() -> DriverResult<u16> {
 
 /// A session on the local server, built by the development database path.
 pub(super) async fn connect(dir: &Path, port: u16, database: &str) -> DriverResult<axiom_database::developer::Session> {
-    let args = connection_args(port, database);
+    connect_as(dir, port, database, None).await
+}
+
+/// [`connect`] as `user` (`None`: the local server's superuser).
+pub(super) async fn connect_as(dir: &Path, port: u16, database: &str, user: Option<&str>) -> DriverResult<axiom_database::developer::Session> {
+    let mut args = connection_args(port, database);
+    if let Some(u) = user {
+        args.username = Some(u.to_owned());
+    }
     let connection = database_dev::resolve(&args, "postgresql", dir).map_err(|e| err(ErrorCategory::Validation, "LocalConnection", e.to_string()))?;
     let start = Instant::now();
     loop {

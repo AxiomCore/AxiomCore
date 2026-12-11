@@ -143,6 +143,9 @@ pub struct LocalDatabase {
     pub dir: PathBuf,
     pub port: u16,
     pub database: String,
+    /// INT10-FIX: the login (trust, loopback): `None` is the local server's
+    /// own superuser; the local Axiom Cloud names its cluster's superuser.
+    pub user: Option<String>,
 }
 
 /// Run the migration of `migration.<db>` (module docs).
@@ -166,7 +169,7 @@ pub async fn run_migration(hooks: Option<&Hooks>, migration_id: &str, props: &Pr
     let db_id = infra_engine::migration::database_of(migration_id).unwrap_or_default();
     let workloads = hooks.binds.get(&db_id).cloned().unwrap_or_default();
     let mut steps = Vec::new();
-    let admin = super::infra_local::connect(&db.dir, db.port, &db.database).await?;
+    let admin = super::infra_local::connect_as(&db.dir, db.port, &db.database, db.user.as_deref()).await?;
     let q = |e: axiom_database::Error| err(MIGRATION_FAILED, format!("{migration_id}: {}", e.message));
     // The workload logins first (what users.insert / CREATE ROLE does on a cloud).
     for w in &workloads {
@@ -181,7 +184,7 @@ pub async fn run_migration(hooks: Option<&Hooks>, migration_id: &str, props: &Pr
     }
     // `axiom database migrate` (this CLI) against the local server.
     let cli = hooks.cli.clone().map_or_else(std::env::current_exe, Ok).map_err(|e| err(MIGRATION_FAILED, format!("this CLI's path: {e}")))?;
-    let url = format!("postgres://axiom@127.0.0.1:{}/{}?sslmode=disable", db.port, db.database);
+    let url = format!("postgres://{}@127.0.0.1:{}/{}?sslmode=disable", db.user.as_deref().unwrap_or("axiom"), db.port, db.database);
     let tools = super::infra_local::postgres_tools(17).ok();
     let path = match (tools, std::env::var_os("PATH")) {
         (Some(t), Some(p)) => std::env::join_paths(std::iter::once(t).chain(std::env::split_paths(&p))).ok(),

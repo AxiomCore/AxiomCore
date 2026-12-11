@@ -1501,7 +1501,7 @@ pub async fn run_backend_with(
                 frozen: false,
                 to: None,
                 impact: Default::default(),
-                workload_roles,
+                workload_roles: workload_roles.clone(),
             },
             false,
             None,
@@ -1545,6 +1545,11 @@ pub async fn run_backend_with(
             identity: loaded.compiled.identity,
             operator,
             application,
+            // INT10-FIX (C10-20): the backend's readiness check observes the
+            // database with the same declared workload logins as the migration
+            // above; without them it refused the login `api` and the backend
+            // exited `database_not_ready`.
+            workload_roles,
         };
         private_write(&binding_path, &serde_json::to_vec(&binding)?)?;
         let variable = format!("AXIOM_DATABASE_BINDING_{}", name.to_ascii_uppercase());

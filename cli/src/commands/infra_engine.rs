@@ -2413,6 +2413,7 @@ mod tests {
         test_live(live_env(home.path(), &[("CI", "1")]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
         let fail = dispatch(dir.path(), EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() }).await.err().expect("refused");
         assert_eq!(fail.code, infra_cloudflare::guard::CI_CREDENTIAL_UNSUPPORTED, "{}", fail.message);
+        assert!(!fail.message.contains(infra_cloudflare::guard::CI_CREDENTIAL_UNSUPPORTED), "the code is printed once: {}", fail.message);
         assert!(!server.seen().iter().any(|s| s.method == "GET" && s.target.contains("production.state")), "no state read: {:?}", server.seen());
         // The plan: no token in the environment, no Cloudflare call at all.
         let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.unwrap_or_else(fail_done);

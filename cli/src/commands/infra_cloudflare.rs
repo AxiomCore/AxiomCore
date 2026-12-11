@@ -235,10 +235,18 @@ fn api_for(token: infra_cloudflare::http::ApiToken) -> Result<Arc<dyn Cloudflare
         Err(e) => Err(Fail::new(
             "AXINFRA_PROVIDER_UNBOUND",
             format!(
-                "the Cloudflare API client is not available in this build ({e}): hosted Cloudflare is pending owner certification (DEFERRED-HOST); emulated environments run on local Workers"
+                "the Cloudflare API client is not available in this build ({e}): live Cloudflare environments are not supported in this release; emulated environments run on local Workers"
             ),
         )),
     }
+}
+
+/// A [`Fail`] from an engine error whose text already starts with its code
+/// (`CODE: …`): the code is printed once (VERIFY13).
+fn coded(code: &'static str, e: &impl std::fmt::Display) -> Fail {
+    let text = e.to_string();
+    let message = text.strip_prefix(code).and_then(|t| t.strip_prefix(": ")).map_or(text.clone(), str::to_owned);
+    Fail::new(code, message)
 }
 
 /// The live binding of `cloudflare` provider `id` (declared name `name`):
@@ -256,7 +264,7 @@ pub async fn live_binding(
     ci_run: bool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<LiveCloudflare, Fail> {
-    infra_cloudflare::guard::refuse_ci_apply(ci_run, op == LiveOp::Apply).map_err(|e| Fail::new(e.code(), e.to_string()))?;
+    infra_cloudflare::guard::refuse_ci_apply(ci_run, op == LiveOp::Apply).map_err(|e| coded(e.code(), &e))?;
     let account = account.ok_or_else(|| Fail::new("AIN310", format!("provider {name} has no account in `{}`", penv.name)))?;
     let view = Arc::new(KnownResources::default());
     let Some((token, var)) = infra_cloudflare::http::token_from_env(name, &lookup) else {
@@ -275,7 +283,7 @@ pub async fn live_binding(
         ));
     };
     let api = api_for(token)?;
-    infra_cloudflare::guard::check_account(api.as_ref(), &account).await.map_err(|e| Fail::new(e.code(), e.to_string()))?;
+    infra_cloudflare::guard::check_account(api.as_ref(), &account).await.map_err(|e| coded(e.code(), &e))?;
     let mut driver = CloudflareDriver::new(api).with_state(view.clone());
     if let Some(zone) = zone {
         driver = driver.with_zone(zone);

@@ -26,12 +26,10 @@ pub async fn handle_ls(db_path: &Path) -> Result<()> {
     let db = open_db(db_path)?;
     let mut entries = Vec::new();
 
-    for item in db.iter() {
-        if let Ok((key_bytes, value_bytes)) = item {
-            let key = String::from_utf8_lossy(&key_bytes).to_string();
-            if let Ok(entry) = bincode::deserialize::<CacheEntry>(&value_bytes) {
-                entries.push((key, entry));
-            }
+    for (key_bytes, value_bytes) in db.iter().flatten() {
+        let key = String::from_utf8_lossy(&key_bytes).to_string();
+        if let Ok(entry) = bincode::deserialize::<CacheEntry>(&value_bytes) {
+            entries.push((key, entry));
         }
     }
 
@@ -46,28 +44,25 @@ pub async fn handle_ls(db_path: &Path) -> Result<()> {
 
     loop {
         tui.draw(|f| render_cache_explorer(f, f.size(), &entries, selected))?;
-        if let Some(event) = tui.event_rx.recv().await {
-            match event {
-                crate::tui::Event::Key(key) => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        selected = selected.saturating_add(1).min(entries.len() - 1)
+        if let Some(crate::tui::Event::Key(key)) = tui.event_rx.recv().await {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selected = selected.saturating_add(1).min(entries.len() - 1)
+                }
+                KeyCode::Char('x') => {
+                    // Logic to delete the key from Sled
+                    let (key_to_del, _) = &entries[selected];
+                    db.remove(key_to_del)?;
+                    entries.remove(selected);
+                    if selected >= entries.len() && !entries.is_empty() {
+                        selected = entries.len() - 1;
                     }
-                    KeyCode::Char('x') => {
-                        // Logic to delete the key from Sled
-                        let (key_to_del, _) = &entries[selected];
-                        db.remove(key_to_del)?;
-                        entries.remove(selected);
-                        if selected >= entries.len() && !entries.is_empty() {
-                            selected = entries.len() - 1;
-                        }
-                        if entries.is_empty() {
-                            break;
-                        }
+                    if entries.is_empty() {
+                        break;
                     }
-                    _ => {}
-                },
+                }
                 _ => {}
             }
         }

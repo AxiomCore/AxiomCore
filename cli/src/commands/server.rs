@@ -483,7 +483,7 @@ fn prepare_observation_output(
     Ok((file, path.into()))
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Result<T> {
+fn read<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
     axiom_server::serve::read_json(path, 16_777_216)
         .with_context(|| format!("decode {}", path.display()))
 }

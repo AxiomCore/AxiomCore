@@ -269,7 +269,7 @@ pub async fn live_binding(
     let view = Arc::new(KnownResources::default());
     let Some((token, var)) = infra_cloudflare::http::token_from_env(name, &lookup) else {
         if op == LiveOp::Plan {
-            let driver = Arc::new(PlanOnly::default());
+            let driver = Arc::new(PlanOnly);
             let binding = ProviderBinding::from_plan(plan, penv, id, driver, None, "", &account)?;
             return Ok(LiveCloudflare { binding, view, source: "none (plan from state)".into() });
         }

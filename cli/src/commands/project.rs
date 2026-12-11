@@ -220,7 +220,7 @@ async fn create_project_interactively(
         None => {
             let tier = Select::with_theme(&ColorfulTheme::default())
                 .with_prompt("Project plan")
-                .items(&[
+                .items([
                     "Free (SQLite)",
                     "Pro (PostgreSQL, subscription required before hosting)",
                 ])
@@ -231,7 +231,7 @@ async fn create_project_interactively(
             } else {
                 let choice = Select::with_theme(&ColorfulTheme::default())
                     .with_prompt("Database")
-                    .items(&["PostgreSQL", "SQLite"])
+                    .items(["PostgreSQL", "SQLite"])
                     .default(0)
                     .interact()?;
                 if choice == 0 { "postgres" } else { "sqlite" }

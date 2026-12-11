@@ -100,6 +100,7 @@ impl IRDiff {
 }
 
 impl State {
+    #[allow(clippy::new_without_default)] // State::new reads the auth store and cwd; a Default impl would hide that
     pub fn new() -> Self {
         let auth = crate::auth_store::load_auth_data().unwrap_or_default();
         let current_dir = std::env::current_dir().unwrap_or_default();

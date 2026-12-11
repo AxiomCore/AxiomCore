@@ -11,6 +11,7 @@ use std::{
 };
 
 #[derive(PartialEq, Eq)]
+#[allow(clippy::type_complexity)] // existing type; naming it is a refactor, not a lint fix
 struct PrivateRevision(Vec<(PathBuf, Option<(u64, u64, u64, u64, u64, u64)>)>);
 fn private_revision(root: &Path) -> Result<PrivateRevision> {
     let mut paths = axiom_lib::compiler_sandbox::private_source_paths(root)?;
@@ -65,6 +66,8 @@ async fn prepare(snapshot: &Snapshot, root: &Path, environment: &str) -> Result<
     .await
     .context("protected generation preparation failed")?
 }
+#[allow(clippy::result_large_err)] // boxing the error changes the API
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 pub(super) async fn supervise(
     source: &Path,
     deployment: &Path,

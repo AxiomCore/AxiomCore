@@ -1,7 +1,7 @@
 //! Dashboard captures on the CLI side (data-tools/v1, "CLI: pull, migrate and version
 //! skew"; confirmation C-S6): pull's three-way region comparison and the two mechanical
 //! edits, written under the path rules (security S-5), and the label of capture releases.
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use axiom_cloud::migrations::ReleaseSummary;
 use axiom_database::capture::region::{self, Region};
 use axiom_database::developer::{capture::source_key, capture::migration_path, Release};
@@ -138,7 +138,7 @@ pub(crate) fn plan(chain: &[Release], pulled: &BTreeSet<String>, entry: &str, lo
         }
     }
     for (file, mut list) in edits {
-        list.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+        list.sort_by_key(|b| std::cmp::Reverse(b.0.start));
         let mut out = local[&file].clone();
         let mut floor = usize::MAX;
         for (span, with) in list {

@@ -326,10 +326,8 @@ fn verify_append_log(path: &Path, session: &RuntimeSession) -> Result<()> {
 }
 
 fn read_runtime(path: &Path) -> Result<Vec<u8>> {
-    Ok(
-        axiom_server::serve::read(path, MAX_RUNTIME_EVIDENCE_BYTES as u64)
-            .with_context(|| format!("read bounded runtime evidence {}", path.display()))?,
-    )
+    axiom_server::serve::read(path, MAX_RUNTIME_EVIDENCE_BYTES as u64)
+            .with_context(|| format!("read bounded runtime evidence {}", path.display()))
 }
 
 fn application_name(evidence: &ApplicationEvidence) -> String {

@@ -53,6 +53,7 @@ use infra_engine::EnvContext;
 
 /// The sandbox subcommands.
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)] // boxing a variant changes the type's API
 pub enum SandboxAction {
     /// Start the environment's sandbox, installing the emulator on first use.
     ///

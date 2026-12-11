@@ -947,7 +947,7 @@ pub async fn migrate(args: &MigrateArgs, shell: bool, execute: Option<&str>) -> 
                             &candidate.revision.identity.name,
                             &candidate.revision.identity.version,
                             "validation-failed",
-                            &error.code,
+                            error.code,
                         )
                         .await;
                     private_write(
@@ -1520,7 +1520,7 @@ pub async fn run_backend_with(
         )?;
         let mut application = operator.clone();
         if let Connection::Postgres { url, .. } = &mut application {
-            let role=axiom_lib::database::postgres::objects(&loaded.compiled.contract).into_iter().find_map(|object|{
+            let role=axiom_lib::database::postgres::objects(&loaded.compiled.contract).iter().find_map(|object|{
                 if let axiom_lib::database::postgres::Definition::Role{managed:true,login:true,credential_ref:Some(slot),..}=&object.definition{Some((object.sql_name.clone(),slot.clone()))}else{None}
             }).context("database-backed PostgreSQL requires a declared managed application login role with credentialRef")?;
             let password =

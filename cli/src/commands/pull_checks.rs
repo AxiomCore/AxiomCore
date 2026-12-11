@@ -16,6 +16,7 @@ pub struct Finding {
     pub platform: &'static str,
     pub message: String,
     pub file: PathBuf,
+    #[allow(clippy::type_complexity)] // existing type; naming it is a refactor, not a lint fix
     fix: Option<Box<dyn Fn(&str) -> String>>,
 }
 

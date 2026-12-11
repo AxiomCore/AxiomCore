@@ -72,6 +72,7 @@ fn reference(name: String) -> Value {
 }
 
 /// Builds the export of an environment from its admin views. Every secret becomes a reference.
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 pub fn export(source: Value, settings: &Value, providers: &Value, issuers: &Value, policy: &Policy, webhooks: &Value, hooks: &Value, sms: Option<&Value>) -> Config {
     let settings = SETTINGS.iter().filter_map(|k| settings.get(*k).map(|v| (k.to_string(), v.clone()))).collect::<Map<_, _>>();
     let providers = providers["providers"]

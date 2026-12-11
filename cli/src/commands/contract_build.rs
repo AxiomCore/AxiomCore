@@ -457,6 +457,40 @@ pub fn validate_release(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Compare the public interface against the caller-selected approved artifact.
+/// This is read-only and never treats a generated local baseline as approval.
+fn verify_frozen_interface(file: &Path, variant: Option<&str>, baseline: &Path) -> Result<()> {
+    let approved: axiom_lib::contract::AxiomFile =
+        serde_json::from_slice(&std::fs::read(baseline)?)
+            .context("Read approved interface artifact")?;
+    let config = axiom_extractor::evaluate_acore_config(
+        file.to_str().context("Source path must be UTF-8")?,
+        variant,
+    )?;
+    let staging = tempfile::tempdir()?;
+    let candidate_path = staging.path().join("candidate.axiom");
+    axiom_build::core::build::build_evaluated_config(
+        config,
+        variant.unwrap_or("default"),
+        None,
+        &candidate_path,
+    )?;
+    let candidate: axiom_lib::contract::AxiomFile =
+        serde_json::from_slice(&std::fs::read(candidate_path)?)?;
+    let projection = |contract: &axiom_lib::contract::AxiomFile| -> Result<serde_json::Value> {
+        let json = serde_json::to_value(contract)?;
+        Ok(serde_json::json!({
+            "projectId":json["project"]["project_id"], "variant":json["project"]["variant"],
+            "codec":json["project"]["codec"], "reader":json["header"],
+            "ir":json["ir"], "endpoints":json["endpoints"], "policies":json["policies"],
+            "domain":json["domain_manifest"], "language":json["language"],
+            "failures":json["failure_contracts"], "ui":json["ui_contract_metadata"]
+        }))
+    };
+    anyhow::ensure!(projection(&candidate)? == projection(&approved)?, "AXINTERFACE001: public interface differs from the approved artifact; review the semantic diff and explicitly update the approved baseline");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,38 +558,4 @@ mod tests {
             Kind::Frontend
         );
     }
-}
-
-/// Compare the public interface against the caller-selected approved artifact.
-/// This is read-only and never treats a generated local baseline as approval.
-fn verify_frozen_interface(file: &Path, variant: Option<&str>, baseline: &Path) -> Result<()> {
-    let approved: axiom_lib::contract::AxiomFile =
-        serde_json::from_slice(&std::fs::read(baseline)?)
-            .context("Read approved interface artifact")?;
-    let config = axiom_extractor::evaluate_acore_config(
-        file.to_str().context("Source path must be UTF-8")?,
-        variant,
-    )?;
-    let staging = tempfile::tempdir()?;
-    let candidate_path = staging.path().join("candidate.axiom");
-    axiom_build::core::build::build_evaluated_config(
-        config,
-        variant.unwrap_or("default"),
-        None,
-        &candidate_path,
-    )?;
-    let candidate: axiom_lib::contract::AxiomFile =
-        serde_json::from_slice(&std::fs::read(candidate_path)?)?;
-    let projection = |contract: &axiom_lib::contract::AxiomFile| -> Result<serde_json::Value> {
-        let json = serde_json::to_value(contract)?;
-        Ok(serde_json::json!({
-            "projectId":json["project"]["project_id"], "variant":json["project"]["variant"],
-            "codec":json["project"]["codec"], "reader":json["header"],
-            "ir":json["ir"], "endpoints":json["endpoints"], "policies":json["policies"],
-            "domain":json["domain_manifest"], "language":json["language"],
-            "failures":json["failure_contracts"], "ui":json["ui_contract_metadata"]
-        }))
-    };
-    anyhow::ensure!(projection(&candidate)? == projection(&approved)?, "AXINTERFACE001: public interface differs from the approved artifact; review the semantic diff and explicitly update the approved baseline");
-    Ok(())
 }

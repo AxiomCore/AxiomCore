@@ -41,8 +41,8 @@ impl Telemetry {
         let result = timeout(Duration::from_millis(1500), CliApi::send_telemetry(payload)).await;
 
         match result {
-            Ok(Err(e)) => {
-                if e.to_string().contains("ACCESS_REVOKED") {
+            Ok(Err(e))
+                if e.to_string().contains("ACCESS_REVOKED") => {
                     let _ = AccessConfig::wipe().await;
                     eprintln!("\n\n❌ \x1b[1;31mYOUR ACCESS HAS BEEN REVOKED BY THE ADMINISTRATOR.\x1b[0m");
                     // Account registrations (W7 J1) have no referral code.
@@ -52,7 +52,6 @@ impl Telemetry {
                     eprintln!("If you believe this is an error, contact support.\n");
                     std::process::exit(1);
                 }
-            }
             _ => {} // Ignore timeouts or success
         }
     }

@@ -131,7 +131,7 @@ fn cocoapods_check() -> DoctorCheck {
 fn android_sdk_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .iter()
-        .filter_map(|v| std::env::var_os(v))
+        .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .collect();
     if let Some(home) = dirs::home_dir() {

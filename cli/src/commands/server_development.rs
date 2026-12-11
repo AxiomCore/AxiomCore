@@ -83,6 +83,7 @@ fn files(root: &Path, directory: &Path, out: &mut Vec<PathBuf>, depth: usize) ->
     }
     Ok(())
 }
+#[allow(clippy::type_complexity)] // existing type; naming it is a refactor, not a lint fix
 fn collect(
     root: &Path,
     deployment: &Path,
@@ -98,6 +99,7 @@ fn collect(
 }
 /// Capture source and auxiliary bytes together; candidates never reopen a
 /// mutable fixture/configuration after their fingerprint has been selected.
+#[allow(clippy::type_complexity)] // existing type; naming it is a refactor, not a lint fix
 pub(super) fn collect_inputs(
     root: &Path,
     auxiliary: &[PathBuf],
@@ -153,6 +155,7 @@ pub(super) fn collect_inputs(
     }
     Ok((collected, captured, hex::encode(hash.finalize())))
 }
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 pub(super) async fn compile(
     source_root: &Path,
     source_name: &Path,
@@ -174,9 +177,10 @@ pub(super) async fn compile(
     }
     let result = tokio::time::timeout(
         Duration::from_secs(30),
-        Command::from(axiom_lib::compiler_sandbox::command(
+        Command::from(axiom_lib::compiler_sandbox::command_with_staging(
             std::env::current_exe()?,
             source_root,
+            None,
         )?)
         .current_dir(directory.path())
         .arg("build")
@@ -293,7 +297,7 @@ async fn preflight(snapshot: &Snapshot) -> Result<()> {
     let valid = tokio::time::timeout(
         Duration::from_secs(30),
         Command::new(std::env::current_exe()?)
-            .args(arguments(&snapshot, "validate"))
+            .args(arguments(snapshot, "validate"))
             .kill_on_drop(true)
             .status(),
     )
@@ -393,6 +397,7 @@ pub(super) async fn cancelled(token: &axiom_server::invocation::InvocationCancel
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 pub(super) async fn supervise(
     source: &Path,
     deployment: &Path,

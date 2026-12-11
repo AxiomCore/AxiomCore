@@ -78,7 +78,7 @@ pub async fn handle_diff(
     let output = match format.to_lowercase().as_str() {
         "atom" | "json-atom" => acore_diff::renderers::render_atom(&patch)?,
         "semantic" => acore_diff::renderers::render_semantic_diff(&patch),
-        "changelog" | _ => acore_diff::renderers::render_changelog(&patch),
+        _ => acore_diff::renderers::render_changelog(&patch),
     };
 
     println!("{}", output);

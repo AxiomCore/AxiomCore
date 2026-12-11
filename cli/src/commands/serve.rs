@@ -168,6 +168,7 @@ pub(super) fn load_host_with_resolver(
 }
 
 /// Explicit private configuration; never discovered from an action input.
+#[allow(dead_code)] // no caller today; removing it is out of scope for a lint-only pass
 pub(super) fn attach_delivery(
     contract: &AxiomFile,
     plan: &ServerPlan,

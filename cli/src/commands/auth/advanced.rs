@@ -1660,7 +1660,7 @@ pub async fn sms(args: &AuthArgs, action: &SmsAction) -> Result<()> {
             if let Some(current) = &current {
                 body["revision"] = current.get("sms").unwrap_or(current)["revision"].clone();
             }
-            let kind_changes = current.as_ref().map_or(true, |c| c.get("sms").unwrap_or(c)["credential_kind"] != body["credential_kind"]);
+            let kind_changes = current.as_ref().is_none_or(|c| c.get("sms").unwrap_or(c)["credential_kind"] != body["credential_kind"]);
             if kind_changes && secret.is_none() {
                 return Err(usage("the Twilio secret is required for a new configuration or a credential change: pass --auth-token-stdin or --api-key-secret-stdin"));
             }

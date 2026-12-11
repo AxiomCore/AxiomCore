@@ -418,7 +418,7 @@ fn candidate_shortlist(evidence: &ApplicationEvidence, question: &str) -> Vec<Je
         .collect::<Vec<_>>();
     ranked.sort_by_key(|(score, node)| (Reverse(*score), node.label.clone(), node.id.clone()));
     let relevant = ranked.iter().filter(|(score, _)| *score > 0).count();
-    let take = relevant.max(12).min(MAX_CANDIDATES).min(ranked.len());
+    let take = relevant.clamp(12, MAX_CANDIDATES).min(ranked.len());
     ranked
         .into_iter()
         .take(take)

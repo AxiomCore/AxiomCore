@@ -256,8 +256,8 @@ mod tests {
         axiom_lib::ui_contract::write_lock(&root.join("frontend/axiom.ui.lock.json"), &lock)
             .unwrap();
         let graph = enrich(
-            &root,
-            axiom_lib::application_inspector::inspect_workspace(&root, "test").unwrap(),
+            root,
+            axiom_lib::application_inspector::inspect_workspace(root, "test").unwrap(),
         )
         .unwrap();
         assert!(graph

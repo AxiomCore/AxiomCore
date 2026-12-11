@@ -67,6 +67,8 @@ refuses each one with `AIN112`.
   Experimental and verified on emulators only; see
   [Function workloads](/infrastructure/functions). `WorkloadRuntime.worker` is
   available on a `cloudflare` provider; see [Cloudflare](/infrastructure/cloudflare).
+  Container workloads are provisioned in emulated environments; see
+  [Workloads on containers](/infrastructure/workloads).
 - Reading a frontend's public configuration, other than a contract's base URL,
   from infrastructure outputs (`[configuration.<name>]`). A base URL can be
   read with `baseUrlFrom`; see [Frontend wiring](/infrastructure/frontend-wiring).
@@ -74,19 +76,17 @@ refuses each one with `AIN112`.
   Schedulers and bucket notifications to a queue are available; see
   [Schedules](/infrastructure/schedules) and
   [Upload events](/infrastructure/object-events).
-- Identity providers and sites.
 - `external native` of a curated SaaS type.
-- Provider kinds other than `aws`, `gcp`, `local` and `cloudflare`.
+- Provider kinds other than `aws`, `gcp`, `local`, `cloudflare` and
+  `axiomCloud`. See [Axiom Cloud](/infrastructure/axiom-cloud).
 </StatusNote>
 
 | Refused word or form | Code |
 | --- | --- |
-| `workload` arguments `labels`, `name`, `on`, `options`, `removal`, `renamedFrom`, `runAs` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
 | `external native` of a SaaS type, `external identity` | `AIN112` |
-| `identity`, `site` | `AIN112` |
-| `ProviderKind.axiomCloud`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
+| `ProviderKind.stripe`, `github`, `neon`, `vercel` | `AIN112` |
 | `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |
 

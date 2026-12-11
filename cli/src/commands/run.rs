@@ -245,7 +245,11 @@ pub(super) async fn provision_environment(infra_root: &Path, environment: &str) 
     if std::env::var_os(super::infra_watch::WATCH_CHILD_ENV).is_some() {
         return Ok(());
     }
-    if needs_engine {
+    // INT10 (AXC-LOCAL, DC10-16): an axiomCloud-only environment's sandbox is
+    // the local Axiom Cloud; `axiom run` brings it up (idempotent) unless a
+    // loopback control plane is named (`AXIOM_CLOUD_URL`, e.g. laxiom).
+    let needs_axiom = super::infra_sandbox_axiom::serves(plan) && std::env::var("AXIOM_CLOUD_URL").map_or(true, |v| v.is_empty());
+    if needs_engine || needs_axiom {
         let up = super::infra_sandbox::up(&project, environment).await.map_err(fail)?;
         eprintln!("{}", up.human.trim_end());
         eprintln!("The sandbox keeps running after this command; stop it with `axiom infra sandbox down --env {environment}` in {}.", root.display());

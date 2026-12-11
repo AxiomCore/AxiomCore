@@ -1,0 +1,207 @@
+---
+title: Workloads on containers
+description: Run a backend as a container workload on ECS Fargate, Cloud Run or Axiom hosting, with its size, scaling, ingress, identity, launch configuration and the host-fit checks the link step runs.
+pageType: reference
+---
+
+A `workload` runs one backend project. With `runtime: WorkloadRuntime.container`
+the backend's server image runs on the provider's container service: ECS on
+Fargate for `aws`, Cloud Run for `gcp`, and Axiom hosting for `axiomCloud`.
+Each new version reaches traffic only after it is healthy; see
+[Rollouts and rollback](/infrastructure/rollouts).
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Container workloads are Experimental and are not in any released Axiom CLI
+yet. They have been verified on local cloud emulators, test fakes and local
+processes only, never on a real AWS, Google Cloud or Axiom Cloud account.
+Live `aws` and `gcp` environments are still refused with `AIN112`, so in this
+release a workload runs only in the [sandbox](/infrastructure/sandbox), where
+the backend is one local process. What the sections below say about ECS and
+Cloud Run describes the provider drivers, which were tested against the
+emulators.
+</StatusNote>
+
+## Declare a workload
+
+```acore title="Acore excerpt: infra/main.acore"
+network main()
+registry images(keep: 10)
+sqlDatabase main(project: "database", engine: SqlEngine.postgres17)
+identity users(kind: IdentityKind.userPool)
+
+workload api(
+  backend: "backend",
+  runtime: WorkloadRuntime.container,
+  memory: 1Gi,
+  instances: scale(min: 2, max: 10),
+  ingress: Ingress.internal,
+  network: Networks.main,
+  registry: Registries.images,
+  options: Aws.Ecs.Service(cpu: 512),
+) {
+  bind(resource: "db", to: SqlDatabases.main)
+  bind(resource: "auth", to: Identities.users)
+}
+```
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `backend` | `[projects]` alias | required | A `kind = "backend"` entry (`AIN306`). |
+| `runtime` | `WorkloadRuntime` | required | `container`. |
+| `memory` | `Size` | `512Mi` | `128Mi` to `32Gi`. Must fit the provider's grid; see [Size and CPU](#size-and-cpu). |
+| `instances` | `scale(min:, max:)` | provider default | `min` is the number of instances that always run. `min: 0` on `aws` is `AIN201`. |
+| `ingress` | `Ingress` | `internal` | `none`, `internal` or `public`. A workload an `ingress` routes to keeps `internal`. |
+| `network` | `Networks.<name>` | the managed network | The network the workload's tasks or revisions join. |
+| `registry` | `Registries.<name>` | the only registry | Where its image is pushed. |
+| `runAs` | `String` | a derived role | An existing IAM role (`aws`) or service account (`gcp`) to run as, instead of the derived one. |
+| `options` | `Aws.Ecs.Service(...)` or `Gcp.Run.Service(...)` | none | See [Provider options](#provider-options). |
+| `on`, `name`, `labels`, `removal`, `renamedFrom` | | | As for every resource; see [Common arguments](/infrastructure/declarations#common-arguments). |
+
+`memory`, `instances`, `ingress` and `options` are lowered into the plan's
+workload entry and omitted when they hold their defaults, so an existing plan
+keeps its bytes.
+
+### Size and CPU
+
+| Provider | CPU | Rule |
+| --- | --- | --- |
+| `aws` | `Aws.Ecs.Service(cpu:)`, 256 to 16384 units | `memory` and `cpu` must be a Fargate task size, such as 256 units with `512Mi`, `1Gi` or `2Gi`. Any other pair is `AIN201`. Without `cpu`, any CPU that offers the memory is allowed. |
+| `gcp` | `Gcp.Run.Service(cpu:)`, 1 to 8 | Cloud Run's memory and CPU pairs; any other pair is `AIN201`. |
+| `axiomCloud` | not set | At most `512Mi` and one instance; more is `AIN201`. See [Axiom Cloud](/infrastructure/axiom-cloud). |
+
+### Provider options
+
+| Constructor | Arguments |
+| --- | --- |
+| `Aws.Ecs.Service` | `cpu: Int32` (fixed). `image: String` (fixed): run this image instead of the one built from the plan. |
+| `Gcp.Run.Service` | `cpu: Int32` (fixed). `image: String` (fixed), as above. |
+
+An `image:` that was not built from the plan is `AIN375`: a warning, and an
+error in a protected environment, because nothing proves the image matches
+the backend the plan was linked against.
+
+## What each provider creates
+
+Every name starts with a short hash of the project and the environment name,
+shown here as `ax-<hash>-<env>`.
+
+### On `aws`
+
+| Created | Detail |
+| --- | --- |
+| Cluster | One per environment, shared by its workloads. |
+| Log group | `/axiom/<env>/<workload>`, 30 days. |
+| Task definition | Family `ax-<hash>-<env>-<workload>`. Linux on ARM64, `awsvpc`, port 8080, the image by digest, CPU and memory from the declaration. |
+| Two services | Slots `a` and `b`, each registered with its own target group of the ingress. Only one slot serves; the other has zero tasks except during a rollout. |
+| Scaling | An Application Auto Scaling target from `instances` with CPU target tracking. |
+| Roles | The task role is the workload's identity (below). The execution role may pull from the one repository, write to the one log group and read only the bound secrets. |
+
+Tasks run in the private subnets of the workload's network with no public
+address.
+
+### On `gcp`
+
+| Created | Detail |
+| --- | --- |
+| Cloud Run service | `ax-<hash>-<env>-<workload>`, the image by digest, Direct VPC egress to private ranges, network tag `wl-<workload>`. |
+| Probes | A startup probe and a readiness probe on `/_axiom/ready`; no liveness probe. |
+| Invocation | Routed by an ingress: reached only through the load balancer. `ingress: public`: anyone may invoke it. `ingress: none`: internal only. |
+| Database proxy | With a bound Cloud SQL database, the Cloud SQL Auth Proxy runs as a sidecar that starts first. |
+
+### On `axiomCloud`
+
+The backend is deployed to Axiom hosting. A new release is uploaded, its
+health is checked, and only then is it activated. See
+[Axiom Cloud](/infrastructure/axiom-cloud).
+
+## The workload's identity
+
+Each workload gets its own role (`aws`) or service account (`gcp`). Its id in
+state is `identity.$workload.<workload>`; the `$` keeps it apart from an
+[`identity`](/infrastructure/identity) you declare, so a workload and an
+identity can share a name. On `aws` the role trusts `ecs-tasks.amazonaws.com`
+only for this account's tasks; on `gcp` the Cloud Run service runs as the
+service account. The plan shows the change as an authority change, which
+needs `--allow-authority-increase` in a live environment.
+
+## Launch configuration
+
+The link step writes the container's launch configuration for each
+environment. Values reach the container like this:
+
+| Value | On `aws` | On `gcp` |
+| --- | --- | --- |
+| Non-secret outputs, such as a queue URL | Environment variables | Environment variables |
+| Secrets | A reference to the Secrets Manager ARN; ECS resolves it at start | A reference to a pinned Secret Manager version |
+| Database login | An IAM token, signed with the task role, refreshed every 10 minutes | A login through the Auth Proxy sidecar, with no password |
+| Identity | Issuer, audience and JWKS URL of the bound identity | Same |
+
+No secret value passes through the plan, the state or the engine.
+
+A workload whose backend has background delivery (jobs, consumers) runs in
+the `http+delivery` launch role: the pollers run in the same tasks, so
+`instances.min` must be at least 1. On Cloud Run the service also gets CPU
+that is not throttled between requests, and the plan shows the cost note.
+
+## Host fit
+
+`axiom infra plan` and `axiom infra link` check that the backend can run on
+the host before any change. A misfit stops the command; nothing is created.
+
+| Code | Raised when |
+| --- | --- |
+| `AIN360` | The target the workload needs is not available. |
+| `AIN361` | The host cannot honour a requirement of the backend, such as more than one replica or more than 512 MiB on Axiom hosting. |
+| `AIN362` | A binding needs an adapter the host does not have. |
+| `AIN364` | A bound resource is reachable only inside another provider's network. |
+| `AIN365` | Instance-local state (local uploads, in-memory cache or coordination) with more than one instance, or local uploads on a host with no local disk. |
+| `AIN366` | An action's timeout is longer than the gateway allows. |
+| `AIN367` | Background delivery on a host that serves HTTP only. |
+| `AIN368` | A route uses a transport the gateway does not carry. |
+| `AIN369` | An action accepts a larger request than the gateway carries. |
+| `AIN370` | Warning: actions that use the sandbox admit one call per instance, so concurrency is set to 1. |
+| `AIN375` | The image was not built from this plan (see [Provider options](#provider-options)). |
+
+The gateway limits used by these checks are assumptions taken from the
+providers' documentation, not measured on a real account:
+
+| Host | Request timeout | Request size |
+| --- | --- | --- |
+| ECS behind the load balancer | 60 s idle timeout | |
+| Cloud Run | 300 s | 32 MiB |
+| Axiom hosting | | 1 MiB |
+
+## In the sandbox
+
+In an emulated environment the workload row is `localEngine`: the backend
+runs as one local process that `axiom run` starts, on every provider. The
+fidelity report says so:
+
+```text title="Fidelity note"
+Rollout was not exercised in the sandbox; the backend runs as one local process.
+```
+
+## Verified on emulators only
+
+Verified:
+
+- the ECS cluster, task definition, two slot services, scaling target, log
+  group and roles on the AWS emulator: re-apply makes no change, drift is
+  found and repaired, destroy is clean, and an invalid Fargate pair is
+  refused before any call;
+- the Cloud Run service, probes, sidecar order, invocation rules and drift
+  repair against a test fake that probes real local processes, and create,
+  read and delete on the Google Cloud emulator;
+- the host-fit checks and the launch configuration, against golden files.
+
+Not verified: tasks or revisions starting and serving on a real account, the
+sidecar start order and the 10-second shutdown grace on Cloud Run, and the
+gateway limits.
+
+## Related
+
+- [Rollouts and rollback](/infrastructure/rollouts)
+- [Databases and migrations](/infrastructure/databases)
+- [Identity](/infrastructure/identity)
+- [Link and run](/infrastructure/link)
+- [Error codes](/reference/error-codes#containers-databases-identity-and-sites)

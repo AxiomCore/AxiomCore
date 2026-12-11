@@ -54,6 +54,12 @@ pub mod infra_sandbox_cloud;
 // IF17 (SP-3, SP-8): SaaS provider credentials, bindings and liveOnly rows.
 pub mod infra_saas;
 pub mod infra_ci_login;
+pub mod infra_rollback;
+// IF10 (DC10-15): the axiomCloud provider binding.
+pub mod infra_axiom;
+pub mod infra_sandbox_local;
+pub mod site_server;
+pub mod infra_sandbox_axiom;
 pub mod infra_seed;
 pub mod engine_manifest;
 pub mod infra_metric_pump;

@@ -8,7 +8,9 @@ pageType: reference
 prints the change set: the resources to create, update, replace or delete,
 the risks that need your approval and the workloads' authority changes.
 `axiom infra apply` carries the change set out and records the result in
-local state. `drift`, `dns`, `outputs`, `status` and `destroy` complete the set.
+local state. `drift`, `dns`, `outputs`, `status` and `destroy` complete the set, and
+`rollback` moves a workload back to its previous version (see
+[Rollouts and rollback](/infrastructure/rollouts#axiom-infra-rollback)).
 
 <StatusNote status="experimental" title="Experimental, not yet released">
 These commands are Experimental and are not in any released Axiom CLI yet.
@@ -40,6 +42,7 @@ axiom infra destroy [OPTIONS]
 axiom infra dns [OPTIONS]
 axiom infra outputs [OPTIONS]
 axiom infra status [OPTIONS]
+axiom infra rollback [OPTIONS] <WORKLOAD>
 ```
 
 ## Before you start
@@ -358,6 +361,58 @@ The apply still succeeds, and its output names what awaits validation.
 An `apply` holds the sandbox lock, so `axiom infra sandbox up`, `reset`,
 `down` and `destroy` wait for it to finish, and it waits for them.
 
+### Apply phases and progress
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Apply phases are Experimental and have been verified on emulators only:
+local cloud emulators, test fakes and local processes, never a real cloud
+account.
+</StatusNote>
+
+A change set with a workload or a database migration in it is applied in
+seven steps, in this order. Each step starts only when the one before it has
+finished.
+
+| Step | What runs |
+| --- | --- |
+| 1/7 `widen` | Network rules and workload identities gain what the new versions need. The old rules and grants stay, so the running version keeps its access. |
+| 2/7 `data` | Databases, user identities, secrets, registries, images, certificates, sites and every other supporting resource. |
+| 3/7 `migrate` | The `migration.<database>` rows: each changed schema is migrated. See [Databases and migrations](/infrastructure/databases#migrations). |
+| 4/7 `rollout` | Workloads roll out. See [Rollouts and rollback](/infrastructure/rollouts). |
+| 5/7 `route` | Ingress and hostname changes that depend on the new versions. On `aws`, a workload behind an ingress rolls out here, after its target groups exist. |
+| 6/7 `narrow` | Network rules and grants that no running version needs any more are removed. |
+| 7/7 `delete` | Resources that left the project are deleted. Migration rows are never deleted. |
+
+A failure stops the apply after its step. A failed migration means no
+workload rolls out; a failed rollout means no routing changes. In both cases
+nothing is narrowed or deleted, and the running version keeps serving. When a
+resource that the narrowing depends on did not finish, narrowing waits for the
+next apply, and the old rules stay in place until then.
+
+`plan` and `apply` print the order as one `Apply order:` line, with the rows
+of each step. While `apply` runs, it prints each step's header, numbered out
+of seven, followed by one line per row (`create`, `update`, `narrow`,
+`delete` and so on) on stderr as the row starts. Set
+`AXIOM_INFRA_PROGRESS=0` to silence those lines. At the end, `apply` prints
+the report:
+
+```text title="Output (excerpt): axiom infra apply"
+Apply phases:
+  1/7 widen
+    update network.main → applied
+  2/7 data
+    create sqlDatabase.main → applied
+  3/7 migrate
+    update migration.main → applied
+  4/7 rollout
+    update workload.api → applied
+```
+
+When the apply stopped, the report ends with the step it stopped in, why,
+and which steps were skipped. With `--json`, the object adds `steps` (one
+`{phase, phaseNumber, resource, what, outcome}` per row, in order) and
+`stoppedIn` (the name of the step that failed, when one did).
+
 ### Apply from `axiom run`
 
 `axiom run` in a backend that imports the infrastructure project plans its
@@ -523,4 +578,6 @@ sandbox's keys.
 - [Environment instances](/infrastructure/instances)
 - [Cost estimates](/infrastructure/cost-estimates)
 - [Commands](/infrastructure/cli)
+- [Rollouts and rollback](/infrastructure/rollouts)
+- [Databases and migrations](/infrastructure/databases)
 - [Error codes](/reference/error-codes#infrastructure-engine-and-sandbox-codes-axinfra)

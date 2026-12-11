@@ -628,6 +628,77 @@ pub(super) async fn refresh_secret_versions(p: &Project, env: &str, endpoint: En
     Ok(changed)
 }
 
+/// GCP counterpart of [`refresh_secret_versions`] (INT10). An emulated GCP
+/// environment has no seeds (they load into the AWS sandbox only), so a GCP
+/// secret is created empty and link refuses it (AIN342) until a version is
+/// added in the emulator. A later no-op apply keeps the row's attributes, so
+/// this pins each GCP secret's latest version in `outputs.json`: metadata
+/// only (`versions/latest`, never `:access`), from the loopback emulator
+/// named by `AXIOM_INFRA_GCP_ENDPOINT`. `Ok(false)` when there is nothing to
+/// do (not emulated, no emulator, no GCP secret, no outputs).
+pub(super) async fn refresh_gcp_secret_versions(p: &Project, env: &str) -> Result<bool, Fail> {
+    let emulated = p.plan().environments.iter().any(|e| e.name == env && e.mode == infra_model::enums::Mode::Emulated);
+    let Some(endpoint) = std::env::var(super::infra_engine::GCP_ENDPOINT_ENV).ok().filter(|v| !v.is_empty()) else { return Ok(false) };
+    let root = p.root();
+    if !emulated || !root.join(".axiom/infrastructure/state").is_dir() {
+        return Ok(false);
+    }
+    let url = reqwest::Url::parse(&endpoint).map_err(|e| Fail::new("AXINFRA_CLI", format!("{}: {e}", super::infra_engine::GCP_ENDPOINT_ENV)))?;
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1")) {
+        return Ok(false);
+    }
+    let cx = EnvContext::new(p.plan(), env, None)?;
+    let Some(state) = p.store()?.read(&cx.env_key)? else { return Ok(false) };
+    let secrets: Vec<&StateRow> =
+        state.resources.iter().filter(|r| r.kind == ResourceKind::Secret && r.provider_kind == ProviderKind::Gcp).collect();
+    if secrets.is_empty() {
+        return Ok(false);
+    }
+    let dir = super::infra_link::environment_dir(root, env, None);
+    let Some(mut outputs) = super::infra_link::read_outputs(&dir).map_err(|e| Fail::new("AXINFRA_CLI", e.to_string()))? else { return Ok(false) };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| Fail::new("AXINFRA_CLI", e.to_string()))?;
+    let base = endpoint.trim_end_matches('/');
+    let mut changed = false;
+    for row in secrets {
+        let Some(name) = row.native_ids.get("name") else { continue };
+        let response = client
+            .get(format!("{base}/v1/{name}/versions/latest"))
+            .send()
+            .await
+            .map_err(|e| Fail::new("AXINFRA_CLI", format!("{}: versions/latest: {e}", row.id)))?;
+        let current = if response.status().is_success() {
+            let body: serde_json::Value = serde_json::from_slice(&response.bytes().await.unwrap_or_default()).unwrap_or_default();
+            let last = body["name"].as_str().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_owned();
+            if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) && !last.starts_with('0') { last } else { String::new() }
+        } else {
+            String::new()
+        };
+        let value = TypedValue::String(current);
+        match outputs.attributes.binary_search_by(|a| (a.resource.as_str(), a.attribute.as_str()).cmp(&(row.id.as_str(), "version"))) {
+            Ok(i) if outputs.attributes[i].value == value => {}
+            Ok(i) => {
+                outputs.attributes[i].value = value;
+                changed = true;
+            }
+            Err(i) => {
+                outputs.attributes.insert(
+                    i,
+                    axiom_lib::infrastructure::outputs::AttributeValue { resource: row.id.clone(), attribute: "version".into(), value },
+                );
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let bytes = outputs.to_canonical_bytes().map_err(|e| Fail::new("AXINFRA_CLI", e.to_string()))?;
+        super::infra_engine::write_private(&dir.join("outputs.json"), &bytes)?;
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

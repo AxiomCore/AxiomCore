@@ -1487,6 +1487,7 @@ mod tests {
             frozen: false,
             to: None,
             impact: Default::default(),
+            workload_roles: Vec::new(),
         }
     }
     fn pull_args(root: &Path) -> PullArgs {

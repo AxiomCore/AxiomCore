@@ -106,7 +106,9 @@ An interpolation whose placeholders are all known, such as
 | `module shop.infra` | any file, at most once | Optional. |
 | `import "path.acore"` | any file | See [Manifest](/infrastructure/manifest#entry-file-and-imports). |
 | `use infrastructure Alias from "alias"` | any file, top level | Imports an infrastructure package declared in the manifest. See [Cross-project imports](/infrastructure/cross-project). |
-| `workload name(...) { bind(...) }` | top level | See [Declare a workload](/infrastructure/link#declare-a-workload). |
+| `workload name(...) { bind(...) }` | top level | See [Declare a workload](/infrastructure/link#declare-a-workload) and [Workloads on containers](/infrastructure/workloads). |
+| `identity name(...)` | top level | See [Identity](/infrastructure/identity). |
+| `site name(...)` | top level | See [Sites](/infrastructure/sites). |
 | `scheduler name(...)` | top level | See [Schedules](/infrastructure/schedules). |
 | `notify(from:, events:, to:)` | top level | See [Upload events](/infrastructure/object-events). |
 
@@ -119,7 +121,7 @@ provider analytics(kind: ProviderKind.gcp)
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `kind` | `ProviderKind` | yes | | `aws`, `gcp`, `local` (see [Local development](/infrastructure/local-development)) or `cloudflare` (Experimental; see [Cloudflare](/infrastructure/cloudflare)). |
+| `kind` | `ProviderKind` | yes | | `aws`, `gcp`, `axiomCloud` (see [Axiom Cloud](/infrastructure/axiom-cloud)), `local` (see [Local development](/infrastructure/local-development)) or `cloudflare` (Experimental; see [Cloudflare](/infrastructure/cloudflare)). |
 | `default` | `Bool` | no | `true` when it is the only provider, else `false` | With two or more providers exactly one must say `default: true`. |
 
 A project with managed resources and no provider, or with several providers and
@@ -147,8 +149,10 @@ exactly where an override is, plus provider settings.
 
 ## Resource kinds
 
-Nine resource kinds are available. Each registers its name in a namespace and
-appears in the contract with a logical id such as `bucket.uploads`.
+Nine resource kinds are described here. Each registers its name in a
+namespace and appears in the contract with a logical id such as
+`bucket.uploads`. `identity` and `site` have their own pages:
+[Identity](/infrastructure/identity) and [Sites](/infrastructure/sites).
 
 Five more kinds place and expose workloads: `network`, `ingress`, `hostname`,
 `certificate` and `registry`. They are Experimental, verified on emulators
@@ -262,7 +266,8 @@ A managed PostgreSQL database for an Acore database project. Namespace
 
 Attributes: `id`, `host`, `port`, `databaseName` and `credential`.
 `credential` is a secret reference, not a value: it cannot be used in an
-output (`AIN264`).
+output (`AIN264`). How each provider realises the database, and how its
+migrations run, is on [Databases and migrations](/infrastructure/databases).
 
 ### `secret`
 
@@ -304,8 +309,12 @@ constructor argument is `AIN204`. Every argument is optional. Arguments marked
 | `Gcp.Firestore.Collection` | `collection` on `gcp` | `shareDatabase: String` (fixed). Collections in one environment with the same value share one Firestore database instead of each getting its own. |
 | `Aws.ElastiCache.Cache` | `cache` on `aws` | `nodeType: String`. |
 | `Gcp.Memorystore.Cache` | `cache` on `gcp` | `nodeType: String`. |
-| `Aws.Rds.Instance` | `sqlDatabase` on `aws` | `instanceClass: String`. |
-| `Gcp.CloudSql.Instance` | `sqlDatabase` on `gcp` | `tier: String`. `edition: Gcp.CloudSql.Edition`. |
+| `Aws.Rds.Instance` | `sqlDatabase` on `aws` | `instanceClass: String`. `workloadAuth: WorkloadAuth`, `iam` (default) or `password`; see [How the workload logs in](/infrastructure/databases#how-the-workload-logs-in). |
+| `Gcp.CloudSql.Instance` | `sqlDatabase` on `gcp` | `tier: String`. `edition: Gcp.CloudSql.Edition`. `workloadAuth: WorkloadAuth`, as above. |
+| `Axiom.Database` | `sqlDatabase` on `axiomCloud` | `tier: Axiom.DatabaseTier`, `free` (default) or `pro`. |
+| `Aws.Ecs.Service` | `workload` on `aws` | `cpu: Int32`, `image: String`. See [Workloads on containers](/infrastructure/workloads#provider-options). |
+| `Gcp.Run.Service` | `workload` on `gcp` | `cpu: Int32`, `image: String`. |
+| `Aws.Cognito.UserPool` | `identity` on `aws` | `domainPrefix: String`. `mfa: Aws.Cognito.Mfa`. See [Identity](/infrastructure/identity). |
 | `Gcp.SecretManager.Secret` | `secret` on `gcp` | `locations: List<String>` (fixed; absent means automatic replication). |
 | `Gcp.Kms.Key` | `encryptionKey` on `gcp` | `keyRing: String` (fixed). `protection: Gcp.Kms.Protection` (fixed). |
 
@@ -342,7 +351,7 @@ nearest member suggested.
 
 | Enum | Members |
 | --- | --- |
-| `ProviderKind` | `aws`, `gcp`, `local`, `cloudflare` |
+| `ProviderKind` | `aws`, `gcp`, `local`, `cloudflare`, `axiomCloud` |
 | `EnvironmentMode` | `live`, `emulated` |
 | `RemovalPolicy` | `destroy`, `retain`, `protect` |
 | `BucketAccess` | `private`, `publicRead` |
@@ -362,6 +371,11 @@ nearest member suggested.
 | `Ingress` | `none`, `internal`, `public` |
 | `AwsNat` | `single`, `regional`, `none` |
 | `GcpEgress` | `privateRangesOnly`, `allTraffic` |
+| `IdentityKind` | `userPool`, `axiomAuth` |
+| `SignIn` | `emailPassword`, `google` |
+| `WorkloadAuth` | `iam`, `password` |
+| `Aws.Cognito.Mfa` | `off`, `optional`, `on` |
+| `Axiom.DatabaseTier` | `free`, `pro` |
 
 Other `ProviderKind` members are recognised and refused with `AIN112`.
 

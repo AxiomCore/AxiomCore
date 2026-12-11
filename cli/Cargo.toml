@@ -65,6 +65,10 @@ http1 = { package = "http", version = "1.4" }
 infra-saas = { path = "../../axiom-infra/crates/infra-saas" }
 # Driver impls (the native-type wrapper) use the engine's async trait.
 async-trait = "0.1"
+# IF10 (DC10-15): the axiomCloud driver, bound to the user's session.
+infra-axiomcloud = { path = "../../axiom-infra/crates/infra-axiomcloud" }
+# IF10 (DC10-16): the local Axiom Cloud as the sandbox of axiomCloud-only environments.
+infra-axiomcloud-local = { path = "../../axiom-infra/crates/infra-axiomcloud-local" }
 
 # UI Core
 ratatui = "0.26"
@@ -112,6 +116,7 @@ reqwest = { version = "0.11", features = ["json", "rustls-tls", "stream"] }
 axum = "0.7"
 tower-http = { version = "0.5", features = ["cors"] }
 mime_guess = "2"
+async-trait = "=0.1.92"
 zip = "0.6"
 tempfile = "3.8"
 dotenvy = "0.15"
@@ -131,6 +136,8 @@ libc = "0.2"
 # IF17: the loopback vendor fakes for tests/infra_saas_cli.rs.
 infra-saas = { path = "../../axiom-infra/crates/infra-saas", features = ["fake"] }
 # IF17 SAAS-SECRET: the engine harness (fake cloud driver for secret rows).
+# IF10 CLI10-A: the engine's fake driver and plan builder for the apply
+# phase and rollback command tests.
 infra-engine = { path = "../../axiom-infra/crates/infra-engine", features = ["testing"] }
 
 [target.'cfg(unix)'.dev-dependencies]

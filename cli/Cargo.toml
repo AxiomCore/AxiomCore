@@ -63,8 +63,6 @@ infra-cloudflare = { path = "../../axiom-infra/crates/infra-cloudflare" }
 http1 = { package = "http", version = "1.4" }
 # IF17 (SP-3, SP-4): SaaS provider drivers (Stripe, GitHub, Neon, Vercel).
 infra-saas = { path = "../../axiom-infra/crates/infra-saas" }
-# Driver impls (the native-type wrapper) use the engine's async trait.
-async-trait = "0.1"
 # IF10 (DC10-15): the axiomCloud driver, bound to the user's session.
 infra-axiomcloud = { path = "../../axiom-infra/crates/infra-axiomcloud" }
 # IF10 (DC10-16): the local Axiom Cloud as the sandbox of axiomCloud-only environments.

@@ -1739,7 +1739,7 @@ pub async fn relink_environment_with(root: &Path, environment: &str, outputs: &O
             target: TargetClass::Development,
             plan_mode: false,
         };
-        match link_job_with(&job, Some(outputs)) {
+        match link_job_with(&job, Some(outputs), &HostedEgress::default()) {
             Ok(l) => {
                 done.linked.push(w.id.clone());
                 links.push(l);

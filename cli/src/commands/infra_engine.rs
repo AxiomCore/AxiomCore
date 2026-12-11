@@ -909,6 +909,8 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 let env_key = infra_model::identity::environment_key(env, None);
                 let states: Vec<State> = p.store()?.read(&env_key)?.into_iter().collect();
                 let b = super::infra_cloudflare::emulated_binding(plan, penv, &prov.id, p.root(), &states, local.clone())?;
+                t.providers.insert(prov.id.clone(), b);
+            }
             // IF10 (DC10-16): an emulated environment whose sandbox is the
             // local Axiom Cloud: the plane's own session; workload and
             // migration rows on the local engine.
@@ -2260,7 +2262,7 @@ pub(super) async fn cmd_apply_with(
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
     // IF10 hand-off (CLI10-A): image/package digests, schema digests and
     // site content digests, the same inputs the change set was planned with.
-    req.release = if destroy { None } else { with_launch(p, env, release(p, env, store.read(&cx.env_key)?.as_ref())?).await? };
+    req.release = if destroy { None } else { with_launch(p, env, release(p, env, store.as_dyn().read(&cx.env_key)?.as_ref())?).await? };
     req.wait = wait.then(|| WaitPolicy { ceiling_ms: sel.wait_ceiling_ms, ..WaitPolicy::default() });
     req.driven = tofu.map(|r| r as &dyn infra_engine::DrivenRoots);
     // IF14 instances: one clock for the expiry and the approval record; a
@@ -2542,7 +2544,7 @@ pub(super) async fn cmd_apply_with(
         }
     }
     if relinks {
-        let after = std::fs::read(p.env_dir(env).join("outputs.json")).ok();
+        let after = std::fs::read(p.instance_dir(env, sel.inst()).join("outputs.json")).ok();
         let stale = infra_link::stale_links(p.infra(), env).map(|v| !v.is_empty()).unwrap_or(true);
         if after != outputs_before || stale {
             match post_apply_relink(p, env).await {
@@ -3119,13 +3121,13 @@ fn relink_hook(p: &Project, env: &str, run: Option<&Running>) -> infra_engine::a
 /// Would `axiom infra link --env <env>` succeed now (every declared workload
 /// links with the environment's current outputs)? Writes nothing.
 async fn link_would_succeed(p: &Project, env: &str) -> bool {
-    let Ok(Some(outputs)) = infra_link::read_outputs(&p.env_dir(env)) else { return false };
+    let Ok(Some(outputs)) = infra_link::read_outputs(&p.instance_dir(env, None)) else { return false };
     matches!(infra_link::relink_environment_with(&p.infra().root, env, &outputs, false).await, Ok(d) if d.refused.is_empty())
 }
 
 /// The link after an apply (ruling L10-LINK-1), with the outputs it wrote.
 async fn post_apply_relink(p: &Project, env: &str) -> anyhow::Result<infra_link::Relinked> {
-    let Some(outputs) = infra_link::read_outputs(&p.env_dir(env))? else { return Ok(infra_link::Relinked::default()) };
+    let Some(outputs) = infra_link::read_outputs(&p.instance_dir(env, None))? else { return Ok(infra_link::Relinked::default()) };
     infra_link::relink_environment(&p.infra().root, env, &outputs).await
 }
 

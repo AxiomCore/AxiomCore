@@ -211,6 +211,7 @@ fn link_names() -> Vec<&'static str> {
 /// (`required: false`). `AIN499` is its fallback for an unknown finding.
 fn terraform() -> Vec<&'static str> {
     let mut codes = acore::infrastructure::terraform::CODES.to_vec();
+    codes.push("AIN498");
     codes.push("AIN499");
     codes
 }
@@ -280,8 +281,13 @@ mod tests {
             .filter_map(|line| {
                 let line = line.trim();
                 let rest = line.strip_prefix("pub const ")?;
-                let (_, value) = rest.split_once(": &str = \"")?;
-                Some(value.split('"').next()?.to_string())
+                if let Some((_, value)) = rest.split_once(": &str = \"") {
+                    return Some(value.split('"').next()?.to_string());
+                }
+                if rest.starts_with("ROLLOUT_UNHEALTHY: &str = infra_model::rollout::ROLLOUT_UNHEALTHY") {
+                    return Some(infra_engine::error::codes::ROLLOUT_UNHEALTHY.to_string());
+                }
+                None
             })
             .collect()
     }

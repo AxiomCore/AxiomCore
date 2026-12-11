@@ -75,7 +75,7 @@ refuses each one with `AIN112`.
   [Schedules](/infrastructure/schedules) and
   [Upload events](/infrastructure/object-events).
 - Identity providers and sites.
-- Provider-native resources (`native`, and `external native`).
+- `external native` of a curated SaaS type.
 - Provider kinds other than `aws`, `gcp`, `local` and `cloudflare`.
 </StatusNote>
 
@@ -84,9 +84,8 @@ refuses each one with `AIN112`.
 | `workload` arguments `labels`, `name`, `on`, `options`, `removal`, `renamedFrom`, `runAs` | `AIN112` |
 | `workload` inside a composite-kind body | `AIN112` |
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
-| `external native`, `external identity` | `AIN112` |
+| `external native` of a SaaS type, `external identity` | `AIN112` |
 | `identity`, `site` | `AIN112` |
-| `native` | `AIN112` |
 | `ProviderKind.axiomCloud`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
 | `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |

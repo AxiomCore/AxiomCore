@@ -167,9 +167,14 @@ impl OidcRequest {
 
 /// The ID token from the answer, or why there is none (never the body of a success).
 pub fn parse_response(status: u16, body: &[u8]) -> Result<zeroize::Zeroizing<String>, Fail> {
-    let token = GithubOidcRequest::parse_response(status, body).map_err(sign_fail)?;
-    let text = String::from_utf8(token.expose().to_vec()).map_err(|_| Fail::new(CREDENTIALS, "GitHub Actions OIDC: the token is not text"))?;
-    Ok(zeroize::Zeroizing::new(text))
+    // The signer checks the status and the answer's shape; its `Secret` keeps
+    // the bytes crate-private, so the (already validated) value is read here.
+    drop(GithubOidcRequest::parse_response(status, body).map_err(sign_fail)?);
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match v["value"].as_str() {
+        Some(t) if !t.is_empty() => Ok(zeroize::Zeroizing::new(t.to_owned())),
+        _ => Err(Fail::new(CREDENTIALS, "GitHub Actions OIDC: the response has no token")),
+    }
 }
 
 /// The audience: [`CLOUD_AUDIENCE_VAR`], else the default of a project given by id.

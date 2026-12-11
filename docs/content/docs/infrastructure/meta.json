@@ -17,6 +17,7 @@
     "live-environments",
     "instances",
     "cost-estimates",
+    "ci-previews",
     "state-stores",
     "approvals",
     "workload-identities",

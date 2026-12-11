@@ -293,20 +293,16 @@ with the same code; the hosted state service is Coming soon.
 
 ## Pull-request previews in CI
 
-{/* CI-STUB: this section is a placeholder. It is replaced when the CI commands are documented. Keep the heading. */}
-
-<StatusNote status="coming-soon" title="Coming soon">
-Running one instance per pull request from CI, with a single pull-request
-comment that shows the change set, authority, risks and cost, is documented
-in a later update of this page.
-</StatusNote>
-
-{/* CI-STUB-END */}
+`axiom infra ci run` applies the instance `pr-<number>` when a pull request
+is opened or pushed, destroys it with the list pass when the pull request
+closes, and sweeps expired instances on a schedule. Fork pull requests are
+planned only. See [Pull-request previews in CI](/infrastructure/ci-previews).
 
 ## Related
 
 - [Environments](/infrastructure/environments)
 - [Plan and apply](/infrastructure/plan-and-apply)
+- [Pull-request previews in CI](/infrastructure/ci-previews)
 - [Cost estimates](/infrastructure/cost-estimates)
 - [State stores](/infrastructure/state-stores)
 - [Sandbox](/infrastructure/sandbox)

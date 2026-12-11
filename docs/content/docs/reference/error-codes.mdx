@@ -633,6 +633,18 @@ These codes come from commands on an [environment instance](/infrastructure/inst
 | `AXINFRA_INSTANCE_CAP` | `{key}` would be instance `{n}` of a template with max `{max}`; destroy one first (`{keys}`); nothing was planned or applied. Raised before any provider call | Destroy an instance, or run `axiom infra instance sweep` to remove expired ones. Expired instances count until they are destroyed. See [The instance cap](/infrastructure/instances#the-instance-cap). |
 | `AXINFRA_INSTANCE_LEFTOVER` | `{key}` is not empty after destroy; its state is kept, run destroy again: `{kind}` `{name}` (`{provider}`), … | Find out why the named resources were not deleted, then run the same `destroy` again. It repeats the provider listing. See [Destroy an instance](/infrastructure/instances#destroy-an-instance). |
 
+### Pull-request previews in CI
+
+`axiom infra ci run`, `ci comment` and `ci render` print these codes. See
+[Pull-request previews in CI](/infrastructure/ci-previews).
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_CI_EVENT_REFUSED` | `pull_request_target` runs with the base repository's secrets on the pull request's code; run infrastructure review on `pull_request` | Trigger the workflow on `pull_request`. |
+| `AXINFRA_CI_EVENT_INVALID` | no event: pass --event or set GITHUB_EVENT_PATH; no event name: pass --event-name or set GITHUB_EVENT_NAME; the event payload is not a JSON object; a `{name}` event has no pull_request object; or the pull request has no number | Run the command inside GitHub Actions, or pass `--event` and `--event-name` with a GitHub event payload. |
+| `AXINFRA_CI_GITHUB` | GITHUB_TOKEN is not set (the workflow needs `pull-requests: write`); GITHUB_API_URL is not a URL, or must be https; or `{method} {path}`: HTTP `{status}` `{message}` after the retries | Give the job `pull-requests: write` and `issues: write`, and check `GITHUB_API_URL`. |
+| `AXINFRA_CI_COMMENT_MISMATCH` | the comment shows change set `{a}`, not `{b}`; the comment's authority rows (`{n}`) are not the change set's (`{m}`); or the applied change set is not the planned one | Render the comment again from the change set with `axiom infra ci render`. Do not edit the comment by hand. |
+
 ### Credentials and accounts
 
 | Code | Message | What to do |

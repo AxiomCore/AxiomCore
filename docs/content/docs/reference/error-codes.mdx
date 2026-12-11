@@ -649,6 +649,9 @@ stable.
 | `AXINFRA_ADOPT_MISMATCH` | `axiom infra adopt`: observed properties differ from the declaration: `{names}` | Change the declaration or the resource so that they match, then adopt again. |
 | `AXINFRA_ADOPT_UNOWNED` | The resource exists in the cloud and is not owned by this project and environment; the message names its owner, if another Axiom project | Remove or rename the existing resource, or give this resource another name. To take it over, use `axiom infra adopt` with `--allow-unowned`; see [Adopt an existing resource](/infrastructure/external-resources#adopt-an-existing-resource). |
 | `AXINFRA_ADOPT_WRITER_CONFLICT` | The change set would write a resource this project only reads: `external`, from an imported project, or a Terraform resource in reference mode | Change the resource in the project that owns it. |
+| `AXINFRA_ADOPT_RELEASE_PENDING` | `axiom infra adopt`: a rollback or release from the last adoption step waits until Terraform holds the resource again with a zero-change plan | Run the Terraform plan and apply for the root, then adopt again. |
+| `AXINFRA_ADOPT_DRIVEN_ROOT` | `axiom infra adopt --from-terraform` names a Terraform root with `ownership: driven`; Axiom already applies that root itself | Adopt from a root in reference mode, or change the root's ownership first. |
+| `AXINFRA_SINK_FAILED` | Sink `{id}`: the secret sink could not be opened or written, with the provider's message | Read the message, check the sink's credentials, then apply again. |
 
 ### Networks, domains and image builds
 
@@ -682,6 +685,8 @@ waiting and exits with status 0. See
 | `AXINFRA_STATE_KMS` | AWS KMS or Cloud KMS `{operation}` on `{key}` failed: `{detail}` | Give the identity `Encrypt` and `Decrypt` on the key, and check that the key is enabled. |
 | `AXINFRA_STATE_STORE_UNSAFE` | Bucket `{bucket}` has object versioning `{status}`; the state store keeps its history in object versions, so versioning must be Enabled | Turn on object versioning for the bucket. See [Set up the bucket](/infrastructure/state-stores#set-up-the-bucket). |
 | `AXINFRA_STATE_IO` | A state file could not be read, written or moved aside | Check the permissions and free space of `.axiom/infrastructure/state`. |
+| `AXINFRA_STATE_INVALID` | `{resource}`: a state row's properties cannot be read, such as its grants | Do not edit state by hand. Run `axiom infra apply` again to rewrite the row. |
+| `AXINFRA_STATE_STORE_UNAVAILABLE` | `{env}` has no remote state store, or no Axiom Cloud store, for this command; or this build cannot open the store kind | Configure the environment's state store, or run the command against an environment that has one. |
 
 ### Credentials and accounts
 
@@ -704,6 +709,16 @@ waiting and exits with status 0. See
 | `AXINFRA_UNKNOWN_INTERFACE` | An interface is unknown, or `{interface}` takes no type argument, or needs one | Use a listed interface with the type argument it expects. |
 | `AXINFRA_IMPACT_SIDE` | `axiom infra impact`: `{side}` is not a file or folder, nor a git revision of the project; has no contract package beside it; is not an infrastructure package, plan or project folder; or does not compile | Name a project folder, a `.axiom` package, a `.plan.json` plan or a git revision that builds. |
 | `AXINFRA_IMPACT_CONSUMER` | `axiom infra impact`: a consumer (a link record, a frontend or an importing project) could not be read | Check the path in the message, or rebuild the consumer. |
+
+### Diff
+
+`axiom diff` on infrastructure documents (contract, plan, outputs, link record, change set, fidelity report).
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXDIFF_FORMAT_MISMATCH` | The two documents are not the same format, or the second document is missing | Compare two documents of one format, such as two plans. |
+| `AXDIFF_FORMAT_UNSUPPORTED` | `{format}` documents are not compared; `axiom diff` compares the listed infrastructure formats | Diff a contract, plan, outputs, link record, change set or fidelity report. |
+| `AXDIFF_STATE_FILE` | `{file}` is an infrastructure state document; state holds physical names and serials, not reviewable changes | Read state with `axiom infra state`, or diff the plans or change sets instead. |
 
 ### Sandbox engines
 
@@ -738,6 +753,15 @@ waiting and exits with status 0. See
 | `AXINFRA_WORKER_LOOPBACK` | A local Worker serves on a loopback address only (got `{host}`) | `axiom run` serves a Worker on `127.0.0.1`; do not change its address. |
 | `AXINFRA_SEED_KIND` | `{file}`: a `{kind}` takes no seed data; seeds are for bucket, collection, queue and secret | Remove the seed file. See [Seed data](/infrastructure/seeds). |
 | `AXINFRA_SEED_INVALID` | `{file}` (at `{field}`): `{reason}`, such as not JSON, an unknown field, a missing key field, a duplicate key or `dedup`, a resource that is not in the plan or is imported, a file outside the project, a size limit, or a live environment. Never shows a seeded value | Fix the seed file as the message says. |
+| `AXINFRA_SANDBOX_CONFIG` | A sandbox setting in the environment is not allowed, such as a function executor other than `process`, or one that only test builds honour | Unset the variable named in the message. |
+| `AXINFRA_SANDBOX_POLICY` | The derived access policy of `{workload}` could not be written for the sandbox | Report it, with the message. |
+| `AXINFRA_SANDBOX_STARTING` | The hosted sandbox is still starting; the CLI retries after the server's delay | Wait; the CLI retries on its own. If it gives up, run `axiom infra sandbox up --cloud` again. |
+| `AXINFRA_SANDBOX_NOT_FOUND` | The hosted sandbox disappeared while starting | Run `axiom infra sandbox up --cloud` again. |
+| `AXINFRA_CLOUD` | An Axiom Cloud call for a hosted sandbox failed, with the service's message; or the projects could not be listed | Read the message and try again. |
+| `AXINFRA_CLOUD_AUTH` | You are not signed in to Axiom Cloud; run `axiom login` | Run `axiom login`. |
+| `AXINFRA_CLOUD_PROJECT` | `{folder}` is not linked to an Axiom Cloud project, or the linked project is no longer available | Run `axiom project link` in the project folder. |
+| `AXINFRA_MCP_REQUEST` | `axiom infra sandbox mcp`: the tool call is refused: a bad or unknown argument, an unknown tool, a wrong resource kind, captured mail, or a queue peek on a GCP queue | Fix the call. The server has read tools only; no tool writes to the sandbox. |
+| `AXINFRA_MCP_CLOUD` | Hosted sandboxes are not available over MCP in this CLI; run the MCP server against a local sandbox | Drop `--cloud` and run `axiom infra sandbox up` first. |
 
 ### Logs
 

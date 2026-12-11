@@ -142,6 +142,22 @@ An error in `audit` mode is still non-blocking unless you add
 | `AXSEC-151` | Possible sensitive value written to logs | Classify and redact; inspect the cited call site |
 | `AXSEC-161`, `162` | An upload without a policy, or a policy missing safe defaults | Size and type limits, inspection, private non-executable storage |
 
+## Infrastructure rules
+
+`axiom security check` on an infrastructure project compiles its plan offline,
+with no credentials, and evaluates four rules over the plan and the sanitised
+evidence of its Terraform roots. The findings use the same
+`axiom-security-manifest/v1` manifest with their own rule set version,
+`2026-12-09`, and the `AXSEC-200`–`299` range. `--fail-on-warning` works as for
+backend rules. These rules are Experimental.
+
+| Rule | Detects | Severity | Fix |
+| --- | --- | --- | --- |
+| `AXSEC-201` | A public bucket: `access: BucketAccess.publicRead`, or Terraform evidence that grants `allUsers` or `allAuthenticatedUsers`, sets a public ACL, or has a bucket policy open to `*` | Error in a protected environment, warning elsewhere | Make the bucket private and serve objects through signed URLs or a backend. |
+| `AXSEC-202` | Open ingress: a firewall or security-group rule in Terraform evidence open to `0.0.0.0/0` or `::/0` on a port other than 80 and 443 | Error in a protected environment, warning elsewhere | Narrow the source range, or put the service behind a load balancer. |
+| `AXSEC-203` | An unencrypted store: a store whose provider options or Terraform evidence turn encryption off; a warning when a store in a protected environment falls back to provider-managed keys while the project declares `encryptionKey`s | Error in a protected environment, warning elsewhere; the provider-managed fallback is always a warning | Turn encryption on, or give the store one of the project's `encryptionKey`s. |
+| `AXSEC-204` | A wildcard permission: a `*` or `service:*` action, or a `*` resource, in an evidence grant or Terraform policy document, or a `*` in a `verifyPrincipals` provider setting | Error in a protected environment, warning elsewhere | Name the actions and resources the principal needs. Grants Axiom derives from bindings never contain a wildcard. |
+
 ## Extractor evidence without an SDK
 
 The Go and Python (FastAPI) extractors record advisory facts in the signed

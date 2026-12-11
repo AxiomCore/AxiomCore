@@ -94,7 +94,7 @@ fn tool_ok(doc: Value) -> Value {
 }
 
 fn refuse(message: impl Into<String>) -> Fail {
-    Fail::new("AXINFRA_MCP", message)
+    Fail::new("AXINFRA_MCP_REQUEST", message)
 }
 
 fn arg_str(args: &Value, name: &str) -> Result<Option<String>, Fail> {

@@ -505,22 +505,30 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
     Ok((t, run))
 }
 
-/// IF15 (HS-9, HS-10): the engine target of an environment's **hosted** sandbox. The AWS
-/// driver signs with the gateway key of the current revision (fetched from the control plane
-/// for this command, never stored) and calls the hosted endpoint, which must be in the hosted
-/// endpoint class (`https://<instance>.<SANDBOX_DOMAIN>`, or the test domain in a test build).
-/// The gateway re-signs toward the engine, so the engine key never reaches this process.
-/// Local-engine resources and GCP (whose hosted binding needs the gateway's bearer token in the
-/// GCP driver) are refused: the hosted instance does not serve them yet.
-pub(super) fn hosted_target(p: &Project, env: &str, endpoint: &str, region: &str, key: &AccessKey) -> std::result::Result<Target, Fail> {
+/// The gateway credentials of a hosted sandbox's current revision, fetched from the control
+/// plane for one command and never stored (HS-10): the AWS key pair and the GCP bearer token.
+pub(super) struct HostedCredentials<'a> {
+    pub aws: &'a AccessKey,
+    /// The bearer token and its expiry (RFC 3339), as `POST …/sandbox/credentials` answers.
+    pub gcp: Option<(&'a str, &'a str)>,
+}
+
+/// IF15 (HS-9, HS-10): the engine target of an environment's **hosted** sandbox. The hosted
+/// endpoint must be in the hosted endpoint class (`https://<instance>.<SANDBOX_DOMAIN>`, or the
+/// test domain in a test build). AWS providers sign with the gateway key of the current
+/// revision; GCP providers send the gateway's bearer token (`aud` = the instance, at most 1 h),
+/// held in memory by the signer and never refreshed. The gateway re-signs toward its engines,
+/// so no engine key reaches this process. Local-engine resources are refused: the hosted
+/// instance does not serve them.
+pub(super) fn hosted_target(p: &Project, env: &str, endpoint: &str, region: &str, creds: &HostedCredentials<'_>) -> std::result::Result<Target, Fail> {
     let penv = p.emulated(env)?;
     let plan = p.plan();
-    match infra_model::driver::emulated_endpoint_class(Some(endpoint)) {
-        Ok(infra_model::driver::EmulatedEndpoint::Hosted { .. }) => {}
+    let authority = match infra_model::driver::emulated_endpoint_class(Some(endpoint)) {
+        Ok(infra_model::driver::EmulatedEndpoint::Hosted { authority, .. }) => authority,
         Ok(infra_model::driver::EmulatedEndpoint::Loopback(_)) | Err(_) => {
             return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("`{endpoint}` is not a hosted sandbox endpoint")));
         }
-    }
+    };
     let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
     for prov in &plan.providers {
         if !plan.resources.iter().any(|r| r.provider == prov.id) {
@@ -528,10 +536,17 @@ pub(super) fn hosted_target(p: &Project, env: &str, endpoint: &str, region: &str
         }
         match prov.kind {
             ProviderKind::Aws if !infra_local::provider_is_local_only(plan, &prov.id) => {
-                let identity = aws_identity(key)?;
+                let identity = aws_identity(creds.aws)?;
                 let config = infra_aws::AwsDriverConfig { key_deletion_window_days: 7, secret_recovery_window_days: 7, ..Default::default() };
                 let driver = Arc::new(infra_aws::AwsDriver::new(identity, config));
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, driver, Some(endpoint.to_owned()), region, "000000000000")?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            ProviderKind::Gcp if !infra_local::provider_is_local_only(plan, &prov.id) => {
+                let (token, expires_at) = creds.gcp.ok_or_else(|| {
+                    Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("provider `{}` (gcp) needs the hosted sandbox's GCP token", prov.id))
+                })?;
+                let b = hosted_gcp_binding(plan, penv, &prov.id, endpoint, &authority, token, expires_at)?;
                 t.providers.insert(prov.id.clone(), b);
             }
             other => {
@@ -543,6 +558,57 @@ pub(super) fn hosted_target(p: &Project, env: &str, endpoint: &str, region: &str
         }
     }
     Ok(t)
+}
+
+/// The bearer token as an in-memory access token (zeroized on drop).
+fn hosted_gcp_token(token: &str, expires_at: &str) -> std::result::Result<infra_signers::google::AccessToken, Fail> {
+    if token.is_empty() {
+        return Err(Fail::new("AXINFRA_SANDBOX_NOT_READY", "the hosted sandbox returned an empty GCP token"));
+    }
+    let expiry = infra_signers::parse_rfc3339(expires_at)
+        .map_err(|_| Fail::new("AXINFRA_SANDBOX_NOT_READY", format!("the hosted sandbox's GCP token has an unreadable expiry `{expires_at}`")))?;
+    Ok(infra_signers::google::AccessToken::new(infra_signers::Secret::from(token), expiry))
+}
+
+/// IF15 F1: the GCP driver against a hosted sandbox. The instance's GCP engine serves the
+/// emulated project and region the instance applied with (`infra-sandbox-host` reseed), which
+/// are the CLI's emulated defaults; requests are signed only for the instance's host.
+#[cfg(feature = "infra-gcp")]
+fn hosted_gcp_binding(
+    plan: &Plan,
+    penv: &infra_model::plan::PlanEnvironment,
+    provider: &str,
+    endpoint: &str,
+    authority: &str,
+    token: &str,
+    expires_at: &str,
+) -> std::result::Result<ProviderBinding, Fail> {
+    use infra_signers::google::{scopes, GoogleIdentity, GoogleSigner};
+    let token = hosted_gcp_token(token, expires_at)?;
+    let signer = GoogleSigner::new(GoogleIdentity::bearer(token), [scopes::CLOUD_PLATFORM]).with_allowed_hosts([authority]);
+    let mut config = infra_gcp::GcpConfig::new(signer);
+    config.poll = infra_gcp::PollPolicy {
+        initial: std::time::Duration::from_millis(200),
+        max: std::time::Duration::from_secs(2),
+        budget: std::time::Duration::from_secs(120),
+        max_polls: 200,
+    };
+    let driver = Arc::new(infra_gcp::GcpDriver::new(config).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.to_string()))?);
+    Ok(ProviderBinding::from_plan(plan, penv, provider, driver, Some(endpoint.to_owned()), DEFAULT_EMULATED_GCP_REGION, DEFAULT_EMULATED_GCP_PROJECT)?)
+}
+
+#[cfg(not(feature = "infra-gcp"))]
+fn hosted_gcp_binding(
+    _plan: &Plan,
+    _penv: &infra_model::plan::PlanEnvironment,
+    provider: &str,
+    _endpoint: &str,
+    _authority: &str,
+    token: &str,
+    expires_at: &str,
+) -> std::result::Result<ProviderBinding, Fail> {
+    hosted_gcp_token(token, expires_at)?;
+    Err(Fail::new("AXINFRA_PROVIDER_UNBOUND", format!("provider `{provider}` (gcp) has no driver in this build")))
 }
 
 /// IF15: the physical name of every resource in `env`'s hosted sandbox. The instance applies
@@ -1450,6 +1516,145 @@ mod tests {
         bucket files()\n\
         environment dev(mode: EnvironmentMode.emulated)\n\
         environment production(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-1\", account: Parameters.account)\n}\n";
+
+    // IF15 F1: the hosted GCP binding.
+    const GCP_HOSTED: &str = "project(id: \"fixture.hostedgcp\", version: \"0.1.0\")\n\
+        provider cloud(kind: ProviderKind.gcp, default: true)\n\
+        environment sandbox(mode: EnvironmentMode.emulated)\n\
+        bucket uploads()\n";
+    const HOSTED_ENDPOINT: &str = "https://sbx-f1test.sbx.axiomcore.dev";
+    const CANARY: &str = "f1-canary-token";
+
+    fn rfc3339_in(secs: i64) -> String {
+        let t = std::time::SystemTime::now();
+        let t = if secs >= 0 { t + std::time::Duration::from_secs(secs as u64) } else { t - std::time::Duration::from_secs((-secs) as u64) };
+        let d = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let (days, rem) = (d.div_euclid(86_400), d.rem_euclid(86_400));
+        // Civil from days (Howard Hinnant).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    }
+
+    #[test]
+    fn hosted_gcp_target_needs_a_readable_token() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), GCP_HOSTED);
+        let p = Project::load(dir.path()).unwrap();
+        let key = AccessKey::new("AKIDGATEWAY", "gateway-secret");
+        let exp = rfc3339_in(600);
+        let none = HostedCredentials { aws: &key, gcp: None };
+        let f = hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &none).err().expect("no token");
+        assert_eq!(f.code, "AXINFRA_SANDBOX_NOT_READY", "{}", f.message);
+        for (token, expiry) in [("", exp.as_str()), (CANARY, "not-a-time")] {
+            let c = HostedCredentials { aws: &key, gcp: Some((token, expiry)) };
+            let f = hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &c).err().expect("refused");
+            assert_eq!(f.code, "AXINFRA_SANDBOX_NOT_READY", "{}", f.message);
+            assert!(!f.message.contains(CANARY));
+        }
+        let c = HostedCredentials { aws: &key, gcp: Some((CANARY, exp.as_str())) };
+        let f = hosted_target(&p, "sandbox", "http://127.0.0.1:4588", "us-east-1", &c).err().expect("loopback is not hosted");
+        assert_eq!(f.code, "AXINFRA_SANDBOX_NOT_READY");
+        #[cfg(not(feature = "infra-gcp"))]
+        assert_eq!(hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &c).err().unwrap().code, "AXINFRA_PROVIDER_UNBOUND");
+    }
+
+    #[cfg(feature = "infra-gcp")]
+    #[tokio::test]
+    async fn hosted_gcp_target_binds_the_instance_project_and_names_stably() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), GCP_HOSTED);
+        let p = Project::load(dir.path()).unwrap();
+        let key = AccessKey::new("AKIDGATEWAY", "gateway-secret");
+        let exp = rfc3339_in(600);
+        let c = HostedCredentials { aws: &key, gcp: Some((CANARY, exp.as_str())) };
+        let t = hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &c).expect("bound");
+        let b = t.binding(&p.plan().providers[0].id).unwrap();
+        assert_eq!(b.kind, ProviderKind::Gcp);
+        assert_eq!(b.account, infra_sandbox_host_project());
+        assert_eq!(b.region, DEFAULT_EMULATED_GCP_REGION);
+        assert_eq!(b.endpoint.as_deref(), Some(HOSTED_ENDPOINT));
+        let a = hosted_physical_names(&p, "sandbox", &t).await.unwrap();
+        let again = hosted_physical_names(&p, "sandbox", &t).await.unwrap();
+        assert!(a.get("bucket.uploads").is_some_and(|n| !n.is_empty()), "{a:?}");
+        assert_eq!(a, again, "the instance's naming seed gives the same names");
+        assert!(!dir.path().join(".axiom").exists(), "nothing is written to the project");
+    }
+
+    /// The hosted instance applies GCP plans into this project id (`infra-sandbox-host`
+    /// reseed `EMULATED_GCP_PROJECT`).
+    #[cfg(feature = "infra-gcp")]
+    fn infra_sandbox_host_project() -> &'static str {
+        "axiom-sandbox"
+    }
+
+    /// The GCP driver bound to a hosted sandbox sends exactly `Authorization: Bearer <token>`
+    /// to the instance's host, and an expired token sends nothing.
+    #[cfg(all(feature = "infra-gcp", feature = "hosted-sandbox-test-domain"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hosted_gcp_requests_carry_the_bearer_token() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { return };
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8];
+                while !head.ends_with(b"\r\n\r\n") && s.read_exact(&mut b).is_ok() {
+                    head.push(b[0]);
+                }
+                log.lock().unwrap().push(String::from_utf8_lossy(&head).into_owned());
+                let body = br#"{"error":{"code":404,"message":"Not Found","status":"NOT_FOUND"}}"#;
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(body);
+            }
+        });
+        let endpoint = format!("http://sbx-f1test.sbx.localhost:{port}");
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), GCP_HOSTED);
+        let p = Project::load(dir.path()).unwrap();
+        let key = AccessKey::new("AKIDGATEWAY", "gateway-secret");
+        let identity = infra_model::driver::Identity { kind: "bucket".into(), physical_name: "f1-probe-bucket".into(), native_ids: Default::default() };
+        let read = |expiry: String| {
+            let (p, key, endpoint, identity) = (&p, &key, endpoint.clone(), identity.clone());
+            async move {
+                let c = HostedCredentials { aws: key, gcp: Some((CANARY, expiry.as_str())) };
+                let t = hosted_target(p, "sandbox", &endpoint, "us-east-1", &c).expect("bound");
+                let b = t.binding(&p.plan().providers[0].id).unwrap();
+                let ctx = t.ctx(b, PlanMode::Emulated, ownership("fixture.hostedgcp", "sandbox", "bucket.uploads", "i1"));
+                b.driver.read(&ctx, &identity).await
+            }
+        };
+        let observed = read(rfc3339_in(600)).await;
+        assert!(observed.is_ok(), "{observed:?}");
+        let heads = seen.lock().unwrap().clone();
+        assert!(!heads.is_empty(), "the driver called the instance");
+        for h in &heads {
+            let lower = h.to_ascii_lowercase();
+            assert!(lower.contains(&format!("host: sbx-f1test.sbx.localhost:{port}")), "{h}");
+            let auth: Vec<&str> = h.lines().filter(|l| l.to_ascii_lowercase().starts_with("authorization:")).collect();
+            assert_eq!(auth.len(), 1, "{h}");
+            assert!(auth[0].ends_with(&format!("Bearer {CANARY}")), "{h}");
+            assert!(!lower.contains("x-amz") && !lower.contains("aws4-hmac"), "no AWS signature on GCP calls: {h}");
+        }
+        // Expired: refused before any request.
+        let before = seen.lock().unwrap().len();
+        let expired = read(rfc3339_in(-5)).await;
+        assert!(expired.is_err(), "{expired:?}");
+        assert!(!format!("{expired:?}").contains(CANARY));
+        assert_eq!(seen.lock().unwrap().len(), before, "an expired token sends nothing");
+    }
 
     #[tokio::test]
     async fn live_environments_are_refused_before_any_sandbox_or_credential() {

@@ -3397,7 +3397,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         live_project(dir.path(), &cf_live_source());
         test_live(LiveEnv::from_pairs([(super::super::infra_cloudflare::ENDPOINT_ENV, "http://127.0.0.1:8787")]), GuardEndpoints::public(), None);
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("refused");
         assert_eq!(fail.code, creds::ENDPOINT_OVERRIDE, "{}", fail.message);
         assert!(fail.message.contains("AXIOM_INFRA_CF_ENDPOINT") && !fail.message.contains("8787"), "{}", fail.message);
     }
@@ -3414,19 +3414,19 @@ mod tests {
         let fake = Arc::new(infra_cloudflare::fake::FakeCloudflareApi::with_account());
         super::super::infra_cloudflare::test_api(Some(fake.clone()));
         test_live(live_env(home.path(), &[("CI", "1")]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default(), wait: false, driven: &DrivenFlags::default() }).await.err().expect("refused");
         assert_eq!(fail.code, infra_cloudflare::guard::CI_CREDENTIAL_UNSUPPORTED, "{}", fail.message);
         assert!(!fail.message.contains(infra_cloudflare::guard::CI_CREDENTIAL_UNSUPPORTED), "the code is printed once: {}", fail.message);
         assert!(!server.seen().iter().any(|s| s.method == "GET" && s.target.contains("production.state")), "no state read: {:?}", server.seen());
         // The plan: no token in the environment, no Cloudflare call at all.
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         let creates: Vec<&str> = done.json["actions"].as_array().unwrap().iter().filter(|a| a["action"] == "create").filter_map(|a| a["resource"].as_str()).collect();
         assert!(creates.contains(&"bucket.uploads"), "{}", done.json);
         assert_eq!(done.json["live"]["credentials"]["edge"], "none (plan from state)", "{}", done.json);
         assert!(fake.calls().is_empty(), "a tokenless plan makes no Cloudflare call: {:?}", fake.calls());
         // Without a token, anything but a plan needs one.
         test_live(live_env(home.path(), &[]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() }).await.err().expect("no token");
+        let fail = dispatch(dir.path(), EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default(), wait: false, driven: &DrivenFlags::default() }).await.err().expect("no token");
         assert_eq!(fail.code, creds::CREDENTIALS, "{}", fail.message);
         assert!(fail.message.contains("AXIOM_INFRA_EDGE_TOKEN") && fail.message.contains("CLOUDFLARE_API_TOKEN"), "{}", fail.message);
         super::super::infra_cloudflare::test_api(None);
@@ -3446,7 +3446,7 @@ mod tests {
         super::super::infra_cloudflare::test_api(Some(fake.clone()));
         let token = "cf-test-token-value-0001";
         test_live(live_env(home.path(), &[("AXIOM_INFRA_EDGE_TOKEN", token)]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: true }).await.err().expect("mismatch");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: true, driven: &DrivenFlags::default() }).await.err().expect("mismatch");
         assert_eq!(fail.code, infra_cloudflare::guard::ACCOUNT_MISMATCH, "{}", fail.message);
         assert!(!fail.message.contains(token), "{}", fail.message);
         let calls = fake.calls();
@@ -3454,13 +3454,13 @@ mod tests {
         assert!(!server.seen().iter().any(|s| s.method == "GET" && s.target.contains("production.state")), "no state read: {:?}", server.seen());
         // The right account passes the guard and the plan reads state.
         live_project(dir.path(), &cf_live_source());
-        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         assert_eq!(done.json["live"]["credentials"]["edge"], "AXIOM_INFRA_EDGE_TOKEN", "{}", done.json);
         assert!(!done.json.to_string().contains(token));
         super::super::infra_cloudflare::test_api(None);
         // Without the test API, the real client is refused in this build.
         test_live(live_env(home.path(), &[("CLOUDFLARE_API_TOKEN", token)]), GuardEndpoints::fake(&server.url), Some(server.url.clone()));
-        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false }).await.err().expect("no real client");
+        let fail = dispatch(dir.path(), EngineCommand::Plan { env: Some("production"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("no real client");
         assert_eq!(fail.code, "AXINFRA_PROVIDER_UNBOUND", "{}", fail.message);
         assert!(!fail.message.contains(token), "{}", fail.message);
     }
@@ -3474,7 +3474,7 @@ mod tests {
             dir.path(),
             "project(id: \"fixture.cfdev\", version: \"0.1.0\")\nprovider edge(kind: ProviderKind.cloudflare)\nbucket uploads()\nqueue orders()\ncollection sessions(key: .id)\nenvironment dev(mode: EnvironmentMode.emulated)\n",
         );
-        let done = dispatch(dir.path(), EngineCommand::Apply { env: Some("dev"), plan: None, allow: AllowFlags::default() }).await.unwrap_or_else(fail_done);
+        let done = dispatch(dir.path(), EngineCommand::Apply { env: Some("dev"), plan: None, allow: AllowFlags::default(), wait: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         let results = done.json["results"].as_array().unwrap_or_else(|| panic!("{}", done.json));
         assert!(results.len() >= 3, "{}", done.json);
         assert!(results.iter().all(|r| r["outcome"] == "applied"), "{}", done.json);
@@ -3483,7 +3483,7 @@ mod tests {
             assert!(outputs.contains(attr), "{attr}: {outputs}");
         }
         // Re-apply changes nothing.
-        let again = dispatch(dir.path(), EngineCommand::Plan { env: Some("dev"), out: None, refresh: false }).await.unwrap_or_else(fail_done);
+        let again = dispatch(dir.path(), EngineCommand::Plan { env: Some("dev"), out: None, refresh: false, driven: &DrivenFlags::default() }).await.unwrap_or_else(fail_done);
         assert!(again.json["actions"].as_array().unwrap().iter().all(|a| a["action"] == "noop"), "{}", again.json);
     }
 

@@ -843,7 +843,7 @@ mod tests {
         project(dir.path(), src);
         std::fs::create_dir_all(dir.path().join(".axiom/infrastructure/state")).unwrap();
         let p = load_project(dir.path());
-        assert_eq!(refresh_gcp_secret_versions_at(&p, "preview", Some("pr-1"), "http://127.0.0.1:4588").await.unwrap(), false);
+        assert!(!refresh_gcp_secret_versions_at(&p, "preview", Some("pr-1"), "http://127.0.0.1:4588").await.unwrap());
         let err = refresh_gcp_secret_versions_at(&p, "preview", None, "http://127.0.0.1:4588").await.unwrap_err();
         assert_eq!(err.code, "AXINFRA_INSTANCE_REQUIRED");
     }

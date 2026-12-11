@@ -516,7 +516,7 @@ pub(super) async fn show(start: &Path, named: Option<&str>, args: &CloudArgs, re
             let region = super::infra_sandbox::aws_region(p.plan(), penv);
             let creds = eng::HostedCredentials { aws: &key, gcp: Some((c.gcp.token.expose(), c.gcp.expires_at.as_str())) };
             let t = eng::hosted_target(&p, &env, &c.endpoint, &region, &creds)?;
-            drop(creds);
+            let _ = creds;
             drop(key);
             drop(c);
             let names = eng::hosted_physical_names(&p, &env, &t).await?;

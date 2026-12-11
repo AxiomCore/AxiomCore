@@ -251,7 +251,8 @@ fn forks_and_jobs_without_an_identity_are_refused_before_any_request() {
     let fork = event_file(proj.parent().unwrap(), "fork.json", "eve/shop");
     let same = event_file(proj.parent().unwrap(), "same.json", "acme/shop");
     let up = ["infra", "sandbox", "up", "--cloud", "--env", "sandbox", "--json"];
-    let cases: [(&str, Option<&Path>, bool, &[&str], &str); 5] = [
+    type Case<'a> = (&'a str, Option<&'a Path>, bool, &'a [&'a str], &'a str);
+    let cases: [Case<'_>; 5] = [
         ("pull_request", Some(fork.as_path()), true, &up, "AXINFRA_CI_EVENT_REFUSED"),
         ("pull_request", None, true, &up, "AXINFRA_CI_EVENT_REFUSED"),
         ("pull_request_target", Some(same.as_path()), true, &up, "AXINFRA_CI_EVENT_REFUSED"),

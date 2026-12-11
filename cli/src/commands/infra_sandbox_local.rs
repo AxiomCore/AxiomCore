@@ -36,7 +36,7 @@
 //!   local process (`AXIOM_JWT_JWKS_URL` from the bound identity's
 //!   `jwksUrl`), and for cloud workloads the engine's `launch` property
 //!   ([`launch_values`]).
-use infra_model::driver::{Attributes, DriverError, DriverResult, ErrorCategory, Properties, Reconciled, Step};
+use infra_model::driver::{Attributes, DriverError, DriverResult, ErrorCategory, Properties, Step};
 use infra_model::rollout::{HealthReport, RolloutOps, StepKey, Version};
 use infra_model::value::TypedValue;
 use infra_model::{ProviderKind, ResourceKind};
@@ -113,7 +113,7 @@ pub struct Hooks {
 
 impl Hooks {
     /// From the project: the lock's database artifacts and the plan's binds.
-    pub fn of(p: &super::infra_engine::Project) -> Self {
+    pub(super) fn of(p: &super::infra_engine::Project) -> Self {
         let mut h = Hooks::default();
         let infra = p.infra();
         if let Ok(Some(lock)) = super::infra_link::read_projects_lock(infra) {

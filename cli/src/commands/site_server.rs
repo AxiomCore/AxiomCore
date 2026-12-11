@@ -238,7 +238,9 @@ async fn serve(State(s): State<Arc<Served>>, req: Request<Body>) -> Response {
 /// The site rows of `env` with what they serve: built folder, applied
 /// digest, `spa`, recorded port. A site whose frontend has no built folder
 /// or whose row holds no digest is listed in the second vector, with why.
-pub fn site_specs(p: &super::infra_engine::Project, env: &str) -> std::result::Result<(Vec<SiteSpec>, Vec<(String, String)>), Fail> {
+pub(super) type SiteSpecList = (Vec<SiteSpec>, Vec<(String, String)>);
+
+pub(super) fn site_specs(p: &super::infra_engine::Project, env: &str) -> std::result::Result<SiteSpecList, Fail> {
     use infra_engine::StateStore;
     use infra_model::value::TypedValue;
     use infra_model::ProviderKind;

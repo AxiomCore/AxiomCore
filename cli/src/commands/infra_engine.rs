@@ -2098,6 +2098,7 @@ pub(super) fn cost_human(report: &infra_model::cost::CostReport) -> String {
 }
 
 /// `apply`/`destroy` with driven roots: as [`cmd_apply`], with the runner.
+#[allow(dead_code)] // kept as a thin helper over cmd_apply_with for non-waiting driven applies
 pub(super) async fn cmd_apply_driven(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool, driven: &DrivenFlags) -> Res {
     cmd_apply_with(p, env, &Sel::plain(env), change_file, flags, destroy, false, driven).await
 }
@@ -4056,16 +4057,16 @@ mod tests {
         let key = AccessKey::new("AKIDGATEWAY", "gateway-secret");
         let exp = rfc3339_in(600);
         let none = HostedCredentials { aws: &key, gcp: None };
-        let f = hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &none).err().expect("no token");
+        let f = hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &none).expect_err("no token");
         assert_eq!(f.code, "AXINFRA_SANDBOX_NOT_READY", "{}", f.message);
         for (token, expiry) in [("", exp.as_str()), (CANARY, "not-a-time")] {
             let c = HostedCredentials { aws: &key, gcp: Some((token, expiry)) };
-            let f = hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &c).err().expect("refused");
+            let f = hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &c).expect_err("refused");
             assert_eq!(f.code, "AXINFRA_SANDBOX_NOT_READY", "{}", f.message);
             assert!(!f.message.contains(CANARY));
         }
         let c = HostedCredentials { aws: &key, gcp: Some((CANARY, exp.as_str())) };
-        let f = hosted_target(&p, "sandbox", "http://127.0.0.1:4588", "us-east-1", &c).err().expect("loopback is not hosted");
+        let f = hosted_target(&p, "sandbox", "http://127.0.0.1:4588", "us-east-1", &c).expect_err("loopback is not hosted");
         assert_eq!(f.code, "AXINFRA_SANDBOX_NOT_READY");
         #[cfg(not(feature = "infra-gcp"))]
         assert_eq!(hosted_target(&p, "sandbox", HOSTED_ENDPOINT, "us-east-1", &c).err().unwrap().code, "AXINFRA_PROVIDER_UNBOUND");

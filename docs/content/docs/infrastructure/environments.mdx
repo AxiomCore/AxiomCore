@@ -42,6 +42,7 @@ environment production(mode: EnvironmentMode.live, protected: true) {
 | --- | --- | --- | --- | --- |
 | `mode` | `EnvironmentMode` | yes | | `live` is backed by a cloud account. `emulated` sets no provider settings; its resources run in the local [sandbox](/infrastructure/sandbox). Published in the contract with the name. |
 | `protected` | `Bool` | no | `false` | Only for `live` environments (`AIN224`). |
+| `instances` | `template(maxAge:, max:)` | no | | Makes the environment an instance template: you apply named instances of it, each with an expiry. Never with `protected` (`AIN224`). See [Environment instances](/infrastructure/instances). |
 
 A project has 1 to 32 environments (`AIN220`). An environment block can contain
 provider settings, parameter values and overrides.
@@ -143,4 +144,5 @@ environment.
 
 - [Declarations](/infrastructure/declarations)
 - [Live environments](/infrastructure/live-environments)
+- [Environment instances](/infrastructure/instances)
 - [Composite kinds](/infrastructure/composite-kinds#override-an-inner-resource)

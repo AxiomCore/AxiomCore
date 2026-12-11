@@ -302,6 +302,9 @@ codes are stable.
 | `AIN224` | `protected` applies only to live environments, and never to an instance template | error | Remove `protected` or use `mode: EnvironmentMode.live`. |
 | `AIN225` | `local` provider realises `{resource}` in live environment `{env}` | error | Give the live environment a cloud provider for the resource, or place it on an `aws` or `gcp` provider. See [Local development](/infrastructure/local-development). |
 | `AIN226` | Parameter `{p}`: no value in `{env}`, value has the wrong type, or unknown parameter | error | Set a value of the declared type, or add a `default`. |
+| `AIN228` | `{env}` is an instance template; pass --instance. Or: --instance `{i}` given for `{env}`, which is not an instance template. Or: `{env}` is not an instance template (from `axiom infra instance`). Raised by the commands, before any sandbox, credential or state store is read | error | Pass `--instance <name>` for a template, and leave it out for any other environment. See [Environment instances](/infrastructure/instances#create-or-update-an-instance). |
+| `AIN229` | Constant explicit `name:` "`{name}`" on `{kind}` `{resource}` in instance template `{env}`; include `{Environment.name}` | error | Put `{Environment.name}` in the name, or remove `name:`. |
+| `AIN230` | `removal: protect` on `{kind}` `{resource}` is not allowed in instance template `{env}`; instances are always destroyed. Or: an `encryptionKey` on a gcp provider (`{resource}`) is not allowed in instance template `{env}`; Cloud KMS keys can never be deleted | error | Remove `removal: RemovalPolicy.protect`, or keep the Cloud KMS key out of the template's project. See [Declare an instance template](/infrastructure/instances#declare-an-instance-template). |
 | `AIN240` | `{arg}` is identity-defining or contract-visible; it cannot be overridden per environment (`removal` also cannot: the plan holds one removal policy per resource) | error | Change the declaration instead. See [overridable arguments](/infrastructure/environments#overrides). |
 | `AIN241` | `override {kind}` does not match target `{target}` (`{actual kind}`) | error | Use the target's kind after `override`. |
 | `AIN242` | Override target `{target}` is not allowed here (edit the declaration; only kind-inner resources are overridden at the top level) | error | At the top level, override only resources inside kind instances. |
@@ -616,6 +619,31 @@ stable.
 | `AXINFRA_STATE_KMS` | AWS KMS or Cloud KMS `{operation}` on `{key}` failed: `{detail}` | Give the identity `Encrypt` and `Decrypt` on the key, and check that the key is enabled. |
 | `AXINFRA_STATE_STORE_UNSAFE` | Bucket `{bucket}` has object versioning `{status}`; the state store keeps its history in object versions, so versioning must be Enabled | Turn on object versioning for the bucket. See [Set up the bucket](/infrastructure/state-stores#set-up-the-bucket). |
 | `AXINFRA_STATE_IO` | A state file could not be read, written or moved aside | Check the permissions and free space of `.axiom/infrastructure/state`. |
+| `AXINFRA_STATE_UNSUPPORTED` | The state store cannot do this operation, such as listing an environment's instances or removing an instance's state document | Use the local, S3 or Cloud Storage state store for instance templates. |
+
+### Environment instances
+
+These codes come from commands on an [environment instance](/infrastructure/instances).
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_INSTANCE_REQUIRED` | invalid instance name `{name}`: 1 to 20 characters of a-z, 0-9 and -, starting with a letter. Or: `{key}` is not an instance; or instance `{key}` has no state; apply it first (from `instance extend`) | Use a name such as `pr-12`. Apply the instance before you extend it. |
+| `AXINFRA_INSTANCE_EXPIRED` | instance `{key}` expired at `{time}`; only destroy and extend are allowed | Destroy the instance, or extend it with `axiom infra instance extend`. `status` and `instance list` also still work. See [Expiry](/infrastructure/instances#expiry). |
+| `AXINFRA_INSTANCE_EXPIRY` | `--expires` is above the template's maxAge of `{d}`; `--expires` must be in the future; `--expires` would move `{key}` to `{time}`, past `{time}` (createdAt + maxAge `{d}`); use `axiom infra instance extend`; or extending `{key}` to `{time}` would pass createdAt + 30d (`{time}`); destroy it and apply a new instance. Nothing was written | Choose a shorter duration. An instance never lives more than 30 days; destroy it and apply a new one. |
+| `AXINFRA_INSTANCE_CAP` | `{key}` would be instance `{n}` of a template with max `{max}`; destroy one first (`{keys}`); nothing was planned or applied. Raised before any provider call | Destroy an instance, or run `axiom infra instance sweep` to remove expired ones. Expired instances count until they are destroyed. See [The instance cap](/infrastructure/instances#the-instance-cap). |
+| `AXINFRA_INSTANCE_LEFTOVER` | `{key}` is not empty after destroy; its state is kept, run destroy again: `{kind}` `{name}` (`{provider}`), … | Find out why the named resources were not deleted, then run the same `destroy` again. It repeats the provider listing. See [Destroy an instance](/infrastructure/instances#destroy-an-instance). |
+
+### Pull-request previews in CI
+
+`axiom infra ci run`, `ci comment` and `ci render` print these codes. See
+[Pull-request previews in CI](/infrastructure/ci-previews).
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_CI_EVENT_REFUSED` | `pull_request_target` runs with the base repository's secrets on the pull request's code; run infrastructure review on `pull_request` | Trigger the workflow on `pull_request`. |
+| `AXINFRA_CI_EVENT_INVALID` | no event: pass --event or set GITHUB_EVENT_PATH; no event name: pass --event-name or set GITHUB_EVENT_NAME; the event payload is not a JSON object; a `{name}` event has no pull_request object; or the pull request has no number | Run the command inside GitHub Actions, or pass `--event` and `--event-name` with a GitHub event payload. |
+| `AXINFRA_CI_GITHUB` | GITHUB_TOKEN is not set (the workflow needs `pull-requests: write`); GITHUB_API_URL is not a URL, or must be https; or `{method} {path}`: HTTP `{status}` `{message}` after the retries | Give the job `pull-requests: write` and `issues: write`, and check `GITHUB_API_URL`. |
+| `AXINFRA_CI_COMMENT_MISMATCH` | the comment shows change set `{a}`, not `{b}`; the comment's authority rows (`{n}`) are not the change set's (`{m}`); or the applied change set is not the planned one | Render the comment again from the change set with `axiom infra ci render`. Do not edit the comment by hand. |
 
 ### Credentials and accounts
 

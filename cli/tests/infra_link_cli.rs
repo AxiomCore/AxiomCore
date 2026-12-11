@@ -993,6 +993,8 @@ fn hosted_link_without_a_live_sandbox_stays_ain372() {
     let out = axiom(&shop.infra(), &["infra", "link", "--env", "sandbox", "--json"], &env);
     assert!(out.status.success(), "{}", text(&out));
     assert!(cloud.seen.lock().unwrap().is_empty(), "{:?}", cloud.seen.lock().unwrap());
+}
+
 // ------------------------------------------------ DRV-IAM-01 put conditions
 
 /// shop-full's backend reduced to one managed action that writes `files`

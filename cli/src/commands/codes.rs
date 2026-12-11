@@ -92,6 +92,13 @@ pub const CLI_CODES: &[&str] = &[
     "AXINFRA_STATE_ROLLBACK",
     "AXINFRA_STATE_STORE_UNSAFE",
     "AXINFRA_WORKER_LOOPBACK",
+    // IF17 native and SaaS provider checks (acore infrastructure/native.rs).
+    "AIN246",
+    "AIN247",
+    "AIN248",
+    "AIN249",
+    "AIN252",
+    "AIN253",
 ];
 
 fn diagnostics() -> Vec<&'static str> {

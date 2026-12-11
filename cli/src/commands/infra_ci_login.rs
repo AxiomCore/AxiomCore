@@ -12,16 +12,18 @@
 //!   command fails with [`CREDENTIALS`].
 //! * `GITHUB_TOKEN` is never read: it is not an Axiom credential.
 //!
-//! The OIDC request mirrors `infra_signers::github_actions::GithubOidcRequest` of the IF8 line
-//! (same variables, URL rule and response shape). That module is not on this base; when IF8
-//! merges, [`OidcRequest`] can be replaced by it.
+//! The OIDC request is IF8's `infra_signers::github_actions::GithubOidcRequest` (variables, URL
+//! rule, request shape and response parsing); [`OidcRequest`] only holds the job's URL and
+//! bearer until the audience is known (TRAIN MF: the F2 mirror replaced by the IF8 module).
 use super::infra_engine::Fail;
+use infra_signers::github_actions::GithubOidcRequest;
+use infra_signers::{Secret, SignError};
 use axiom_cloud::infrastructure::{CiTokenGrant, InfraClient, InfraError, OidcToken};
 use serde_json::Value;
 use std::time::Duration;
 
-pub const REQUEST_URL_VAR: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
-pub const REQUEST_TOKEN_VAR: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
+pub const REQUEST_URL_VAR: &str = infra_signers::github_actions::REQUEST_URL_VAR;
+pub const REQUEST_TOKEN_VAR: &str = infra_signers::github_actions::REQUEST_TOKEN_VAR;
 /// The audience the job requests its OIDC token for; it must equal the audience of the
 /// project's CI trust policy. Default: `https://api.axiomcore.dev/ci/<project id>` when the
 /// project is given by id. Same variable as `infra ci run`.
@@ -97,7 +99,8 @@ pub fn fork_pull_request(payload: &Value) -> bool {
     }
 }
 
-/// How to fetch one GitHub Actions ID token.
+/// How to fetch one GitHub Actions ID token: the job's request URL and bearer, checked by the
+/// IF8 signer module ([`GithubOidcRequest`]); the audience is chosen per exchange.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OidcRequest {
     request_url: String,
@@ -111,48 +114,48 @@ impl std::fmt::Debug for OidcRequest {
     }
 }
 
+fn sign_fail(e: SignError) -> Fail {
+    match e {
+        SignError::Upstream { status, message, .. } => Fail::new(
+            CREDENTIALS,
+            format!("GitHub Actions OIDC: no token (HTTP {status}){}", if message.is_empty() { String::new() } else { format!(": {message}") }),
+        ),
+        SignError::Credentials(m) if m.contains(REQUEST_URL_VAR) => Fail::new(CREDENTIALS, format!("{REQUEST_URL_VAR} must use https (plain http is allowed only to a loopback address): {m}")),
+        other => Fail::new(CREDENTIALS, format!("GitHub Actions OIDC: {other}")),
+    }
+}
+
 impl OidcRequest {
     /// The request URL must be `https`, or `http` to a loopback IP literal (fakes), so the
-    /// request bearer never crosses a network in clear.
+    /// request bearer never crosses a network in clear (the IF8 signer's rule).
     pub fn new(request_url: String, request_token: String) -> Result<Self, Fail> {
-        let bad = |m: &str| Fail::new(CREDENTIALS, format!("{REQUEST_URL_VAR} {m}"));
-        let u = url::Url::parse(&request_url).map_err(|_| bad("is not a valid URL"))?;
-        let loopback_ip = match u.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
-        match u.scheme() {
-            "https" if u.host_str().is_some() => {}
-            "http" if loopback_ip => {}
-            "http" => return Err(bad("must use https (plain http is allowed only to a loopback address)")),
-            _ => return Err(bad("must use https")),
-        }
+        GithubOidcRequest::new(request_url.clone(), Secret::from(request_token.clone()), "check").map_err(sign_fail)?;
         Ok(Self { request_url, request_token: zeroize::Zeroizing::new(request_token) })
     }
 
+    fn signer(&self, audience: &str) -> Result<GithubOidcRequest, Fail> {
+        GithubOidcRequest::new(self.request_url.clone(), Secret::from(self.request_token.as_str().to_owned()), audience).map_err(sign_fail)
+    }
+
     /// `GET <url>&audience=<aud>` (the URL already carries a query string on GitHub).
-    pub fn url(&self, audience: &str) -> String {
-        let sep = if self.request_url.contains('?') { '&' } else { '?' };
-        let aud: String = url::form_urlencoded::byte_serialize(audience.as_bytes()).collect();
-        format!("{}{sep}audience={aud}", self.request_url)
+    pub fn url(&self, audience: &str) -> Result<String, Fail> {
+        Ok(self.signer(audience)?.request().map_err(sign_fail)?.uri().to_string())
     }
 
     /// Fetch the ID token (`{"value": "<jwt>"}`); it lives in memory for one exchange.
     pub async fn fetch(&self, audience: &str) -> Result<zeroize::Zeroizing<String>, Fail> {
         let fail = |m: String| Fail::new(CREDENTIALS, format!("GitHub Actions OIDC: {m}"));
+        let request = self.signer(audience)?.request().map_err(sign_fail)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(OIDC_TIMEOUT)
             .build()
             .map_err(|_| fail("the HTTP client could not start".into()))?;
-        let mut auth = reqwest::header::HeaderValue::from_str(&format!("bearer {}", self.request_token.as_str()))
-            .map_err(|_| fail(format!("{REQUEST_TOKEN_VAR} is not a valid header value")))?;
-        auth.set_sensitive(true);
-        let answer = client
-            .get(self.url(audience))
-            .header(reqwest::header::AUTHORIZATION, auth)
-            .header(reqwest::header::ACCEPT, "application/json; api-version=2.0")
+        let mut call = client.get(request.uri().to_string());
+        for (name, value) in request.headers() {
+            call = call.header(name.as_str(), value.as_bytes());
+        }
+        let answer = call
             .send()
             .await
             .map_err(|e| fail(format!("the token request failed ({})", if e.is_timeout() { "timeout" } else { "network" })))?;
@@ -164,16 +167,9 @@ impl OidcRequest {
 
 /// The ID token from the answer, or why there is none (never the body of a success).
 pub fn parse_response(status: u16, body: &[u8]) -> Result<zeroize::Zeroizing<String>, Fail> {
-    let fail = |m: String| Fail::new(CREDENTIALS, format!("GitHub Actions OIDC: {m}"));
-    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    if !(200..300).contains(&status) {
-        let message: String = v["message"].as_str().unwrap_or_default().chars().take(200).collect();
-        return Err(fail(format!("no token (HTTP {status}){}", if message.is_empty() { String::new() } else { format!(": {message}") })));
-    }
-    match v["value"].as_str() {
-        Some(t) if !t.is_empty() => Ok(zeroize::Zeroizing::new(t.to_owned())),
-        _ => Err(fail("the response has no token".into())),
-    }
+    let token = GithubOidcRequest::parse_response(status, body).map_err(sign_fail)?;
+    let text = String::from_utf8(token.expose().to_vec()).map_err(|_| Fail::new(CREDENTIALS, "GitHub Actions OIDC: the token is not text"))?;
+    Ok(zeroize::Zeroizing::new(text))
 }
 
 /// The audience: [`CLOUD_AUDIENCE_VAR`], else the default of a project given by id.
@@ -221,7 +217,7 @@ mod tests {
         let mut pairs = OIDC.to_vec();
         pairs.push(("GITHUB_EVENT_NAME", "push"));
         let Login::GithubActions(r) = select(&env_of(&pairs)).unwrap() else { panic!("not CI") };
-        assert_eq!(r.url("https://api.axiomcore.dev/ci/p"), "https://pipelines.actions.example/idtoken?api-version=2.0&audience=https%3A%2F%2Fapi.axiomcore.dev%2Fci%2Fp");
+        assert_eq!(r.url("https://api.axiomcore.dev/ci/p").unwrap(), "https://pipelines.actions.example/idtoken?api-version=2.0&audience=https%3A%2F%2Fapi.axiomcore.dev%2Fci%2Fp");
         assert!(!format!("{r:?}").contains("CANARY"));
         assert!(!format!("{r:?}").contains("api-version"), "the query string is not shown");
     }
@@ -266,7 +262,7 @@ mod tests {
         for bad in ["http://pipelines.actions.example/t", "ftp://127.0.0.1/t", "http://localhost/t", "not a url"] {
             assert_eq!(OidcRequest::new(bad.into(), "x".into()).unwrap_err().code, CREDENTIALS, "{bad}");
         }
-        assert_eq!(OidcRequest::new("http://127.0.0.1:9/t".into(), "x".into()).unwrap().url("a b"), "http://127.0.0.1:9/t?audience=a+b");
+        assert_eq!(OidcRequest::new("http://127.0.0.1:9/t".into(), "x".into()).unwrap().url("a b").unwrap(), "http://127.0.0.1:9/t?audience=a%20b");
     }
 
     #[test]

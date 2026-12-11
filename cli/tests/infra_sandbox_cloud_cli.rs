@@ -34,7 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn axiom(cloud_url: &str, profile: &Path, proj: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_axiom-cli"))
+    // `AXIOM_TEST_AXIOM_CLI` pins a copy of the binary for the laxiom e2e (a shared target
+    // dir may relink `axiom-cli` from another worktree while it runs).
+    Command::new(std::env::var_os("AXIOM_TEST_AXIOM_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_axiom-cli"))))
         .args(args)
         .current_dir(proj)
         .env("AXIOM_CLOUD_URL", cloud_url)

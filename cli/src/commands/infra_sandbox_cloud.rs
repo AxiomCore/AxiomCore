@@ -17,6 +17,7 @@
 //!
 //! The Cloud project is the one linked to the infrastructure folder (`axiom project link`).
 use super::infra_engine::{self as eng, Done, Fail, Project, Res};
+use super::infra_ci_login as ci_login;
 use super::infra_seed;
 use axiom_cloud::infra_sandbox::{InspectView, Sandbox, SandboxBundle, SandboxClient, SandboxCredentials, SandboxErrorCode, SandboxStatus, UpRequest};
 use axiom_cloud::infrastructure::{EnvironmentRef, IdempotencyKey, InfraError};
@@ -195,9 +196,14 @@ fn cloud_fail(e: InfraError) -> Fail {
     }
 }
 
-/// The signed-in session's sandbox client and the environment reference of the Cloud project
-/// linked to the infrastructure folder.
+/// The sandbox client and the environment reference of the Cloud project linked to the
+/// infrastructure folder: the signed-in session's, or in a trusted GitHub Actions job the CI
+/// token R14 exchanges for the job's OIDC token (F2; `auth.json` is never read there).
 async fn connect(root: &Path, env: &str) -> Result<(SandboxClient, EnvironmentRef), Fail> {
+    let vars = |k: &str| std::env::var(k).ok();
+    if let ci_login::Login::GithubActions(request) = ci_login::select(&vars)? {
+        return connect_ci(env, &request, &vars).await;
+    }
     let client = crate::auth_store::authenticated_cloud_client()
         .map_err(|e| Fail::new("AXINFRA_CLOUD_AUTH", format!("you are not signed in to Axiom Cloud; run `axiom login` ({e})")))?;
     let linked = [root.to_path_buf(), std::env::current_dir().unwrap_or_default()]
@@ -214,6 +220,22 @@ async fn connect(root: &Path, env: &str) -> Result<(SandboxClient, EnvironmentRe
         .ok_or_else(|| Fail::new("AXINFRA_CLOUD_PROJECT", "the Axiom Cloud project linked to this folder is no longer available; run `axiom project link`"))?;
     let sandbox = client.infra_sandbox().await.map_err(cloud_fail)?;
     let reference = EnvironmentRef::new(slug, env).map_err(cloud_fail)?;
+    Ok((sandbox, reference))
+}
+
+/// A trusted GitHub Actions job: the project is `AXIOM_CLOUD_PROJECT` (slug or id, both
+/// accepted by R14 and the sandbox routes; the folder link lives in `auth.json`, which CI never
+/// reads). The CI token is scoped to that project and `env`, so a CI login manages only the
+/// environment it was issued for.
+async fn connect_ci(env: &str, request: &ci_login::OidcRequest, vars: &dyn Fn(&str) -> Option<String>) -> Result<(SandboxClient, EnvironmentRef), Fail> {
+    let project = vars(ci_login::CLOUD_PROJECT_VAR).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).ok_or_else(|| {
+        Fail::new("AXINFRA_CLOUD_PROJECT", format!("no Axiom Cloud project for this CI job: set {} to the project slug", ci_login::CLOUD_PROJECT_VAR))
+    })?;
+    let audience = ci_login::audience(vars, &project)?;
+    let base = axiom_cloud::cloud_base_url().map_err(|e| Fail::new("AXINFRA_CLOUD", e.to_string()))?;
+    let grant = ci_login::exchange(request, &base, &project, env, &audience, cloud_fail).await?;
+    let sandbox = SandboxClient::new(&base, grant.credential()).map_err(cloud_fail)?;
+    let reference = EnvironmentRef::new(project, env).map_err(cloud_fail)?;
     Ok((sandbox, reference))
 }
 

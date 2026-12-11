@@ -322,6 +322,8 @@ dependencies = [
  "http 1.4.0",
  "indicatif",
  "infra-aws",
+ "infra-axiomcloud",
+ "infra-axiomcloud-local",
  "infra-cloudflare",
  "infra-engine",
  "infra-gcp",
@@ -2826,6 +2828,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "infra-axiomcloud"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "infra-model",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "infra-axiomcloud-local"
+version = "0.0.1"
+dependencies = [
+ "infra-model",
+ "infra-sandbox",
+ "nix",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "infra-cloudflare"
 version = "0.0.1"
 dependencies = [
@@ -2859,6 +2889,7 @@ dependencies = [
  "async-trait",
  "axiom-lib",
  "base64 0.22.1",
+ "getrandom 0.4.3",
  "infra-model",
  "infra-signers",
  "reqwest 0.12.28",

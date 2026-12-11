@@ -414,6 +414,46 @@ fn workload_dir_name(selector: &WorkloadSelector<'_>) -> String {
     }
 }
 
+/// DC10-18 (INT10): `AXINFRA_LINK_HOST_MISMATCH`. Each declared workload's
+/// link record for `environment` (`<env>/<workload>/link.json`) pins the
+/// infrastructure plan it was linked against (`infrastructure.planSha256`);
+/// the environment's `outputs.json` pins the plan last applied.
+///
+/// IF10 LINK-RELINK (ruling L10-LINK-1): `apply` links again itself, inside
+/// the apply (after the phases the link reads, before rollout) and after
+/// it, so after any apply the records pin the applied plan. This check is
+/// only the safety net for a record changed outside apply (an older
+/// `link.json` put back, a post-apply link that refused): a record pinning
+/// neither the applied plan nor the plan about to be applied (linked ahead
+/// with `axiom infra link`, which apply links again anyway) is stale.
+/// `apply` refuses before any change only when `axiom infra link` would
+/// succeed now (VERIFY10 deadlock): a link that itself needs this apply's
+/// outputs (`AIN311`) never blocks the apply, which links inside and after
+/// it. So a refused apply can always be fixed by `infra link`, and a refused
+/// link by `infra apply`: no cycle. No outputs yet, or a workload never
+/// linked here: nothing to check. Returns `(workload, linked plan, applied
+/// plan)` per stale workload.
+pub fn stale_links(infra: &InfraProject, environment: &str) -> Result<Vec<(String, String, String)>> {
+    let dir = environment_dir(&infra.root, environment, None);
+    let Some(outputs) = read_outputs(&dir)? else { return Ok(Vec::new()) };
+    let applied = outputs.plan_sha256;
+    // The digest link pins for the current plan (axiom-lib link/mod.rs).
+    let mut normalised = infra.plan.clone();
+    normalised.normalize();
+    let current = normalised.sha256().ok();
+    let mut stale = Vec::new();
+    for w in &infra.plan.workloads {
+        let short = w.id.strip_prefix("workload.").unwrap_or(&w.id);
+        let Ok(bytes) = std::fs::read(dir.join(short).join("link.json")) else { continue };
+        let Ok(record) = LinkRecord::from_canonical_bytes(&bytes) else { continue };
+        let pinned = record.infrastructure.plan_sha256;
+        if pinned != applied && Some(pinned) != current {
+            stale.push((w.id.clone(), record.infrastructure.plan_sha256.to_hex(), applied.to_hex()));
+        }
+    }
+    Ok(stale)
+}
+
 /// `<infra>/.axiom/infrastructure/<env>[/<instance>]`.
 pub fn environment_dir(infra_root: &Path, environment: &str, instance: Option<&str>) -> PathBuf {
     let mut dir = infra_root.join(".axiom/infrastructure").join(environment);
@@ -1203,6 +1243,19 @@ pub async fn infra_link(
     }
     if !dry_run {
         write_links(&links)?;
+        // INT10-FIX (C10-25): each `axiomCloud` site's hand-off bundle (the
+        // frontend's built output), which the apply uploads and whose
+        // manifest digest is the site row's `bundleSha256`.
+        if instance.is_none() {
+            let projects: BTreeMap<String, PathBuf> = infra.manifest.projects.iter().map(|(a, r)| (a.clone(), infra.root.join(&r.path))).collect();
+            for (site, place, written) in super::infra_axiom::write_site_bundles(&infra.root, &infra.plan, &projects, &environment)? {
+                if written {
+                    eprintln!("Site bundle for {site}: {place}");
+                } else {
+                    eprintln!("Site {site} not bundled: {place}");
+                }
+            }
+        }
     }
     report(&links, as_json, dry_run)
 }
@@ -1243,7 +1296,7 @@ fn locked_project(dir: &Path, alias: &str, path: &str, kind: LockedProjectKind, 
 /// The projects lock of the infrastructure project, if it has one. A lock
 /// that exists must be valid and must list exactly the manifest's backend and
 /// database projects (`check_against`), else `AIN302`.
-fn read_projects_lock(infra: &InfraProject) -> Result<Option<ProjectsLock>> {
+pub(super) fn read_projects_lock(infra: &InfraProject) -> Result<Option<ProjectsLock>> {
     let path = infra.root.join(PROJECTS_LOCK);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -1533,6 +1586,184 @@ pub async fn plan_mode_links(infra: &InfraProject, environment: &str, instance: 
         functions.push(link);
     }
     Ok(Some(PlanModeLinks { records, functions, staging }))
+}
+
+/// IF10 launch hand-off (CLI10-B, DC10-5): per container workload on `aws`
+/// or `gcp`, the launch configuration's provider fragment (ECS
+/// `environment`/`secrets`, Cloud Run `env`) as JSON text, the engine's
+/// `launch` property. Only when the environment has outputs and every value
+/// is known: a workload whose launch still has pending values (before the
+/// first apply) or whose link refuses is left out, and the engine keeps the
+/// state row's `launch`. Nothing is printed or written.
+pub async fn launch_configurations(infra: &InfraProject, environment: &str) -> Result<BTreeMap<String, TypedValue>> {
+    Ok(launch_and_concurrency(infra, environment).await?.0)
+}
+
+/// [`launch_configurations`], plus (INT10, DC10-4 / AIN370) each container
+/// workload's requests per instance when its backend has sandbox actions
+/// (`1`: one invocation per instance). Workloads without sandbox actions are
+/// absent (the driver's default applies).
+pub async fn launch_and_concurrency(infra: &InfraProject, environment: &str) -> Result<(BTreeMap<String, TypedValue>, BTreeMap<String, i64>)> {
+    let mut out = BTreeMap::new();
+    let mut concurrency = BTreeMap::new();
+    if !infra.plan.workloads.iter().any(|w| w.runtime == axiom_lib::infrastructure::enums::WorkloadRuntime::Container) {
+        return Ok((out, concurrency));
+    }
+    let Some(outputs) = read_outputs(&environment_dir(&infra.root, environment, None))? else { return Ok((out, concurrency)) };
+    let Some(penv) = infra.plan.environments.iter().find(|e| e.name == environment) else { return Ok((out, concurrency)) };
+    let (_staging, built) = build_workload_backends(infra, true).await?;
+    for w in infra.plan.workloads.iter().filter(|w| w.runtime == axiom_lib::infrastructure::enums::WorkloadRuntime::Container) {
+        let Some(backend) = built.get(&w.backend) else { continue };
+        if backend.plan.actions.values().any(|a| matches!(a.implementation, axiom_lib::backend::Implementation::Sandbox { .. })) {
+            concurrency.insert(w.id.clone(), 1);
+        }
+        if let Some(l) = launch_of(infra, penv, w, backend, &outputs) {
+            out.insert(w.id.clone(), l);
+        }
+    }
+    Ok((out, concurrency))
+}
+
+/// Development builds (into a staging folder, kept alive by the returned
+/// guard) of the backend of each declared workload (`containers`: container
+/// workloads only), by alias. A backend that is not a `[projects.<alias>]`
+/// entry importing this infrastructure project is left out.
+async fn build_workload_backends(infra: &InfraProject, containers: bool) -> Result<(tempfile::TempDir, BTreeMap<String, BackendBuilt>)> {
+    let backends = projects_of_kind(infra, "backend")?;
+    let staging = tempfile::tempdir()?;
+    let mut built: BTreeMap<String, BackendBuilt> = BTreeMap::new();
+    for w in &infra.plan.workloads {
+        if containers && w.runtime != axiom_lib::infrastructure::enums::WorkloadRuntime::Container {
+            continue;
+        }
+        let alias = &w.backend;
+        if built.contains_key(alias) {
+            continue;
+        }
+        let Some((_, dir)) = backends.iter().find(|(a, _)| a == alias) else { continue };
+        let Some(import) = backend_import(dir)?.filter(|i| i.infra_root == infra.root) else { continue };
+        let out = staging.path().join(alias).join("backend.axiom");
+        built.insert(alias.clone(), build_backend(dir, &import, Some(&out)).await?);
+    }
+    Ok((staging, built))
+}
+
+/// The launch configuration of container workload `w` (the engine's
+/// `launch` property): its provider fragment from a link with `outputs`,
+/// `None` when the link refuses, the host has no fragment, or a value is
+/// still pending.
+fn launch_of(infra: &InfraProject, penv: &axiom_lib::infrastructure::plan::PlanEnvironment, w: &axiom_lib::infrastructure::plan::PlanWorkload, backend: &BackendBuilt, outputs: &Outputs) -> Option<TypedValue> {
+    use axiom_lib::infrastructure::link::launch::{self, LaunchHost, LaunchInput};
+    let siblings_owned = sibling_contracts(infra, backend).ok()?;
+    let siblings: Vec<SiblingInput<'_>> =
+        siblings_owned.iter().map(|(alias, directory, contract)| SiblingInput { alias, directory, contract: contract.as_ref() }).collect();
+    let contract_sha256 = Sha256Digest::parse(&backend.plan.contract_sha256)?;
+    let input = link::LinkInput {
+        infrastructure: &infra.plan,
+        contract: &infra.contract,
+        artifact_sha256: infra.artifact_sha256,
+        environment: &penv.name,
+        instance: None,
+        workload: WorkloadSelector::Declared(&w.id),
+        backend: BackendInput {
+            alias: &w.backend,
+            plan: &backend.plan,
+            contract: &backend.contract,
+            contract_sha256,
+            lock_entry: backend.lock_entry.as_ref(),
+        },
+        siblings: &siblings,
+        outputs: Some(outputs),
+        target: TargetClass::Development,
+        approval: Approval::Auto,
+        previous: None,
+    };
+    let linked = link::link(&input).ok()?;
+    let l = launch::launch(&LaunchInput { infrastructure: &infra.plan, environment: penv, workload: w, link: &linked, outputs: Some(outputs) }).ok()?;
+    let fragment = match l.host {
+        LaunchHost::Ecs => launch::ecs_container(&l),
+        LaunchHost::CloudRun => launch::cloud_run_container(&l),
+        _ => return None,
+    };
+    let pending = fragment.get("pending").is_some_and(|p| p.as_object().is_some_and(|o| !o.is_empty()) || p.as_array().is_some_and(|a| !a.is_empty()));
+    (!pending).then(|| TypedValue::String(fragment.to_string()))
+}
+
+/// What [`relink_environment`] did.
+#[derive(Debug, Default)]
+pub struct Relinked {
+    /// `workload.<w>` → launch configuration, from the outputs given (the
+    /// same derivation as [`launch_and_concurrency`] on the next apply).
+    pub launch: BTreeMap<String, TypedValue>,
+    /// Workloads whose link files were written.
+    pub linked: Vec<String>,
+    /// Workloads whose link refused (`workload: message`); their files are
+    /// left as they were.
+    pub refused: Vec<String>,
+}
+
+/// IF10 LINK-RELINK (ruling L10-LINK-1): the link step `axiom infra apply`
+/// runs itself in an emulated environment, with `outputs` (the outputs of
+/// the plan being applied, as far as it is applied). Links every declared
+/// workload as `axiom infra link --env <environment>` would, writes the
+/// link files of those that link, and returns each container workload's
+/// launch configuration from the same outputs. Nothing is printed to
+/// stdout; link diagnostics go to stderr.
+pub async fn relink_environment(root: &Path, environment: &str, outputs: &Outputs) -> Result<Relinked> {
+    relink_environment_with(root, environment, outputs, true).await
+}
+
+/// [`relink_environment`]; `write: false` links without writing anything
+/// (apply's check whether `axiom infra link` would succeed now).
+pub async fn relink_environment_with(root: &Path, environment: &str, outputs: &Outputs, write: bool) -> Result<Relinked> {
+    let infra = load_infra(root, false)?;
+    let mut done = Relinked::default();
+    if infra.plan.workloads.is_empty() || !is_emulated(&infra.plan, environment) {
+        return Ok(done);
+    }
+    let Some(penv) = infra.plan.environments.iter().find(|e| e.name == environment) else { return Ok(done) };
+    let (_staging, built) = build_workload_backends(&infra, false).await?;
+    let mut links = Vec::new();
+    for w in &infra.plan.workloads {
+        let Some(backend) = built.get(&w.backend) else {
+            done.refused.push(format!("{}: backend `{}` is not a backend project importing this infrastructure", w.id, w.backend));
+            continue;
+        };
+        let job = LinkJob {
+            infra: &infra,
+            backend,
+            alias: &w.backend,
+            environment,
+            instance: None,
+            workload: WorkloadSelector::Declared(&w.id),
+            target: TargetClass::Development,
+            plan_mode: false,
+        };
+        match link_job_with(&job, Some(outputs), &HostedEgress::default()) {
+            Ok(l) => {
+                done.linked.push(w.id.clone());
+                links.push(l);
+            }
+            Err(e) => done.refused.push(format!("{}: {e:#}", w.id)),
+        }
+        if w.runtime == axiom_lib::infrastructure::enums::WorkloadRuntime::Container {
+            if let Some(l) = launch_of(&infra, penv, w, backend, outputs) {
+                done.launch.insert(w.id.clone(), l);
+            }
+        }
+    }
+    if write {
+        write_links(&links)?;
+        // As `axiom infra link` (INT10-FIX): each `axiomCloud` site's
+        // hand-off bundle.
+        let projects: BTreeMap<String, PathBuf> = infra.manifest.projects.iter().map(|(a, r)| (a.clone(), infra.root.join(&r.path))).collect();
+        for (site, place, written) in super::infra_axiom::write_site_bundles(&infra.root, &infra.plan, &projects, environment)? {
+            if !written {
+                eprintln!("Site {site} not bundled: {place}");
+            }
+        }
+    }
+    Ok(done)
 }
 
 #[cfg(test)]

@@ -79,13 +79,14 @@ kind = "backend"
 | `registry` | `Registries.<name>` | the only registry | Where the workload's image is pushed. See [Registries and image builds](/infrastructure/registry-and-images). |
 | `scheduler` | `Schedulers.<name>` | the only scheduler on the workload's provider | Which scheduler fires the backend's schedules. See [Schedules](/infrastructure/schedules#choose-a-workloads-scheduler). |
 
-For a container workload, `memory`, `instances` and `ingress` are checked but
-not used yet: nothing is provisioned for it. A
-[function](/infrastructure/functions) or [Worker](/infrastructure/cloudflare)
-workload is provisioned on its page's terms. `logRetention` sets how long the workload's logs
-are kept (see [Logs and alerts](/infrastructure/observability)). Other
-arguments (`labels`, `name`, `on`, `options`, `removal`, `renamedFrom`,
-`runAs`) are `AIN112`, and so is a `workload` inside a composite-kind body. Two workloads
+How `memory`, `instances` and `ingress` are realised, and the other
+arguments (`labels`, `name`, `network`, `on`, `options`, `registry`,
+`removal`, `renamedFrom`, `runAs`), are on
+[Workloads on containers](/infrastructure/workloads). `logRetention` sets how
+long the workload's logs are kept (see [Logs and alerts](/infrastructure/observability)).
+A `workload` inside a composite-kind body is `AIN112`. A workload
+binds an [identity](/infrastructure/identity) through its backend's
+authentication provider. Two workloads
 with one name are `AIN114`. A workload is never part of the public contract.
 
 Besides `bind`, a workload can hold `deliver` children, which route the
@@ -268,6 +269,21 @@ for an emulated environment. A binding whose `INFRA_` values need outputs
 still links before the environment is applied. `axiom run` applies the
 environment first; `axiom infra link` does not, and running a backend from
 its files before an apply is refused with `AIN311`.
+
+In an emulated environment, `axiom infra apply` links again itself. When
+workloads roll out, it links after the network, data and migration steps,
+using the outputs those steps wrote, and the workloads roll out with that
+link. It also links after the apply whenever the outputs changed. You don't
+need to run `axiom infra link` after an apply that changes the plan.
+
+Each workload's link records the plan it was linked against. If a link file
+is changed outside apply and ends up behind the applied plan (for example,
+an older `link.json` is restored), the next `axiom infra apply` refuses with
+`AXINFRA_LINK_HOST_MISMATCH` before changing anything, but only when
+`axiom infra link` can fix it right away. If the link itself needs outputs
+that only this apply creates (`AIN311`), the apply goes ahead and links
+during the apply instead. A refused apply is always fixed by
+`axiom infra link`, and a link refused with `AIN311` by `axiom infra apply`.
 
 ## Run a backend with `axiom run`
 
@@ -467,4 +483,5 @@ and [Live environments](/infrastructure/live-environments).
 
 - [`axiom infra link` and `axiom infra lock`](/infrastructure/cli#axiom-infra-link)
 - [Use infrastructure in a backend](/infrastructure/backend-import)
+- [Workloads on containers](/infrastructure/workloads#host-fit)
 - [Error codes](/reference/error-codes#link-step)

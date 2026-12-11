@@ -44,6 +44,7 @@ use infra_engine::{
 use infra_engine::{EnvironmentClass, LockInfo, LockRequest, StateLock, StoreDescription};
 use super::infra_credentials::{self as creds, GuardEndpoints, LiveEnv};
 use infra_engine::derived::image::ImageInput;
+use infra_engine::derived::Release;
 use infra_engine::{WaitPolicy, WaitReason};
 use infra_model::change::{ChangeSet, RiskClass};
 use infra_model::codec::{Document, Timestamp};
@@ -277,6 +278,8 @@ pub enum EngineCommand<'a> {
     Status { env: Option<&'a str> },
     /// `axiom infra dns` (manual DNS mode records, IF9 DC9-14).
     Dns { env: Option<&'a str> },
+    /// `axiom infra rollback` (IF10 DC10-19).
+    Rollback { env: Option<&'a str>, workload: &'a str },
 }
 
 impl EngineCommand<'_> {
@@ -289,6 +292,7 @@ impl EngineCommand<'_> {
             Self::Outputs { .. } => "outputs",
             Self::Status { .. } => "status",
             Self::Dns { .. } => "dns",
+            Self::Rollback { .. } => "rollback",
         }
     }
 }
@@ -403,6 +407,10 @@ pub(super) async fn dispatch_with(start: &Path, command: EngineCommand<'_>, opts
             let env = project.environment(env)?;
             super::infra_dns::cmd_dns(&project, &env)
         }
+        EngineCommand::Rollback { env, workload } => {
+            let env = project.environment(env)?;
+            super::infra_rollback::cmd_rollback(&project, &env, workload).await
+        }
     }
 }
 
@@ -435,6 +443,11 @@ impl Project {
     /// The project's `AxiomDeps.toml` (`[state]`, `[approvers]`).
     pub(super) fn manifest(&self) -> &axiom_lib::deps_manifest::AxiomDepsManifestV2 {
         &self.infra.manifest
+    }
+
+    /// The loaded project (manifest, lock, root). CLI10-B.
+    pub(super) fn infra(&self) -> &InfraProject {
+        &self.infra
     }
 
     pub(super) fn root(&self) -> &Path {
@@ -480,6 +493,17 @@ impl Project {
     /// A declared environment, emulated or live (DC8-1 split).
     pub(super) fn declared(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
         self.plan().environment(env).ok_or_else(|| Fail::new("AIN310", format!("environment `{env}` is not declared")))
+    }
+
+    /// IF10 (DC10-15): the environment the engine commands drive. As
+    /// [`Self::emulated`], except that a live environment of an
+    /// `axiomCloud`-only plan is allowed: Axiom Cloud is reached with the
+    /// user's own session (`infra_axiom`), so `AIN112` is lifted for it only.
+    pub(super) fn engine_environment(&self, env: &str) -> std::result::Result<&infra_model::plan::PlanEnvironment, Fail> {
+        match self.plan().environment(env) {
+            Some(e) if e.mode == PlanMode::Live && super::infra_axiom::axiom_only(self.plan()) => Ok(e),
+            _ => self.emulated(env),
+        }
     }
 
     /// The emulated environments' file store.
@@ -784,6 +808,8 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
             Some(ProviderKind::Local) => continue,
             // SaaS providers: checked below (IF17 SP-8).
             Some(k) if super::infra_saas::vendor(k).is_some() => continue,
+            // IF10 (DC10-15): Axiom Cloud realises its kinds (no sandbox class).
+            Some(ProviderKind::AxiomCloud) => continue,
             other => {
                 return Err(Fail::new(
                     "AXINFRA_PROVIDER_UNBOUND",
@@ -801,7 +827,7 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
 
 /// The engine target of an emulated environment.
 pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Target, Option<Running>), Fail> {
-    let penv = p.emulated(env)?;
+    let penv = p.engine_environment(env)?;
     let plan = p.plan();
     check_classes(plan)?;
     // Image builds (IF9 DC9-16/17): the package contexts of this environment
@@ -819,7 +845,8 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
     // read it from the project's secret source at plan and apply.
     t.secret_values = super::infra_saas::ProjectSecretValues::new(p.root(), env).bound();
     let mut run = None;
-    let local = Arc::new(infra_local::LocalDriver::new(p.root()));
+    // IF10 CLI10-B: the sandbox migration runner reads the lock and binds.
+    let local = Arc::new(infra_local::LocalDriver::new(p.root()).with_hooks(super::infra_sandbox_local::Hooks::of(p)));
     for prov in &plan.providers {
         match prov.kind {
             // Bound above (only providers with rows).
@@ -886,6 +913,18 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
                 let env_key = infra_model::identity::environment_key(env, None);
                 let states: Vec<State> = p.store()?.read(&env_key)?.into_iter().collect();
                 let b = super::infra_cloudflare::emulated_binding(plan, penv, &prov.id, p.root(), &states, local.clone())?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            // IF10 (DC10-16): an emulated environment whose sandbox is the
+            // local Axiom Cloud: the plane's own session; workload and
+            // migration rows on the local engine.
+            ProviderKind::AxiomCloud if penv.mode == PlanMode::Emulated && super::infra_sandbox_axiom::claims(p.root(), plan, env) => {
+                let b = super::infra_sandbox_axiom::binding(p.root(), plan, penv, &prov.id, local.clone())?;
+                t.providers.insert(prov.id.clone(), b);
+            }
+            // IF10 (DC10-15): Axiom Cloud with the user's session.
+            ProviderKind::AxiomCloud => {
+                let b = super::infra_axiom::binding(p.root(), plan, penv, &prov.id)?;
                 t.providers.insert(prov.id.clone(), b);
             }
             other => {
@@ -1054,6 +1093,10 @@ fn gcp_binding(
         max_polls: 200,
     };
     config.image_build = gcp_image_build(penv.protected, contexts);
+    // IF10 lead ruling L10-SBX-2 (CLI10-B): Private Service Access is
+    // `substituted` in floci-gcp runs (floci-gcp refuses `VPC_PEERING`
+    // addresses; the sandbox's databases are local).
+    config.psa_substituted = true;
     let driver = Arc::new(infra_gcp::GcpDriver::new(config).map_err(|e| Fail::new("AXINFRA_PROVIDER_UNBOUND", e.to_string()))?);
     Ok(ProviderBinding::from_plan(plan, penv, provider, driver, Some(endpoint), DEFAULT_EMULATED_GCP_REGION, &project)?)
 }
@@ -1908,6 +1951,8 @@ pub(super) async fn compute_with(
     }
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
     req.driven = driven.map(|r| r as &dyn infra_engine::DrivenRoots);
+    let release = if destroy { None } else { with_launch(p, env, release(p, env, Some(&state))?).await? };
+    req.release = release;
     Ok(plan(&req, target, &mut InstanceIdGenerator::os()).await?)
 }
 
@@ -1951,6 +1996,7 @@ async fn cmd_plan(p: &Project, env: &str, sel: &Sel, out: Option<&Path>, refresh
     }
     let mut human = change_human(&planned.change_set, &sha);
     human.push_str(&reach_human(&planned.change_set, &planned.notes));
+    human.push_str(&order_human(&planned.notes));
     for w in &builds {
         human.push_str(&format!("Warning: {w}\n"));
     }
@@ -2101,6 +2147,38 @@ pub(super) async fn cmd_apply_with(
         None => None,
     };
     let plan_doc = p.plan();
+    // DC10-18: a workload whose link is behind the applied plan is not rolled out.
+    if !destroy {
+        let stale = infra_link::stale_links(p.infra(), env).map_err(Fail::cli)?;
+        // No cycle (VERIFY10): refuse only when `infra link` would succeed
+        // now; a link that needs this apply's outputs is done by the apply
+        // itself (L10-LINK-1).
+        let linkable = !stale.is_empty() && relinks(p, env) && link_would_succeed(p, env).await;
+        if !stale.is_empty() && !linkable {
+            eprintln!(
+                "Note: the link of {} is behind the applied plan and cannot run before this apply; apply links again before rollout.",
+                stale.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        if let Some((w, linked, now)) = stale.first().filter(|_| linkable) {
+            return Err(Fail::new(
+                "AXINFRA_LINK_HOST_MISMATCH",
+                format!(
+                    "{w} was linked against plan {} but plan {} is applied; run `axiom infra link --env {env}` before apply{}",
+                    &linked[..12.min(linked.len())],
+                    &now[..12.min(now.len())],
+                    if stale.len() > 1 { format!(" ({} workloads)", stale.len()) } else { String::new() }
+                ),
+            ));
+        }
+        // INT10: a version added to an emulated GCP secret since the last
+        // apply reaches this apply's launch values (outputs pin it; written
+        // again after the apply, which rewrites outputs from state).
+        super::infra_seed::refresh_gcp_secret_versions(p, env).await?;
+    }
+    // LINK-RELINK: the outputs this apply started from; a post-apply link
+    // runs when they moved.
+    let outputs_before = std::fs::read(p.instance_dir(env, sel.inst()).join("outputs.json")).ok();
     let imports = p.imports(env, sel.inst())?;
     let cx = EnvContext::new(plan_doc, env, sel.inst())?;
     let (change, notes) = match change_file {
@@ -2200,6 +2278,9 @@ pub(super) async fn cmd_apply_with(
     // destroy derives nothing.
     req.derived = if destroy { None } else { inputs.derived.clone() };
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
+    // IF10 hand-off (CLI10-A): image/package digests, schema digests and
+    // site content digests, the same inputs the change set was planned with.
+    req.release = if destroy { None } else { with_launch(p, env, release(p, env, store.as_dyn().read(&cx.env_key)?.as_ref())?).await? };
     req.wait = wait.then(|| WaitPolicy { ceiling_ms: sel.wait_ceiling_ms, ..WaitPolicy::default() });
     req.driven = tofu.map(|r| r as &dyn infra_engine::DrivenRoots);
     // IF14 instances: one clock for the expiry and the approval record; a
@@ -2213,6 +2294,13 @@ pub(super) async fn cmd_apply_with(
         req.now = Some(now);
         req.destroy = destroy;
         base["instance"] = json!({"name": sel.instance, "key": sel.key});
+    }
+    // IF10 LINK-RELINK (ruling L10-LINK-1): link again inside the apply,
+    // with the outputs of the phases before rollout, and roll out with it.
+    req.progress = super::infra_rollback::stderr_progress();
+    let relinks = !destroy && relinks(p, env);
+    if relinks {
+        req.relink = Some(relink_hook(p, env, run.as_ref()));
     }
     if live.is_some() {
         base["live"] = live_json(&bound);
@@ -2269,6 +2357,7 @@ pub(super) async fn cmd_apply_with(
     }
     let mut human = change_human(&change, &sha);
     human.push_str(&reach_human(&change, &[]));
+    human.push_str(&order_human(&notes));
     for w in &builds {
         human.push_str(&format!("Warning: {w}\n"));
     }
@@ -2276,6 +2365,10 @@ pub(super) async fn cmd_apply_with(
         let (outcome, detail) = outcome_json(&r.outcome);
         let detail = if detail.is_null() { String::new() } else { format!(" ({})", detail) };
         human.push_str(&format!("  → terraform root {} {outcome}{detail}\n", r.root));
+    }
+    if let Some((j, text)) = super::infra_rollback::phase_report(&summary) {
+        merge(&mut base, j);
+        human.push_str(&text);
     }
     for r in &summary.results {
         let outcome = match &r.outcome {
@@ -2297,6 +2390,17 @@ pub(super) async fn cmd_apply_with(
     }
     if !retained.is_empty() {
         human.push_str(&format!("Retained (left in the cloud, rows removed): {}\n", retained.join(", ")));
+    }
+    // IF9 ENG-STAB (DC9-5), shown at INT10: network rows kept widened because
+    // a dependent did not succeed; the next apply narrows them.
+    if !summary.widened.is_empty() {
+        base["widened"] = json!(summary.widened);
+        for (net, deps) in &summary.widened {
+            human.push_str(&format!(
+                "Widened: {net} keeps its old and new rules because {} did not finish; the next `axiom infra apply` narrows it.\n",
+                deps.join(", ")
+            ));
+        }
     }
     if summary.is_waiting() {
         human.push_str(&format!(
@@ -2378,6 +2482,26 @@ pub(super) async fn cmd_apply_with(
             return Err(f.data(base));
         }
     }
+    // INT10: an emulated GCP environment pins its secrets' latest versions
+    // (no seeds there; AIN342 asks for a version, then apply and link).
+    if !destroy {
+        if let Err(f) = super::infra_seed::refresh_gcp_secret_versions(p, env).await {
+            base["secretVersionsError"] = json!(f.message);
+        }
+    }
+    // LINK-RELINK: the in-apply link, and a link after the apply when the
+    // outputs moved (a plan change without a rollout, seeded secrets, a link
+    // the in-apply step could not finish), so the records pin the applied
+    // plan and the next apply needs no `axiom infra link`.
+    if let Some(r) = &summary.relink {
+        base["relink"] = json!({"replaced": r.replaced, "error": r.error});
+        if !r.replaced.is_empty() {
+            human.push_str(&format!("Linked again before rollout: {}\n", r.replaced.join(", ")));
+        }
+        if let Some(e) = &r.error {
+            human.push_str(&format!("Warning: the link before rollout gave nothing ({e}); rolled out with the planned launch values\n"));
+        }
+    }
     let driven_fidelity = tofu.map(|r| r.driven_fidelity()).unwrap_or_default();
     // IF12 C12-9: a GCP-only emulated environment has no supervised engine,
     // but its substituted function workloads still get a fidelity report.
@@ -2434,6 +2558,24 @@ pub(super) async fn cmd_apply_with(
             // secret's current (seeded) version for the link step.
             if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, r.record.endpoint(), &r.record.region, &r.deployer).await {
                 base["secretVersionsError"] = json!(f.message);
+            }
+        }
+    }
+    if relinks {
+        let after = std::fs::read(p.instance_dir(env, sel.inst()).join("outputs.json")).ok();
+        let stale = infra_link::stale_links(p.infra(), env).map(|v| !v.is_empty()).unwrap_or(true);
+        if after != outputs_before || stale {
+            match post_apply_relink(p, env).await {
+                Ok(done) => {
+                    base["linkedAfterApply"] = json!({"linked": done.linked, "refused": done.refused});
+                    for r in &done.refused {
+                        human.push_str(&format!("Warning: link after apply refused {r}; run `axiom infra link --env {env}` once it is fixed\n"));
+                    }
+                }
+                Err(e) => {
+                    base["linkedAfterApply"] = json!({"error": format!("{e:#}")});
+                    human.push_str(&format!("Warning: link after apply failed: {e:#}\n"));
+                }
             }
         }
     }
@@ -2855,6 +2997,216 @@ fn outcome_json(o: &Outcome) -> (&'static str, Value) {
 
 // ---------------------------------------------------------------------------
 // IF9: reachability section, image builds
+
+/// The engine's apply-order note (IF10 DC10-7), when the change set runs in
+/// phases: `Apply order: widen (…) → data (…) → migrate (…) → …`.
+pub(super) fn order_human(notes: &[String]) -> String {
+    notes
+        .iter()
+        .filter_map(|n| n.strip_prefix("apply order: "))
+        .map(|o| format!("Apply order: {o}\n"))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// IF10 hand-off (CLI10-A): what was built, as digests
+
+/// `sha256:<hex>`.
+fn sha_ref(hex: &str) -> String {
+    format!("sha256:{hex}")
+}
+
+/// The release the engine plans and applies with (IF10, `Release`):
+///
+/// * `digests` — per container workload: the registry digest of its
+///   `image.<w>` row when that row was built from the current package
+///   context (`contextSha256`), else `sha256:<contextSha256>` of the package
+///   context, else `sha256:<artifact>` of the backend artifact pinned in
+///   `AxiomProjects.lock`. A new digest is a rollout; the same one is not.
+/// * `schemas` — per `sqlDatabase` whose `project` is a database project
+///   pinned in `AxiomProjects.lock`: `sha256:<artifact>` (the
+///   `database-schema` package). A new one runs the migration row.
+/// * `sites` — per `aws`/`gcp` site: [`content_sha256`] of its frontend's
+///   built output (`dist`, `build` or `out`), when built.
+///
+/// `None` when nothing is known: the engine keeps what state holds.
+pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::result::Result<Option<Release>, Fail> {
+    let plan = p.plan();
+    let contexts: BTreeMap<String, String> = PackageContexts::new(p, env)
+        .inputs(plan)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| (i.workload, i.context_sha256))
+        .collect();
+    let lock = infra_link::read_projects_lock(&p.infra).map_err(Fail::cli)?;
+    let locked = |alias: &str| lock.as_ref().and_then(|l| l.project(alias)).map(|x| x.artifact_sha256.to_hex());
+    let mut r = Release::default();
+    for w in plan.workloads.iter().filter(|w| w.runtime == infra_model::enums::WorkloadRuntime::Container) {
+        let built = contexts.get(&w.id).and_then(|ctx| image_digest(state, &w.id, ctx));
+        let digest = built.or_else(|| contexts.get(&w.id).map(|c| sha_ref(c))).or_else(|| locked(&w.backend).map(|h| sha_ref(&h)));
+        if let Some(d) = digest {
+            r.digests.insert(w.id.clone(), d);
+        }
+    }
+    // IF10 (DC10-15): an axiomCloud workload's release digest is its
+    // container input's manifest digest (the hand-off folder).
+    // (Never an image digest: without a hand-off folder, state keeps its value.)
+    let handed = super::infra_axiom::workload_digests(p.root(), plan, env)?;
+    // INT10-FIX (C10-25): in the local Axiom Cloud sandbox the workload is
+    // `localEngine` (`axiom serve`) and has no hand-off folder; its release
+    // digest is the one an aws/gcp container workload gets (package context,
+    // else the backend artifact pinned in the projects lock), so a backend
+    // change is exactly one rollout there too.
+    let plane_sandbox = super::infra_sandbox_axiom::exists(p.root(), env);
+    for w in super::infra_axiom::axiom_workloads(plan) {
+        let local = r.digests.remove(&w);
+        if let (true, false, Some(d)) = (plane_sandbox, handed.contains_key(&w), local) {
+            r.digests.insert(w, d);
+        }
+    }
+    for (w, d) in handed {
+        r.digests.insert(w, d);
+    }
+    for res in plan.resources.iter().filter(|x| x.kind == infra_model::ResourceKind::SqlDatabase) {
+        if let Some(infra_model::value::TypedValue::String(alias)) = res.property("project") {
+            if let Some(h) = locked(alias) {
+                r.schemas.insert(res.id.clone(), sha_ref(&h));
+            }
+        }
+    }
+    for res in plan.resources.iter().filter(|x| x.kind == infra_model::ResourceKind::Site) {
+        if !matches!(plan.provider(&res.provider).map(|x| x.kind), Some(ProviderKind::Aws | ProviderKind::Gcp)) {
+            continue;
+        }
+        let Some(infra_model::value::TypedValue::String(alias)) = res.property("frontend") else { continue };
+        let Some(reference) = p.infra.manifest.projects.get(alias) else { continue };
+        let Ok(dir) = super::deploy_bundle::default_frontend_dir(&p.root().join(&reference.path)) else { continue };
+        r.sites.insert(res.id.clone(), content_sha256(&dir)?);
+    }
+    // INT10-FIX (C10-25): an `axiomCloud` site's digest is its hand-off
+    // bundle's manifest digest (written by the link step).
+    for (site, sha) in super::infra_axiom::site_digests(p.root(), plan, env)? {
+        r.sites.insert(site, sha);
+    }
+    Ok((!(r.digests.is_empty() && r.schemas.is_empty() && r.sites.is_empty())).then_some(r))
+}
+
+/// Whether `apply` links itself (ruling L10-LINK-1): an emulated
+/// environment (link refuses live ones, AIN112) declaring workloads.
+fn relinks(p: &Project, env: &str) -> bool {
+    let plan = &p.infra().plan;
+    !plan.workloads.is_empty() && plan.environments.iter().any(|e| e.name == env && e.mode == axiom_lib::infrastructure::Mode::Emulated)
+}
+
+/// The in-apply link (ruling L10-LINK-1): write the outputs the engine gives
+/// (the plan being applied, rows before rollout) as `outputs.json`, pin the
+/// sandbox secrets' current versions in it as after an apply, then link
+/// every workload with it ([`infra_link::relink_environment`]) and hand the
+/// launch values to the rollout. Runs on a blocking thread (the link builds
+/// the backends).
+fn relink_hook(p: &Project, env: &str, run: Option<&Running>) -> infra_engine::apply::RelinkHook {
+    let root = p.infra().root.clone();
+    let env = env.to_owned();
+    let aws = run.map(|r| (r.record.endpoint(), r.record.region.clone(), r.deployer.clone()));
+    let handle = tokio::runtime::Handle::current();
+    std::sync::Arc::new(move |outputs: Outputs| -> infra_engine::apply::RelinkFuture {
+        let (root, env, aws, handle) = (root.clone(), env.clone(), aws.clone(), handle.clone());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(async move {
+                    let dir = infra_link::environment_dir(&root, &env, None);
+                    let bytes = Document::to_canonical_bytes(&outputs).map_err(|e| format!("outputs: {e}"))?;
+                    write_private(&dir.join("outputs.json"), &bytes).map_err(|f| f.message)?;
+                    let p = Project::load(&root).map_err(|f| f.message)?;
+                    if let Some((endpoint, region, deployer)) = &aws {
+                        super::infra_seed::refresh_secret_versions(&p, &env, endpoint.clone(), region, deployer).await.map_err(|f| f.message)?;
+                    }
+                    super::infra_seed::refresh_gcp_secret_versions(&p, &env).await.map_err(|f| f.message)?;
+                    let outputs = infra_link::read_outputs(&dir).map_err(|e| format!("{e:#}"))?.ok_or("outputs.json is missing")?;
+                    let done = infra_link::relink_environment(&root, &env, &outputs).await.map_err(|e| format!("{e:#}"))?;
+                    if !done.refused.is_empty() {
+                        eprintln!("Link before rollout refused {}", done.refused.join("; "));
+                    }
+                    Ok(infra_engine::apply::Relinked { launch: done.launch })
+                })
+            })
+            .await
+            .map_err(|e| format!("link task: {e}"))?
+        })
+    })
+}
+
+/// Would `axiom infra link --env <env>` succeed now (every declared workload
+/// links with the environment's current outputs)? Writes nothing.
+async fn link_would_succeed(p: &Project, env: &str) -> bool {
+    let Ok(Some(outputs)) = infra_link::read_outputs(&p.instance_dir(env, None)) else { return false };
+    matches!(infra_link::relink_environment_with(&p.infra().root, env, &outputs, false).await, Ok(d) if d.refused.is_empty())
+}
+
+/// The link after an apply (ruling L10-LINK-1), with the outputs it wrote.
+async fn post_apply_relink(p: &Project, env: &str) -> anyhow::Result<infra_link::Relinked> {
+    let Some(outputs) = infra_link::read_outputs(&p.instance_dir(env, None))? else { return Ok(infra_link::Relinked::default()) };
+    infra_link::relink_environment(&p.infra().root, env, &outputs).await
+}
+
+/// IF10 launch hand-off (CLI10-B): `release` with each container
+/// workload's launch configuration ([`infra_link::launch_configurations`]),
+/// when the environment's outputs give every value.
+pub(super) async fn with_launch(p: &Project, env: &str, release: Option<Release>) -> std::result::Result<Option<Release>, Fail> {
+    let (launch, concurrency) = infra_link::launch_and_concurrency(&p.infra, env).await.map_err(Fail::cli)?;
+    if launch.is_empty() && concurrency.is_empty() {
+        return Ok(release);
+    }
+    let mut r = release.unwrap_or_default();
+    r.launch = launch;
+    r.concurrency = concurrency;
+    Ok(Some(r))
+}
+
+/// The registry digest of `image.<w>` when its row was built from `context`.
+fn image_digest(state: Option<&State>, workload: &str, context: &str) -> Option<String> {
+    let row = state?.row(&infra_engine::derived::image::image_id(workload))?;
+    let ctx = row.properties.iter().find(|x| x.name == "contextSha256").map(|x| &x.value);
+    if ctx != Some(&infra_model::value::TypedValue::String(context.to_owned())) {
+        return None;
+    }
+    match row.attributes.iter().find(|a| a.name == "digest").map(|a| &a.value) {
+        Some(infra_model::value::TypedValue::String(d)) if !d.is_empty() => Some(d.clone()),
+        _ => None,
+    }
+}
+
+/// `contentSha256` of a site (DC10-14): the SHA-256 (lowercase hex) of the
+/// sorted manifest of the built output, one line `<sha256 of file>  <path>`
+/// per regular file, paths relative with `/`. Symbolic links are refused:
+/// the site must not publish what lies outside its folder.
+pub fn content_sha256(dir: &Path) -> std::result::Result<String, Fail> {
+    use sha2::Digest;
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) -> std::result::Result<(), Fail> {
+        let io = |e: std::io::Error| Fail::new("AXINFRA_CLI", format!("read {}: {e}", dir.display()));
+        for entry in std::fs::read_dir(dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let path = entry.path();
+            let ty = entry.file_type().map_err(io)?;
+            if ty.is_symlink() {
+                return Err(Fail::new("AXINFRA_CLI", format!("{}: a site's built output may not contain symbolic links", path.display())));
+            }
+            if ty.is_dir() {
+                walk(root, &path, out)?;
+            } else if ty.is_file() {
+                let bytes = std::fs::read(&path).map_err(io)?;
+                let rel = path.strip_prefix(root).unwrap_or(&path).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+                out.push((rel, hex::encode(sha2::Sha256::digest(&bytes))));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, &mut files)?;
+    files.sort();
+    let manifest: String = files.iter().map(|(path, sha)| format!("{sha}  {path}\n")).collect();
+    Ok(hex::encode(sha2::Sha256::digest(manifest.as_bytes())))
+}
 
 /// The plan's reachability section (part 40 §2.6), after the resource
 /// changes: one line per change-set `reachability[]` entry, then the

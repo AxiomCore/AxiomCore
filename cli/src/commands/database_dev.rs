@@ -93,6 +93,13 @@ pub struct MigrateArgs {
     pub to: Option<String>,
     #[command(flatten)]
     pub impact: super::database_impact::Options,
+    /// IF10 (DC10-11, DBOBS): the environment's declared workload logins
+    /// (never a command-line flag). `axiom run` sets the ones the sandbox
+    /// migration runner recorded on `migration.<db>`, so re-running the
+    /// migration keeps their membership in the application role instead of
+    /// refusing it (`ADB603`). Only these names are exempt.
+    #[arg(skip)]
+    pub workload_roles: Vec<String>,
 }
 #[derive(Args, Clone, Debug)]
 pub struct RollbackArgs {
@@ -768,6 +775,14 @@ pub(crate) fn select_release(
     }
     Ok(Some(release))
 }
+/// IF10 CLI10-B: the environment's workload logins (comma separated) that the
+/// sandbox migration runner declares for its `axiom database migrate` run
+/// (DC10-11, DBOBS `with_workload_roles`): each login's membership in the
+/// contract's application role is left out of the managed scope, so a later
+/// migration does not refuse it (`ADB603`). Set only by the runner for its
+/// own child process.
+pub const SANDBOX_WORKLOAD_ROLES_ENV: &str = "AXIOM_SANDBOX_WORKLOAD_ROLES";
+
 pub async fn migrate(args: &MigrateArgs, shell: bool, execute: Option<&str>) -> Result<()> {
     let mut loaded = load(&args.source)?;
     let mut connection = resolve(
@@ -848,6 +863,20 @@ pub async fn migrate(args: &MigrateArgs, shell: bool, execute: Option<&str>) -> 
         }
     }
     let session = open(&mut connection, !args.policy.dry_run, &args.policy).await?;
+    let mut declared: Vec<String> = std::env::var(SANDBOX_WORKLOAD_ROLES_ENV)
+        .ok()
+        .map(|roles| roles.split(',').map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect())
+        .unwrap_or_default();
+    for r in &args.workload_roles {
+        if !declared.contains(r) {
+            declared.push(r.clone());
+        }
+    }
+    let session = if declared.is_empty() {
+        session
+    } else {
+        session.with_workload_roles(declared).map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?
+    };
     if !args.policy.json {
         println!("Connected to {}", session.label().await?);
     }
@@ -959,7 +988,7 @@ pub async fn migrate(args: &MigrateArgs, shell: bool, execute: Option<&str>) -> 
     }
     if let Some(path) = &args.policy.export {
         let (_, history) = session.history(&loaded.compiled.identity.name).await?;
-        db::write_bundle(path, history)?;
+        export_bundle(&session, path, history).await?;
     }
     // Publication is complete. A long-running SQL session must not prevent
     // migration preparation in another terminal.
@@ -973,6 +1002,19 @@ pub async fn migrate(args: &MigrateArgs, shell: bool, execute: Option<&str>) -> 
     Ok(())
 }
 
+/// `--export`: the applied history as a signed bundle. Against PostgreSQL the bundle
+/// also records each release's isolated validation (a fresh validator replays the chain
+/// from an empty database), signed with the release key, so the workload image's
+/// `server migrate`, which ships no PostgreSQL binaries, applies it without a
+/// validator of its own. libSQL bundles carry no such record.
+async fn export_bundle(session: &db::Session, path: &Path, history: Vec<Release>) -> Result<()> {
+    let validations = match session.validate_chain(&history).await? {
+        Some((major, fingerprints)) => db::attest(&history, major, &fingerprints)?,
+        None => vec![],
+    };
+    db::write_validated_bundle(path, history, validations)?;
+    Ok(())
+}
 /// The compensating rollback revision for `history`, as local `rollback`
 /// prepares it, with its new version. Prints the preview. `None` means the
 /// target is already at the requested state (also printed).
@@ -1162,7 +1204,7 @@ pub async fn rollback(args: &RollbackArgs) -> Result<()> {
     }
     if let Some(path) = &args.policy.export {
         let (_, history) = session.history(&loaded.compiled.identity.name).await?;
-        db::write_bundle(path, history)?;
+        export_bundle(&session, path, history).await?;
     }
     Ok(())
 }
@@ -1306,6 +1348,7 @@ pub async fn run(
             frozen,
             to: None,
             impact: Default::default(),
+            workload_roles: Vec::new(),
         },
         !no_shell,
         execute,
@@ -1383,9 +1426,14 @@ pub async fn run_backend_with(
     endpoint_args.port = None;
     // Storage resource → connection of its `sqlDatabase` on a local server.
     let mut local_databases: BTreeMap<String, ConnectionArgs> = BTreeMap::new();
+    // Storage resource → its `sqlDatabase` row (IF10: declared workload logins).
+    let mut sandbox_exports: BTreeMap<String, String> = BTreeMap::new();
     // IF9 SBX9: loopback stand-ins for the environment's AWS ingresses, kept
     // for as long as the backend runs.
     let mut _ingresses = Vec::new();
+    // IF10 CLI10-B: the sandbox's local site servers and local issuers.
+    let mut _sites = Vec::new();
+    let mut _issuers = Vec::new();
     if let Some(session) = &session {
         let mut backend = super::infra_link::read_backend(&root, &source_dir, &output, &plan_path, Some(&session.import))?;
         if plan.storage.values().any(|s| s.resource.is_some()) {
@@ -1404,6 +1452,10 @@ pub async fn run_backend_with(
         _ingresses = super::infra_sandbox::start_ingresses(&session.import.infra_root, &session.environment, port)
             .await
             .map_err(|f| anyhow::anyhow!("{}: {}", f.code, f.message))?;
+        _sites = super::site_server::start_sites(&session.import.infra_root, &session.environment)
+            .await
+            .map_err(|f| anyhow::anyhow!("{}: {}", f.code, f.message))?;
+        _issuers = super::infra_sandbox_local::start_issuers(&session.import.infra_root, &session.environment).await?;
         session.check(&backend)?;
         // Database flags (or DATABASE_URL) name the database explicitly;
         // otherwise a storage bound to a `sqlDatabase` uses its local server.
@@ -1424,6 +1476,7 @@ pub async fn run_backend_with(
                     };
                     let connection = super::infra_local::connection_args(port, &database);
                     eprintln!("Database for {resource}: {export} on 127.0.0.1:{port} ({database})");
+                    sandbox_exports.insert(resource.clone(), export.clone());
                     local_databases.insert(resource, connection);
                 }
             }
@@ -1437,6 +1490,13 @@ pub async fn run_backend_with(
         };
         let schema_path = source.parent().unwrap().join(&storage.schema);
         let endpoint_args = local_databases.get(resource).unwrap_or(&endpoint_args);
+        // IF10 (DC10-11): the workload logins the sandbox migration runner
+        // created and declared for this database (INT10: without them the
+        // observer refused the login `api` as outside the inventory, ADB603).
+        let workload_roles = match (&session, sandbox_exports.get(resource)) {
+            (Some(s), Some(export)) => super::infra_sandbox_local::declared_workload_roles(&s.import.infra_root, &s.environment, export),
+            _ => Vec::new(),
+        };
         migrate(
             &MigrateArgs {
                 source: schema_path.clone(),
@@ -1446,6 +1506,7 @@ pub async fn run_backend_with(
                 frozen: false,
                 to: None,
                 impact: Default::default(),
+                workload_roles: workload_roles.clone(),
             },
             false,
             None,
@@ -1489,6 +1550,11 @@ pub async fn run_backend_with(
             identity: loaded.compiled.identity,
             operator,
             application,
+            // INT10-FIX (C10-20): the backend's readiness check observes the
+            // database with the same declared workload logins as the migration
+            // above; without them it refused the login `api` and the backend
+            // exited `database_not_ready`.
+            workload_roles,
         };
         private_write(&binding_path, &serde_json::to_vec(&binding)?)?;
         let variable = format!("AXIOM_DATABASE_BINDING_{}", name.to_ascii_uppercase());
@@ -1578,6 +1644,17 @@ pub async fn run_backend_with(
         // process environment: the sandbox's key and endpoint, never the
         // developer's own (GCP families on a loopback endpoint need none).
         let deployment: Deployment = serde_json::from_slice(&std::fs::read(dir.join("deployment.json"))?)?;
+        // IF10 launch hand-off (CLI10-B): the launch variables of the local
+        // process (the bound identity's JWKS URL; loopback http under the
+        // runtime's emulated-sandbox switch).
+        {
+            let env_dir = super::infra_link::environment_dir(&session.import.infra_root, &session.environment, None);
+            let outputs = super::infra_link::read_outputs(&env_dir)?;
+            for (name, value) in super::infra_sandbox_local::sandbox_launch_env(&deployment, outputs.as_ref()) {
+                eprintln!("Launch: {name}={value}");
+                std::env::set_var(name, value);
+            }
+        }
         let secrets_text = std::fs::read_to_string(dir.join("secrets.toml")).unwrap_or_default();
         let delivery_text = std::fs::read_to_string(dir.join("delivery.json")).unwrap_or_default();
         if deployment.bindings.values().any(|b| b.provider.starts_with("aws"))

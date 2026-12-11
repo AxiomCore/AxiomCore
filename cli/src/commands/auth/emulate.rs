@@ -84,7 +84,7 @@ pub enum EmulateAction {
 // Local configuration and promotion
 // ---------------------------------------------------------------------------
 
-fn defaults(project: &str) -> Config {
+pub fn defaults(project: &str) -> Config {
     let settings = json!({
         "enabled": true,
         "signup_policy": "open",

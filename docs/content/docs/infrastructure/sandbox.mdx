@@ -175,6 +175,38 @@ The report also prints how many reachability edges were derived, that none
 is enforced, and the `axiom infra plan` command that shows the rules a cloud
 would enforce.
 
+### Workloads, databases, identity and sites
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+These classes are Experimental and have been verified on emulators only:
+local cloud emulators, test fakes and local processes.
+</StatusNote>
+
+| Kind | `aws` | `gcp` | `axiomCloud` (local Axiom Cloud) |
+| --- | --- | --- | --- |
+| `workload` | `localEngine`: one local backend process | `localEngine` | `localEngine` |
+| `sqlDatabase` | `localEngine`: a local PostgreSQL 17 server | `localEngine` | `approximate` |
+| `migration.<database>` | `localEngine`: `axiom database migrate` | `localEngine` | `localEngine` |
+| `identity` | `emulated` | `substituted` by a local issuer | `approximate` |
+| `site` | `substituted` by a local site server | `substituted` by a local site server | `approximate` |
+
+`substituted` means a local stand-in plays the resource's part, with
+less behaviour than the cloud service; `approximate` means the local Axiom
+Cloud runs it with stand-ins behind it. The fidelity report adds a note for
+each:
+
+| Resource | Fidelity note |
+| --- | --- |
+| Every workload | Rollout was not exercised in the sandbox; the backend runs as one local process. |
+| Identity on `gcp` | Tokens are issued by a local issuer, not Identity Platform; sign-in methods were not exercised. |
+| Site | Served by a local static server; CloudFront or the load balancer, caching and invalidation were not exercised. |
+
+See [Workloads on containers](/infrastructure/workloads),
+[Databases and migrations](/infrastructure/databases),
+[Identity](/infrastructure/identity#in-the-sandbox),
+[Sites](/infrastructure/sites#in-the-sandbox) and
+[Axiom Cloud](/infrastructure/axiom-cloud#in-the-sandbox).
+
 ## axiom infra sandbox up
 
 Start the environment's sandbox, installing the emulator on first use.

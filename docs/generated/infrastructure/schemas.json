@@ -56,6 +56,87 @@
       ]
     },
     {
+      "file": "axiom-infrastructure-cost-v1.schema.json",
+      "id": "https://axiom.dev/schemas/axiom-infrastructure-cost-v1.schema.json",
+      "title": "Axiom infrastructure cost estimate v1",
+      "format": "axiom-infrastructure-cost/v1",
+      "fields": [
+        {
+          "name": "format",
+          "type": "`\"axiom-infrastructure-cost/v1\"`",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "environment",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "instance",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "type": "`\"live\"`, `\"emulated\"`",
+          "required": true
+        },
+        {
+          "name": "changeSha256",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "priceLists",
+          "type": "array of object (`priceListRef`)",
+          "required": true
+        },
+        {
+          "name": "currency",
+          "type": "`\"USD\"`",
+          "required": true
+        },
+        {
+          "name": "period",
+          "type": "`\"month\"`",
+          "required": true
+        },
+        {
+          "name": "basis",
+          "type": "`\"estimateExcludingUsage\"`, `\"liveEquivalentEstimate\"`",
+          "required": true
+        },
+        {
+          "name": "resources",
+          "type": "array of object (`line`)",
+          "required": true
+        },
+        {
+          "name": "total",
+          "type": "object (`total`)",
+          "required": true
+        },
+        {
+          "name": "note",
+          "type": "`\"priced at default region (emulated)\"`",
+          "required": false
+        }
+      ],
+      "definitions": [
+        "component",
+        "line",
+        "money",
+        "priceListRef",
+        "quantity",
+        "total"
+      ]
+    },
+    {
       "file": "axiom-infrastructure-link-v1.schema.json",
       "id": "https://axiom.dev/schemas/axiom-infrastructure-link-v1.schema.json",
       "title": "Axiom infrastructure link record v1",
@@ -287,6 +368,67 @@
       "definitions": [
         "property",
         "typedValue"
+      ]
+    },
+    {
+      "file": "axiom-infrastructure-prices-v1.schema.json",
+      "id": "https://axiom.dev/schemas/axiom-infrastructure-prices-v1.schema.json",
+      "title": "Axiom infrastructure price list v1",
+      "format": "axiom-infrastructure-prices/v1",
+      "fields": [
+        {
+          "name": "format",
+          "type": "`\"axiom-infrastructure-prices/v1\"`",
+          "required": true
+        },
+        {
+          "name": "provider",
+          "type": "`\"aws\"`, `\"gcp\"`, `\"cloudflare\"`, `\"axiomCloud\"`, `\"local\"`, `\"stripe\"`, `\"github\"`, `\"neon\"`, `\"vercel\"`",
+          "required": true
+        },
+        {
+          "name": "publishedAt",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "sources",
+          "type": "array of object",
+          "required": true
+        },
+        {
+          "name": "currency",
+          "type": "`\"USD\"`",
+          "required": true
+        },
+        {
+          "name": "regions",
+          "type": "object",
+          "required": true
+        },
+        {
+          "name": "kinds",
+          "type": "object",
+          "required": true
+        },
+        {
+          "name": "fixedCharges",
+          "type": "array of object (`fixedCharge`)",
+          "required": false
+        }
+      ],
+      "definitions": [
+        "component",
+        "components",
+        "condition",
+        "conditions",
+        "factor",
+        "fixedCharge",
+        "money",
+        "quantity",
+        "quantityFrom",
+        "rule",
+        "skuPrice"
       ]
     },
     {

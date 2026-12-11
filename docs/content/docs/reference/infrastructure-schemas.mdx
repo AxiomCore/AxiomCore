@@ -21,9 +21,11 @@ release line, but new optional fields can appear.
 | Format | Schema file | Purpose |
 | --- | --- | --- |
 | `axiom-infrastructure-contract/v1` | [`axiom-infrastructure-contract-v1.schema.json`](#axiom-infrastructure-contract-v1) | The public contract an infrastructure package exports: environments, resources, outputs, imports and composite kinds. Backends and other projects compile against it. |
+| `axiom-infrastructure-cost/v1` | [`axiom-infrastructure-cost-v1.schema.json`](#axiom-infrastructure-cost-v1) | Axiom infrastructure cost estimate v1 |
 | `axiom-infrastructure-link/v1` | [`axiom-infrastructure-link-v1.schema.json`](#axiom-infrastructure-link-v1) | The record of one workload's link: bindings, configuration, secret references and the cloud grants derived for it. It holds no values. |
 | `axiom-infrastructure-outputs/v1` | [`axiom-infrastructure-outputs-v1.schema.json`](#axiom-infrastructure-outputs-v1) | The non-secret outputs of one environment or instance after an apply, tied to the plan digest. |
 | `axiom-infrastructure-plan/v1` | [`axiom-infrastructure-plan-v1.schema.json`](#axiom-infrastructure-plan-v1) | The private plan the engine applies: providers, parameters, resources, workloads, notifications, outputs and Terraform roots, with digests of the contract, sources and catalog. |
+| `axiom-infrastructure-prices/v1` | [`axiom-infrastructure-prices-v1.schema.json`](#axiom-infrastructure-prices-v1) | Axiom infrastructure price list v1 |
 | `axiom-infrastructure-projects-lock/v1` | [`axiom-infrastructure-projects-lock-v1.schema.json`](#axiom-infrastructure-projects-lock-v1) | Pins the backend and database projects an infrastructure project releases with, in `.axiom/AxiomProjects.lock`. |
 | `axiom-infrastructure-seed/v1` | none | Data a sandbox starts with. See [Seed data](/infrastructure/seeds). |
 
@@ -45,6 +47,30 @@ Axiom infrastructure contract IR v1. Schema id: `https://axiom.dev/schemas/axiom
 | `kinds` | array of object | no |
 
 Shared definitions: `kindArgument`, `kindValue`, `property`, `typedValue`.
+
+## `axiom-infrastructure-cost-v1.schema.json`
+
+<span id="axiom-infrastructure-cost-v1" />
+
+Axiom infrastructure cost estimate v1. Schema id: `https://axiom.dev/schemas/axiom-infrastructure-cost-v1.schema.json`.
+
+| Field | Type | Required |
+| --- | --- | --- |
+| `format` | `"axiom-infrastructure-cost/v1"` | yes |
+| `namespace` | string | yes |
+| `environment` | string | yes |
+| `instance` | string | no |
+| `mode` | `"live"`, `"emulated"` | yes |
+| `changeSha256` | string | yes |
+| `priceLists` | array of object (`priceListRef`) | yes |
+| `currency` | `"USD"` | yes |
+| `period` | `"month"` | yes |
+| `basis` | `"estimateExcludingUsage"`, `"liveEquivalentEstimate"` | yes |
+| `resources` | array of object (`line`) | yes |
+| `total` | object (`total`) | yes |
+| `note` | `"priced at default region (emulated)"` | no |
+
+Shared definitions: `component`, `line`, `money`, `priceListRef`, `quantity`, `total`.
 
 ## `axiom-infrastructure-link-v1.schema.json`
 
@@ -118,6 +144,25 @@ Axiom infrastructure plan v1. Schema id: `https://axiom.dev/schemas/axiom-infras
 | `terraform` | array of object | yes |
 
 Shared definitions: `property`, `typedValue`.
+
+## `axiom-infrastructure-prices-v1.schema.json`
+
+<span id="axiom-infrastructure-prices-v1" />
+
+Axiom infrastructure price list v1. Schema id: `https://axiom.dev/schemas/axiom-infrastructure-prices-v1.schema.json`.
+
+| Field | Type | Required |
+| --- | --- | --- |
+| `format` | `"axiom-infrastructure-prices/v1"` | yes |
+| `provider` | `"aws"`, `"gcp"`, `"cloudflare"`, `"axiomCloud"`, `"local"`, `"stripe"`, `"github"`, `"neon"`, `"vercel"` | yes |
+| `publishedAt` | string | yes |
+| `sources` | array of object | yes |
+| `currency` | `"USD"` | yes |
+| `regions` | object | yes |
+| `kinds` | object | yes |
+| `fixedCharges` | array of object (`fixedCharge`) | no |
+
+Shared definitions: `component`, `components`, `condition`, `conditions`, `factor`, `fixedCharge`, `money`, `quantity`, `quantityFrom`, `rule`, `skuPrice`.
 
 ## `axiom-infrastructure-projects-lock-v1.schema.json`
 

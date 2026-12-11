@@ -132,8 +132,8 @@ infra-engine = { path = "../../axiom-infra/crates/infra-engine", features = ["te
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.
 libc = "0.2"
-# IF16 TFCLI: `tests/infra_adopt_terraform_cli.rs` reads Floci through infra-aws (http 1).
-http = "1.4"
+# IF16 TFCLI: `tests/infra_adopt_terraform_cli.rs` reads Floci through infra-aws
+# (http 1, as the `http1` dependency above; TRAIN M16).
 
 # The large derived command tree otherwise retains oversized temporary builder
 # frames in unoptimized test code. Exercise the parser with release-like frames.

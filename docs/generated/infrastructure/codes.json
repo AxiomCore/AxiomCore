@@ -60,6 +60,9 @@
         "AIN225",
         "AIN226",
         "AIN227",
+        "AIN228",
+        "AIN229",
+        "AIN230",
         "AIN231",
         "AIN232",
         "AIN233",
@@ -234,6 +237,7 @@
       "source": "axiom-infra/crates/infra-engine/src/error.rs",
       "required": true,
       "codes": [
+        "AIN227",
         "AXINFRA_ADOPT_ABSENT",
         "AXINFRA_ADOPT_DRIVEN_ROOT",
         "AXINFRA_ADOPT_MISMATCH",
@@ -252,7 +256,10 @@
         "AXINFRA_DRIFT_INTERRUPTED",
         "AXINFRA_EXTERNAL_MISSING",
         "AXINFRA_FORMAT_INVALID",
+        "AXINFRA_INSTANCE_CAP",
         "AXINFRA_INSTANCE_EXPIRED",
+        "AXINFRA_INSTANCE_EXPIRY",
+        "AXINFRA_INSTANCE_LEFTOVER",
         "AXINFRA_INSTANCE_REQUIRED",
         "AXINFRA_PROVIDER_UNBOUND",
         "AXINFRA_REGISTRY_REQUIRED",
@@ -260,7 +267,8 @@
         "AXINFRA_STATE_CONFLICT",
         "AXINFRA_STATE_IO",
         "AXINFRA_STATE_LOCKED",
-        "AXINFRA_STATE_MISMATCH"
+        "AXINFRA_STATE_MISMATCH",
+        "AXINFRA_STATE_UNSUPPORTED"
       ]
     },
     {
@@ -297,6 +305,12 @@
       "required": true,
       "codes": [
         "AIN205",
+        "AIN246",
+        "AIN247",
+        "AIN248",
+        "AIN249",
+        "AIN252",
+        "AIN253",
         "AIN287",
         "AIN289",
         "AIN290",
@@ -306,7 +320,11 @@
         "AXINFRA_BUILD_FAILED",
         "AXINFRA_BUILD_UNAVAILABLE",
         "AXINFRA_CHANGE_FOREIGN_RECORD",
+        "AXINFRA_CI_COMMENT_MISMATCH",
         "AXINFRA_CI_CREDENTIAL_UNSUPPORTED",
+        "AXINFRA_CI_EVENT_INVALID",
+        "AXINFRA_CI_EVENT_REFUSED",
+        "AXINFRA_CI_GITHUB",
         "AXINFRA_CLI",
         "AXINFRA_CLOUD",
         "AXINFRA_CLOUD_AUTH",

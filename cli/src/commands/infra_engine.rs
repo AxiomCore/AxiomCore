@@ -2029,9 +2029,9 @@ pub(super) fn cost_json(report: &infra_model::cost::CostReport) -> Value {
 
 /// Axiom Cloud prices are a policy row (0.000000, included in the plan),
 /// still waiting for the owner's decision.
-const NOT_FINAL_NOTE: &str = "Axiom Cloud prices are not final; these lines show the current included-in-plan price of 0.000000";
+pub(super) const NOT_FINAL_NOTE: &str = "Axiom Cloud prices are not final; these lines show the current included-in-plan price of 0.000000";
 
-fn not_final(report: &infra_model::cost::CostReport) -> Vec<&str> {
+pub(super) fn not_final(report: &infra_model::cost::CostReport) -> Vec<&str> {
     report.resources.iter().filter(|l| l.provider == Some(infra_model::ProviderKind::AxiomCloud)).map(|l| l.resource.as_str()).collect()
 }
 
@@ -4165,6 +4165,8 @@ mod tests {
         let domain =
             status_row(&cx, "native.domain", infra_model::ResourceKind::Native, ("provider.web", ProviderKind::Vercel), ResourceStatus::AwaitingValidation);
         state.resources = vec![blocked, domain];
+        // A row with `blockedBy` needs the v2 state format.
+        state.seal_format();
         let store = p.store().unwrap_or_else(|f| panic!("{}", f.message));
         store.lock(&cx.env_key, "test").unwrap().commit(&mut state).unwrap();
 

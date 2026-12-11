@@ -181,6 +181,11 @@ pub enum InfraAction {
         /// Without it, apply exits 0 with a "waiting" summary.
         #[arg(long)]
         wait: bool,
+        /// How long --wait waits, in minutes (default: the provider's limit,
+        /// 72 hours on AWS, 24 hours elsewhere). Rows still waiting then stay
+        /// waiting; the apply succeeds.
+        #[arg(long, value_name = "MINUTES", requires = "wait")]
+        wait_minutes: Option<u64>,
         #[command(flatten)]
         driven: super::infra_driven::DrivenFlags,
     },
@@ -513,9 +518,9 @@ fn engine_command(action: &InfraAction) -> (super::infra_engine::EngineCommand<'
             EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh, driven },
             EngineOpts { cost: !*no_cost, ..opts(instance) },
         ),
-        InfraAction::Apply { env, plan, allow, wait, driven, instance, expires, no_cost } => (
+        InfraAction::Apply { env, plan, allow, wait, wait_minutes, driven, instance, expires, no_cost } => (
             EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait, driven },
-            EngineOpts { expires: expires.clone(), cost: !*no_cost, ..opts(instance) },
+            EngineOpts { expires: expires.clone(), cost: !*no_cost, wait_minutes: *wait_minutes, ..opts(instance) },
         ),
         InfraAction::Drift { env, instance } => (EngineCommand::Drift { env: env.as_deref() }, opts(instance)),
         InfraAction::Destroy { env, allow, driven, instance } => (EngineCommand::Destroy { env: env.as_deref(), allow: *allow, driven }, opts(instance)),

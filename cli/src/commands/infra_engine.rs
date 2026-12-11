@@ -322,11 +322,14 @@ pub struct EngineOpts {
     /// The run is CI (`axiom infra ci run`): `RunKind::Ci` whatever the
     /// terminal (DC14-17).
     pub ci: bool,
+    /// `apply --wait-minutes`: the `--wait` ceiling (IF17 SAAS-AWAIT);
+    /// `None` takes the provider's (IF9 DC9-13).
+    pub wait_minutes: Option<u64>,
 }
 
 impl Default for EngineOpts {
     fn default() -> Self {
-        Self { instance: None, expires: None, cost: true, ci: false }
+        Self { instance: None, expires: None, cost: true, ci: false, wait_minutes: None }
     }
 }
 
@@ -342,13 +345,15 @@ pub(super) struct Sel {
     pub(super) cost: bool,
     /// `RunKind::Ci` (IF14 `ci run`).
     pub(super) ci: bool,
+    /// `apply --wait-minutes`, in milliseconds (IF17 SAAS-AWAIT).
+    pub(super) wait_ceiling_ms: Option<u64>,
 }
 
 impl Sel {
     /// The plain environment, without a cost estimate (shared callers such
     /// as `axiom run`).
     pub(super) fn plain(env: &str) -> Self {
-        Self { instance: None, key: env.to_owned(), expires_ms: None, cost: false, ci: false }
+        Self { instance: None, key: env.to_owned(), expires_ms: None, cost: false, ci: false, wait_ceiling_ms: None }
     }
     pub(super) fn inst(&self) -> Option<&str> {
         self.instance.as_deref()
@@ -524,7 +529,8 @@ impl Project {
             Some(text) => Some(super::infra_instance::parse_duration_ms(text).map_err(|m| Fail::new("AXINFRA_CLI", format!("--expires: {m}")))?),
             None => None,
         };
-        Ok(Sel { instance: opts.instance.clone(), key, expires_ms, cost: opts.cost, ci: opts.ci })
+        let wait_ceiling_ms = opts.wait_minutes.map(|m| m.saturating_mul(60_000));
+        Ok(Sel { instance: opts.instance.clone(), key, expires_ms, cost: opts.cost, ci: opts.ci, wait_ceiling_ms })
     }
 
     /// Producer outputs for every project this environment imports from
@@ -2176,7 +2182,7 @@ pub(super) async fn cmd_apply_with(
     // destroy derives nothing.
     req.derived = if destroy { None } else { inputs.derived.clone() };
     req.images = if destroy { None } else { PackageContexts::new(p, env).inputs(plan_doc)? };
-    req.wait = wait.then(WaitPolicy::default);
+    req.wait = wait.then(|| WaitPolicy { ceiling_ms: sel.wait_ceiling_ms, ..WaitPolicy::default() });
     req.driven = tofu.map(|r| r as &dyn infra_engine::DrivenRoots);
     // IF14 instances: one clock for the expiry and the approval record; a
     // destroy ends with the list pass (DC14-5, DC14-7).
@@ -3246,6 +3252,17 @@ async fn cmd_status(p: &Project, named: Option<&str>, instance: Option<&str>) ->
         // The sink's confirmations are read fresh (local file, no cloud call).
         let sink_records = super::infra_notify_sink::read_records(&super::infra_sandbox::sandbox_paths(p.root(), name).root);
         let awaiting: Vec<String> = state.as_ref().map(|s| awaiting_confirmation(&s.resources, &sink_records)).unwrap_or_default();
+        // Rows waiting for an outside validation (a certificate's or a
+        // domain's DNS record), and rows not applied yet because they wait on
+        // one (IF9 DC9-13, IF17 SAAS-AWAIT).
+        let awaiting_validation: Vec<&str> =
+            state.iter().flat_map(|s| s.resources.iter()).filter(|r| r.status == ResourceStatus::AwaitingValidation).map(|r| r.id.as_str()).collect();
+        let blocked: Vec<Value> = state
+            .iter()
+            .flat_map(|s| s.resources.iter())
+            .filter(|r| !r.blocked_by.is_empty())
+            .map(|r| json!({"resource": r.id, "blockedBy": r.blocked_by}))
+            .collect();
         let applied = state.as_ref().and_then(|s| s.last_plan_sha256);
         let current = applied == Some(plan_sha);
         let sup = p.supervisor(name);
@@ -3274,6 +3291,8 @@ async fn cmd_status(p: &Project, named: Option<&str>, instance: Option<&str>) ->
             "planApplied": current,
             "interrupted": interrupted,
             "awaitingConfirmation": awaiting,
+            "awaitingValidation": awaiting_validation,
+            "blocked": blocked,
             "sandbox": sandbox,
             "outputs": outputs.is_file().then_some(outputs),
         }));
@@ -3304,7 +3323,12 @@ async fn cmd_status(p: &Project, named: Option<&str>, instance: Option<&str>) ->
             Some(e) => format!("; expires {}", e.as_str()),
             None => String::new(),
         };
-        human.push_str(&format!("  {label:<12} emulated  {state_text}{plan_text}{expiry_text}; {sandbox_text}\n"));
+        let validation_text = if awaiting_validation.is_empty() {
+            String::new()
+        } else {
+            format!("; awaiting validation: {} (the next apply checks again)", awaiting_validation.join(", "))
+        };
+        human.push_str(&format!("  {label:<12} emulated  {state_text}{plan_text}{validation_text}{expiry_text}; {sandbox_text}\n"));
         for id in &awaiting {
             human.push_str(&format!("    {id}: awaitingConfirmation (the receiver has not confirmed the subscription yet)\n"));
         }
@@ -4080,6 +4104,60 @@ mod tests {
         project(dir.path(), SOURCE);
         let fail = dispatch(dir.path(), EngineCommand::Plan { env: None, out: None, refresh: false, driven: &DrivenFlags::default() }).await.err().expect("no sandbox");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_NOT_READY", "{}", fail.message);
+    }
+
+    /// A state row for the status test.
+    fn status_row(cx: &EnvContext<'_>, id: &str, kind: infra_model::ResourceKind, provider: (&str, ProviderKind), status: ResourceStatus) -> infra_model::state::StateRow {
+        infra_model::state::StateRow {
+            id: id.into(),
+            instance_id: "a1b2c3d4".into(),
+            kind,
+            provider: provider.0.into(),
+            provider_kind: provider.1,
+            mode: infra_model::Mode::Emulated,
+            status,
+            physical_name: id.replace('.', "-"),
+            properties: vec![],
+            attributes: vec![],
+            sealed: None,
+            blocked_by: vec![],
+            removal: infra_model::RemovalPolicy::Destroy,
+            serial: infra_model::codec::Dec(1),
+            ownership_tag: infra_model::identity::owner_hash(&cx.plan.namespace, &cx.env_key, id),
+            native_ids: BTreeMap::new(),
+            replacement: None,
+            service_grants: vec![],
+            members: vec![],
+            writer: Default::default(),
+            adoption: None,
+        }
+    }
+
+    /// `status` names rows awaiting validation and the rows waiting on them
+    /// (IF17 C17-9; TRAIN MF: on IF9 DC9-13), from local state only.
+    #[tokio::test]
+    async fn status_names_rows_awaiting_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), SOURCE);
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}", f.message));
+        let cx = EnvContext::new(p.plan(), "dev", None).unwrap();
+        let mut state = cx.fresh_state(infra_model::codec::Uuid::parse("0b6f3c2e-1a2b-4c3d-8e4f-5a6b7c8d9e0f").unwrap(), None).unwrap();
+        let mut blocked = status_row(&cx, "bucket.files", infra_model::ResourceKind::Bucket, ("provider.cloud", ProviderKind::Aws), ResourceStatus::Ready);
+        blocked.blocked_by = vec!["native.domain".into()];
+        let domain =
+            status_row(&cx, "native.domain", infra_model::ResourceKind::Native, ("provider.web", ProviderKind::Vercel), ResourceStatus::AwaitingValidation);
+        state.resources = vec![blocked, domain];
+        let store = p.store().unwrap_or_else(|f| panic!("{}", f.message));
+        store.lock(&cx.env_key, "test").unwrap().commit(&mut state).unwrap();
+
+        let done = dispatch(dir.path(), EngineCommand::Status { env: Some("dev") }).await.unwrap_or_else(|f| panic!("{}", f.message));
+        let env = &done.json["environments"][0];
+        assert_eq!(env["awaitingValidation"], json!(["native.domain"]), "{}", done.json);
+        assert_eq!(env["blocked"], json!([{"resource": "bucket.files", "blockedBy": ["native.domain"]}]));
+        assert_eq!(env["state"]["byStatus"]["awaitingValidation"], 1);
+        assert_eq!(env["interrupted"], false, "awaiting validation is not an interrupted apply");
+        assert!(done.human.contains("1 awaitingValidation"), "{}", done.human);
+        assert!(done.human.contains("; awaiting validation: native.domain (the next apply checks again)"), "{}", done.human);
     }
 
     #[tokio::test]

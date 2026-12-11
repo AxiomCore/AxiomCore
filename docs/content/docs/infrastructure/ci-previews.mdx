@@ -1,0 +1,288 @@
+---
+title: Pull-request previews in CI
+description: Apply one environment instance per pull request from GitHub Actions, destroy it on close, and keep one pull-request comment with the change set, authority, risks and cost.
+pageType: reference
+---
+
+`axiom infra ci` runs the infrastructure step a GitHub Actions event calls
+for. When a pull request is opened or pushed, it applies the instance
+`pr-<number>` of an [instance template](/infrastructure/instances). When the
+pull request closes, it destroys that instance and checks that nothing is
+left. Each run writes one pull-request comment that shows exactly what was
+planned, and updates it on the next run.
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+`axiom infra ci` is Experimental and is not in any released Axiom CLI yet.
+It has been verified on local cloud emulators, with a fake GitHub API and a
+fake OIDC token service only. It has not run in a real GitHub Actions
+workflow or against a real cloud account.
+</StatusNote>
+
+```mermaid title="Pull-request lifecycle"
+flowchart LR
+  O[opened, reopened or synchronize] --> A[plan, then apply pr-N]
+  C[closed] --> D[destroy pr-N and list the provider]
+  S[schedule] --> W[sweep expired instances]
+  A --> M[one pull-request comment]
+  D --> M
+```
+
+## The commands
+
+| Command | What it does |
+| --- | --- |
+| `axiom infra ci run` | Reads the event, decides the step, runs it through the normal plan, apply or destroy, and writes the comment's Markdown and a JSON summary. |
+| `axiom infra ci comment` | Posts the comment, or updates the one already on the pull request. |
+| `axiom infra ci render` | Renders a saved change set as the comment, or checks a comment against its change set with `--check`. Works offline. |
+
+In a workflow, run `ci run` and then `ci comment`:
+
+```bash title="Workflow step commands"
+axiom infra ci run --project infra --env preview --comment-out "$RUNNER_TEMP/axiom-comment.md"
+axiom infra ci comment --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --body "$RUNNER_TEMP/axiom-comment.md"
+```
+
+Pass values such as the pull-request number to the step through `env:`,
+never by writing `${{ ... }}` into the command itself.
+
+The composite GitHub Action in `actions/infra/` of the AxiomCore repository
+runs these two commands for you: give it the instance template as
+`environment` and an exact CLI release as `version`, and it installs that
+CLI, withholds `GITHUB_TOKEN` from `ci run`, and passes the token only to
+`ci comment` (its README lists the other inputs). It is not yet published
+to the GitHub Marketplace.
+
+The job needs these permissions:
+
+```yaml title="Workflow permissions"
+permissions:
+  id-token: write       # cloud sign-in through OIDC, trusted runs only
+  pull-requests: write  # the comment
+  issues: write         # the comment
+  contents: read
+```
+
+## axiom infra ci run
+
+```text title="Usage"
+axiom infra ci run [OPTIONS]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--event <FILE>` | The event payload. Defaults to `$GITHUB_EVENT_PATH`. |
+| `--event-name <NAME>` | The event name. Defaults to `$GITHUB_EVENT_NAME`. |
+| `--env <TEMPLATE>` | The instance template pull requests deploy to. Required for `pull_request`, `schedule` and `workflow_dispatch`. |
+| `--instance <NAME>` | The instance a manual run plans. Defaults to the event's `inputs.instance`. |
+| `--push-env <NAME>` | The environment a push to the default branch plans. Without it, a push does nothing. |
+| `--comment-out <FILE>` | Where to write the comment's Markdown. Defaults to `comment.md` in the work folder. |
+| `--work-dir <DIR>` | Folder for `change.json`, `cost.json` and `summary.json`. Defaults to `.axiom/infrastructure/ci/<environment key>` in the project. |
+| `--dry-run` | Print the step the event calls for and change nothing. |
+
+Plus `--project`, `--entry` and `--json`, as for every `axiom infra` command.
+
+### What each event does
+
+| Event | Step |
+| --- | --- |
+| `pull_request` `opened`, `reopened` or `synchronize` | Plan the instance `pr-<number>` into a saved change set, then apply exactly that change set. The first apply sets the template's default expiry; a later push never extends it. |
+| `pull_request` `closed`, merged or not | Destroy `pr-<number>`, with the [list pass](/infrastructure/instances#destroy-an-instance). |
+| `pull_request` from a fork | Plan only. Nothing is applied and no cloud identity is requested. A closed fork pull request does nothing, because it never applied anything. |
+| `pull_request_target` | Refused with `AXINFRA_CI_EVENT_REFUSED`, exit status 1. |
+| `schedule` | [`instance sweep`](/infrastructure/instances#sweep-expired-instances) of the template. |
+| `workflow_dispatch` | Plan only. |
+| `push` to the default branch | Plan `--push-env` only. Applying a shared or protected environment stays a reviewed step; see [Approvals](/infrastructure/approvals). |
+| Any other event or action | Nothing to do; exit status 0. |
+
+A pull request counts as a fork when its head repository differs from its
+base repository, or when the head repository was deleted.
+
+```text title="Output: axiom infra ci run --dry-run for each event"
+Event `pull_request` → apply `preview~pr-7` (dry run; nothing changed)
+Event `pull_request` → destroy `preview~pr-7` (dry run; nothing changed)
+Event `pull_request` → plan `preview~pr-7` (dry run; nothing changed)
+Event `schedule` → sweep `preview` (dry run; nothing changed)
+axiom infra: AXINFRA_CI_EVENT_REFUSED: `pull_request_target` runs with the base repository's secrets on the pull request's code; run infrastructure review on `pull_request`
+```
+
+A template that uses Cloudflare is planned only in CI: an apply becomes a
+plan, and a destroy or sweep does nothing. The comment says so. Apply
+Cloudflare changes from a terminal.
+
+When a close event finds the instance's state locked by another run, `ci run`
+waits up to 10 minutes for the lock (`AXIOM_INFRA_CI_LOCK_WAIT_SECS` changes
+this), then fails with `AXINFRA_STATE_LOCKED` and the unlock command. It never
+breaks the lock. Set a workflow `concurrency` group per pull request with
+`cancel-in-progress: false`, so runs for the same pull request queue instead
+of overlapping.
+
+Every run writes `summary.json` in the work folder: the event, the step,
+whether OIDC was `allowed` or `withheld`, the change set digest, the apply,
+destroy or sweep result, and the comment's path, length and omitted rows.
+
+## Credentials and fork safety
+
+`ci run` keeps the comment token and the cloud identity apart:
+
+- **`GITHUB_TOKEN` never reaches the engine.** `ci run` removes it before
+  any plan, apply or destroy. Only `ci comment` reads it, to post the
+  comment.
+- **A trusted run signs in to the cloud through OIDC.** A same-repository
+  pull request, `schedule`, `workflow_dispatch` or `push` exchanges the job's
+  GitHub OIDC token for short-lived cloud credentials, as in
+  [CI with GitHub OIDC](/infrastructure/live-environments#ci-with-github-oidc).
+  No cloud secret is stored in GitHub.
+- **A fork pull request gets no cloud identity.** `ci run` removes the OIDC
+  request variables (`ACTIONS_ID_TOKEN_REQUEST_URL` and
+  `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) before the engine runs, so no token can be
+  requested, and the step is plan only.
+- **`pull_request_target` is refused.** It runs the pull request's code with
+  the base repository's secrets.
+
+Every `ci run` is a CI run: it never prompts, and approval rules for CI
+apply. See [How a run is detected as CI](/infrastructure/live-environments#how-a-run-is-detected-as-ci).
+
+## The pull-request comment
+
+The comment is rendered from the saved change set that is then applied, and
+its header shows that change set's digest. Its sections, in order:
+
+1. Header: project, template, instance, the step, the first 12 characters of
+   the change set digest, and the state serial it was planned from.
+2. **Resource changes**: one row per action and resource.
+3. **Authority**: the workloads' grant changes, with provider grants listed
+   separately as known after apply.
+4. **Reachability**: exposure risks.
+5. **Risks**: each risk class and the switch it needs.
+6. **Cost (estimate)**: the totals before and after, the delta, the ten
+   largest lines and the excluded usage-based charges. For an emulated
+   template, the line `priced at default region (emulated).` follows the
+   totals. See [Cost estimates](/infrastructure/cost-estimates).
+7. Footer: when the instance expires, or the destroy result:
+   `Destroyed; 0 resources left (checked by list).`, or the resources left
+   behind.
+
+```text title="Output: axiom infra ci render (emulated template with a secret, a key and a bucket)"
+<!-- axiom-infra:cost.infra:preview -->
+<!-- axiom-infra-change:36e444bb32c6a6873032a8d6dbba677e36d2c60c5aab99d0e497ca9b7fc14282 -->
+### Infrastructure: `cost.infra` · `preview` · `pr-9`
+
+Step: **plan** · change set `36e444bb32c6` · plan base: state serial 0
+
+#### Resource changes
+
+| Action | Resource | Changed | Risks |
+| --- | --- | --- | --- |
+| create | `bucket.uploads` |  |  |
+| create | `encryptionKey.data` |  |  |
+| create | `secret.apiKey` |  |  |
+
+#### Authority
+
+No authority changes.
+
+#### Reachability
+
+Reachability analysis is not available in this version; exposure risks are shown instead.
+
+No exposure risks.
+
+#### Risks
+
+No risks.
+
+#### Cost (estimate)
+
+Monthly (USD, priced as its live equivalent): before 0.000000 → after 1.400000 (delta 1.400000).
+priced at default region (emulated).
+
+| Resource | Status | Before | After | Delta |
+| --- | --- | --- | --- | --- |
+| `encryptionKey.data` | priced | 0.000000 | 1.000000 | 1.000000 |
+| `secret.apiKey` | priced | 0.000000 | 0.400000 | 0.400000 |
+| `bucket.uploads` | priced | 0.000000 | 0.000000 | 0.000000 |
+
+Excludes usage-based charges: apiCalls, egress, requests, rotatedKeyVersions, storage.
+```
+
+### Size limit and truncation
+
+A comment is at most 60,000 characters (GitHub allows 65,536). When the full
+comment is longer, rows are cut in this order until it fits:
+
+1. cost lines;
+2. resource change rows;
+3. reachability rows;
+4. risks;
+5. authority rows and provider grants.
+
+Each cut section ends with a line that counts the omitted rows and points to
+the full change set, which the workflow can upload as an artifact. If the
+fixed sections alone are still too long, the comment is cut at a line
+boundary with a note.
+
+### What the comment never shows
+
+Before it is written, the comment is cleaned of: ARNs; 12-digit account ids,
+shown as `****1234`; AWS access key ids; Google and GitHub tokens; JWTs; and
+`s3://` and `gs://` URLs, which would name a state location.
+
+## axiom infra ci comment
+
+```text title="Usage"
+axiom infra ci comment --repo <OWNER/REPO> --pr <NUMBER> --body <FILE>
+```
+
+`ci comment` finds the pull request's comment by the hidden marker on the
+body's first line, `<!-- axiom-infra:<project>:<template> -->`, and updates
+it, or creates one when there is none. So the pull request keeps one
+infrastructure comment per template, however many times it is pushed.
+
+- It reads `GITHUB_TOKEN`, and `GITHUB_API_URL` (default
+  `https://api.github.com`, which must be `https`).
+- It retries a server error or a rate limit at most 3 times, honouring
+  `retry-after`.
+- A body file that does not exist means no step ran: it posts nothing and
+  exits 0.
+- A body without the marker, or longer than 65,536 characters, is refused.
+
+```text title="Output"
+Comment updated on acme/shop#7.
+```
+
+## axiom infra ci render
+
+```text title="Usage"
+axiom infra ci render --change <FILE> [--cost <FILE>] [--out <FILE>] [--check <COMMENT>]
+```
+
+`ci render` renders a change set written by `plan --out`, with the
+`cost.json` beside it, as the comment. Use it to preview a comment locally.
+It checks that `cost.json` belongs to the change set first.
+
+With `--check <COMMENT>`, it checks a posted comment against the change set
+instead: the digest in the comment's header must be the change set's, and
+the authority rows must be exactly the change set's. A reviewer can use this
+to confirm that the comment shows what `apply` will grant.
+
+```bash title="Terminal: infra/"
+axiom infra ci render --change change.json --check comment.md
+```
+
+```text title="Output"
+The comment matches change set 36e444bb32c6.
+```
+
+A mismatch exits 1 with `AXINFRA_CI_COMMENT_MISMATCH`:
+
+```text title="Output: a comment edited by hand"
+axiom infra: AXINFRA_CI_COMMENT_MISMATCH: the comment shows change set 0000000000000000000000000000000000000000000000000000000000000000, not 36e444bb32c6a6873032a8d6dbba677e36d2c60c5aab99d0e497ca9b7fc14282
+```
+
+## Related
+
+- [Environment instances](/infrastructure/instances)
+- [Cost estimates](/infrastructure/cost-estimates)
+- [Live environments](/infrastructure/live-environments#ci-with-github-oidc)
+- [Approvals](/infrastructure/approvals)
+- [Error codes](/reference/error-codes#pull-request-previews-in-ci)

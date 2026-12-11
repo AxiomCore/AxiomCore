@@ -1,0 +1,19 @@
+{
+  "after": "3333333333333333333333333333333333333333",
+  "before": "0000000000000000000000000000000000000000",
+  "pusher": {
+    "name": "dev"
+  },
+  "ref": "refs/heads/main",
+  "repository": {
+    "default_branch": "main",
+    "full_name": "acme/shop",
+    "id": 1001,
+    "name": "shop",
+    "owner": {
+      "login": "acme",
+      "type": "Organization"
+    },
+    "private": true
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "repository": {
+    "default_branch": "main",
+    "full_name": "acme/shop",
+    "id": 1001,
+    "name": "shop",
+    "owner": {
+      "login": "acme",
+      "type": "Organization"
+    },
+    "private": true
+  },
+  "schedule": "17 3 * * *",
+  "workflow": ".github/workflows/infra-sweep.yml"
+}

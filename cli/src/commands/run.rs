@@ -251,7 +251,7 @@ pub(super) async fn provision_environment(infra_root: &Path, environment: &str) 
         eprintln!("The sandbox keeps running after this command; stop it with `axiom infra sandbox down --env {environment}` in {}.", root.display());
     }
     let (target, _running) = eng::target(&project, environment).await.map_err(fail)?;
-    let imports = project.imports(environment).map_err(fail)?;
+    let imports = project.imports(environment, None).map_err(fail)?;
     let planned = eng::compute(&project, environment, &target, &imports, false, false).await.map_err(fail)?;
     let change = &planned.change_set;
     let destructive: Vec<String> = change

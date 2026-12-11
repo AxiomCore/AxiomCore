@@ -336,6 +336,9 @@ pub(super) async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
 /// The compiled infrastructure project.
 pub(super) struct Project {
     infra: InfraProject,
+    /// IF17 SP-8: `liveOnly` rows omitted from the engine's plan (only
+    /// emulated environments are driven here).
+    pub(super) skipped: Vec<infra_sandbox::fidelity::SkippedResource>,
 }
 
 impl Project {
@@ -343,9 +346,10 @@ impl Project {
     pub(super) fn load(start: &Path) -> std::result::Result<Self, Fail> {
         let root = infra_link::owning_root(start)
             .ok_or_else(|| Fail::new("AIN303", format!("no AxiomDeps.toml at or above {}", start.display())))?;
-        let infra = infra_link::load_infra(&root, false).map_err(Fail::cli)?;
+        let mut infra = infra_link::load_infra(&root, false).map_err(Fail::cli)?;
         infra_model::plan::check_for_engine(&infra.plan)?;
-        Ok(Self { infra })
+        let skipped = super::infra_saas::omit_live_only(&mut infra.plan);
+        Ok(Self { infra, skipped })
     }
 
     pub(super) fn plan(&self) -> &Plan {
@@ -661,6 +665,8 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
             Some(ProviderKind::Gcp) => SbProvider::Gcp,
             // The local provider realises its kinds itself (AIN201).
             Some(ProviderKind::Local) => continue,
+            // SaaS providers: checked below (IF17 SP-8).
+            Some(k) if super::infra_saas::vendor(k).is_some() => continue,
             other => {
                 return Err(Fail::new(
                     "AXINFRA_PROVIDER_UNBOUND",
@@ -672,6 +678,7 @@ fn check_classes(plan: &Plan) -> std::result::Result<(), Fail> {
     }
     // localEngine resources (sqlDatabase) are routed to the local driver.
     let _classes: Vec<(String, SandboxClass)> = super::infra_sandbox::check_classes(&resources)?;
+    super::infra_saas::check_classes(plan)?;
     Ok(())
 }
 
@@ -684,10 +691,22 @@ pub(super) async fn target(p: &Project, env: &str) -> std::result::Result<(Targe
     // and fallback A only outside protected environments.
     let contexts = Arc::new(PackageContexts::new(p, env));
     let mut t = Target { deadline_ms: DEADLINE_MS, ..Default::default() };
+    // IF17 SP-3/SP-8: SaaS credentials are resolved and checked against the
+    // mode before any sandbox or vendor is contacted.
+    let vars = |k: &str| std::env::var(k).ok();
+    for (id, b) in super::infra_saas::bindings_for(p.root(), plan, penv, &vars)? {
+        t.providers.insert(id, b);
+    }
+    t.sinks = super::infra_saas::sink_overrides(p.root(), plan, env)?;
+    // IF17 L17-G1: write-only native properties that take a secret's value
+    // read it from the project's secret source at plan and apply.
+    t.secret_values = super::infra_saas::ProjectSecretValues::new(p.root(), env).bound();
     let mut run = None;
     let local = Arc::new(infra_local::LocalDriver::new(p.root()));
     for prov in &plan.providers {
         match prov.kind {
+            // Bound above (only providers with rows).
+            k if super::infra_saas::vendor(k).is_some() => continue,
             ProviderKind::Local => {
                 let b = ProviderBinding::from_plan(plan, penv, &prov.id, local.clone(), None, "local", "local")?;
                 t.providers.insert(prov.id.clone(), b);
@@ -1607,6 +1626,10 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool, fla
     for w in &builds {
         human.push_str(&format!("Warning: {w}\n"));
     }
+    if !p.skipped.is_empty() {
+        j["skipped"] = skipped_json(&p.skipped);
+        human.push_str(&infra_sandbox::fidelity::render_skipped(&p.skipped));
+    }
     if let Some(path) = out {
         let bytes = planned.change_set.to_canonical_bytes()?;
         write_private(path, &bytes)?;
@@ -2255,7 +2278,15 @@ pub(super) async fn fidelity_report(
     }
     let rows = state.as_ref().map(|s| s.resources.as_slice()).unwrap_or_default();
     let mut resources = functions;
+    let mut saas = Vec::new();
     for row in rows {
+        // IF17: SaaS rows have no emulator engine; they are listed with their
+        // sandbox class instead (Stripe: vendor test mode, fake only here).
+        if let Some(v) = super::infra_saas::vendor(row.provider_kind) {
+            let class = infra_sandbox::classes::saas_class(row.provider_kind).map(|c| c.as_str()).unwrap_or("unsupported");
+            saas.push(json!({"resource": row.id, "provider": v.id(), "class": class}));
+            continue;
+        }
         let b = target.binding(&row.provider)?;
         let ctx = target.ctx(b, PlanMode::Emulated, ownership(&plan_doc.namespace, &cx.env_key, &row.id, &row.instance_id));
         let probe = if row.status != ResourceStatus::Ready {
@@ -2310,7 +2341,8 @@ pub(super) async fn fidelity_report(
     fidelity::add_terraform_driven(&mut report, driven)?;
     let bytes = fidelity::canonical_bytes(&report)?;
     write_private(&path, &bytes)?;
-    let human = fidelity::render_human(&report, &|_| "AWS emulator");
+    let mut human = fidelity::render_human(&report, &|_| "AWS emulator");
+    human.push_str(&fidelity::render_skipped(&p.skipped));
     let j = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     // The emulator's own cell where the sandbox stands in for it (C12-9: the GCP
     // emulator cannot run functions).
@@ -2318,7 +2350,16 @@ pub(super) async fn fidelity_report(
         .into_iter()
         .filter_map(|(r, _, e)| e.map(|e| (r, json!(e))))
         .collect();
-    Ok((json!({"path": path, "healthy": report.healthy(), "report": j, "emulatorClasses": emulator}), format!("{human}\n")))
+    let mut out = json!({"path": path, "healthy": report.healthy(), "report": j, "emulatorClasses": emulator});
+    if !saas.is_empty() {
+        out["saas"] = json!(saas);
+    }
+    if !p.skipped.is_empty() {
+        out["skipped"] = skipped_json(&p.skipped);
+    }
+    Ok((out, format!("{human}\n")))
+}
+
 }
 
 /// The `terraformDriven` entries of the fidelity report at `path`, if any.
@@ -2354,6 +2395,14 @@ fn driven_only_fidelity(p: &Project, env: &str, driven: Vec<infra_model::fidelit
     let human = fidelity::render_human(&report, &|_| "GCP emulator");
     let j = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     Ok((json!({"path": path, "healthy": report.healthy(), "report": j}), format!("{human}\n")))
+}
+
+/// IF17 SP-8: `liveOnly` rows omitted from an emulated environment.
+fn skipped_json(skipped: &[infra_sandbox::fidelity::SkippedResource]) -> Value {
+    json!(skipped
+        .iter()
+        .map(|s| json!({"resource": s.resource, "nativeType": s.native_type, "reason": infra_sandbox::classes::SKIPPED_LIVE_ONLY}))
+        .collect::<Vec<_>>())
 }
 
 /// `(outcome word, detail)` of one apply outcome.

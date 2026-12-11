@@ -592,6 +592,8 @@ pub(super) fn planned_resources(plan: &Plan) -> std::result::Result<Vec<PlannedR
             Some(ProviderKind::Gcp) => SbProvider::Gcp,
             // `local` resources run beside the sandbox, not in it.
             Some(ProviderKind::Local) => continue,
+            // SaaS rows call the vendor (or its fake), not the sandbox (IF17 SP-8).
+            Some(k) if super::infra_saas::vendor(k).is_some() => continue,
             other => {
                 return Err(Fail::new(
                     "AXINFRA_PROVIDER_UNBOUND",
@@ -775,6 +777,7 @@ pub(super) async fn up(p: &Project, env: &str) -> Res {
     // engine is installed or started.
     let resources = planned_resources(plan)?;
     let classes = check_classes(&resources)?;
+    super::infra_saas::check_classes(plan)?;
     let uses = |k: ProviderKind| plan.providers.iter().any(|x| x.kind == k);
     // Driven Terraform roots (IF16 TD-6) use the GCP emulator named by
     // AXIOM_INFRA_GCP_ENDPOINT through their override file, not the driver.

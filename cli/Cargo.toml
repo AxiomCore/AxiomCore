@@ -18,6 +18,10 @@ infra-gcp = ["dep:infra-gcp"]
 # `http://<instance>.sbx.localhost:<port>` (tests against a local control
 # plane only). A release build with it is a compile error (infra_sandbox_cloud.rs).
 hosted-sandbox-test-domain = ["infra-model/hosted-sandbox-test-domain"]
+# IF17 (SP-4): TEST BUILDS ONLY. Lets SaaS bindings call loopback fakes named
+# by AXIOM_INFRA_SAAS_FAKE_<VENDOR> (and never a real vendor). A release build
+# with it fails (infra-saas build script); the shipped CLI never enables it.
+infra-saas-fake = ["infra-saas/fake-endpoints"]
 
 [dependencies]
 axiom-lib = { path = "../../axiom-lib" }
@@ -53,6 +57,10 @@ infra-gcp = { path = "../../axiom-infra/crates/infra-gcp", optional = true }
 infra-state = { path = "../../axiom-infra/crates/infra-state" }
 # The account guard builds its two requests with the signers' `http` types.
 http1 = { package = "http", version = "1.4" }
+# IF17 (SP-3, SP-4): SaaS provider drivers (Stripe, GitHub, Neon, Vercel).
+infra-saas = { path = "../../axiom-infra/crates/infra-saas" }
+# Driver impls (the native-type wrapper) use the engine's async trait.
+async-trait = "0.1"
 
 # UI Core
 ratatui = "0.26"
@@ -104,6 +112,8 @@ zip = "0.6"
 tempfile = "3.8"
 dotenvy = "0.15"
 zeroize = "1.8"
+# IF17 F17-1: the generated secret value digest key (OS randomness; already in Cargo.lock).
+getrandom = "0.2"
 # Local auth emulation (`axiom auth emulate`): synthetic password hashes and form bodies.
 pbkdf2 = { version = "0.11", default-features = false }
 hmac = "0.12"
@@ -112,6 +122,12 @@ url = "2.5"
 [target.'cfg(unix)'.dependencies]
 # IF11 DC11-2: the sandbox log forwarder captures the server's stderr (pipe, dup2).
 libc = "0.2"
+
+[dev-dependencies]
+# IF17: the loopback vendor fakes for tests/infra_saas_cli.rs.
+infra-saas = { path = "../../axiom-infra/crates/infra-saas", features = ["fake"] }
+# IF17 SAAS-SECRET: the engine harness (fake cloud driver for secret rows).
+infra-engine = { path = "../../axiom-infra/crates/infra-engine", features = ["testing"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # `tests/project_archive_cli.rs` drives the archive prompt through a pseudo-terminal.
@@ -128,3 +144,8 @@ opt-level = 1
 # (TD-1), acore on its own. The engine copy's version ends in `-engine`, so
 # the two are distinct packages in this lockfile (no `[patch]`); no public
 # API of infra-terraform carries the crate's types.
+
+# IF17 (SAAS-CRED): runs only in a build whose SaaS bindings call loopback fakes.
+[[test]]
+name = "infra_saas_cli"
+required-features = ["infra-saas-fake"]

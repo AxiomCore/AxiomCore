@@ -518,6 +518,7 @@ stable.
 | `AIN458` | Input JSON exceeds `{limit}` | error | Capture a smaller plan or state, for example per root. |
 | `AIN459` | State lineage changed since the previous capture (`{old}` → `{new}`) | warning | Check that the backend points at the state you expect. |
 | `AIN491` | Axiom never downloads `terraform`; use the managed OpenTofu or `--tool <path>` | error | Use the managed OpenTofu, or pass `--tool <path>` to an installed binary. |
+| `AIN484` | `{address}` has a `{provisioner}` provisioner; refused in driven mode without `--allow-provisioners` | error | Remove the provisioner, or pass `--allow-provisioners`. In a protected environment the flag is ignored, so remove it there. |
 
 #### Mapping and promotion
 

@@ -10,10 +10,12 @@ import it, workloads can bind it, and outputs can refer to it. Terraform
 keeps owning the resource, and Axiom never writes to it in a live
 environment.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 Promoting Terraform resources is Experimental and is not in any released Axiom
 CLI yet. The set of promotable types and the mapped arguments can change
 between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Syntax

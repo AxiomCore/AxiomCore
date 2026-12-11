@@ -8,10 +8,12 @@ A composite kind packages several resources and outputs behind a few typed
 parameters. Each instance expands at compile time into ordinary resources with
 dotted names, so the plan is the same as if you had written them by hand.
 
-<StatusNote status="experimental" title="Experimental">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 Composite kinds are Experimental. Another infrastructure project can
 instantiate a kind through the contract package; see
 [Shared kinds](/infrastructure/cross-project#shared-kinds).
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Define and instantiate a kind

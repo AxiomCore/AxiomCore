@@ -12,9 +12,11 @@ on [Composite kinds](/infrastructure/composite-kinds). Workloads and `bind` are
 on [Link and run](/infrastructure/link), and `use infrastructure` on
 [Cross-project imports](/infrastructure/cross-project).
 
-<StatusNote status="experimental" title="Experimental">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 The declarations on this page are Experimental. The compiler checks and builds
-them offline; no command creates the resources yet.
+them offline; [Plan and apply](/infrastructure/plan-and-apply) creates them.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Source rules
@@ -342,7 +344,7 @@ nearest member suggested.
 
 | Enum | Members |
 | --- | --- |
-| `ProviderKind` | `aws`, `gcp`, `local`, `cloudflare` |
+| `ProviderKind` | `aws`, `gcp`, `local`, `cloudflare`, and `stripe`, `github`, `neon`, `vercel` for `native` resources only (see [Native resources](/reference/error-codes#native-resources)) |
 | `EnvironmentMode` | `live`, `emulated` |
 | `RemovalPolicy` | `destroy`, `retain`, `protect` |
 | `BucketAccess` | `private`, `publicRead` |
@@ -358,7 +360,7 @@ nearest member suggested.
 | `Gcp.Kms.Protection` | `software`, `hsm` |
 | `Cloudflare.R2.Jurisdiction` | `default`, `eu`, `fedramp` |
 | `Cloudflare.R2.LocationHint` | `wnam`, `enam`, `weur`, `eeur`, `apac`, `oc` |
-| `WorkloadRuntime` | `container`, `worker` (on `cloudflare` only; `function` is `AIN112`) |
+| `WorkloadRuntime` | `container`, `function` (see [Function workloads](/infrastructure/functions)), `worker` (on `cloudflare` only) |
 | `Ingress` | `none`, `internal`, `public` |
 | `AwsNat` | `single`, `regional`, `none` |
 | `GcpEgress` | `privateRangesOnly`, `allTraffic` |

@@ -11,10 +11,12 @@ and tells a `notification` channel when the metric crosses a threshold. All
 of this works the same way in the sandbox, where the emulators are the log and
 alerting services.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 `axiom infra logs`, `logRetention`, `alert` and `notification` are
 Experimental and are not in any released Axiom CLI yet. The source forms,
 command output and created resources can change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Declare alerts and a notification
@@ -205,7 +207,7 @@ merged in time order. A line that is not JSON is shown as it was written.
 
 Logs are always read with your credential, never a workload's. In the
 sandbox that is the sandbox's deployer key. Live environments are not read
-yet: they wait for the live credential chain. A workload that runs on Axiom
+yet: `logs` refuses them with `AIN112`. A workload that runs on Axiom
 Cloud is refused with `AXINFRA_LOGS_AXIOMCLOUD`; use `axiom deployments logs`
 for it.
 

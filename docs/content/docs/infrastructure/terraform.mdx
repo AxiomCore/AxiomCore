@@ -14,10 +14,12 @@ Terraform stays the owner. Axiom never creates, changes or deletes a resource
 it reads from a Terraform root, and the commands on this page never apply a
 plan.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 Importing Terraform is Experimental and is not in any released Axiom CLI yet.
 Source, messages, generated files and command output can change between
 releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## How it fits
@@ -39,7 +41,7 @@ or outputs. Evidence makes more values known. See
 | Mode | What it means | Available |
 | --- | --- | --- |
 | Reference | Terraform owns every resource in the root. Axiom reads their values and can bind promoted resources read-only. | Experimental |
-| Driven | Axiom runs Terraform to apply changes. | Coming soon. `ownership: TerraformOwnership.driven` is refused with `AIN497`. |
+| Driven | `ownership: TerraformOwnership.driven`. `axiom infra plan`, `apply` and `destroy` run the managed OpenTofu on the root as one unit of the plan. | Experimental, verified on emulators only. Not described on this page yet. |
 
 ## Before you start
 
@@ -208,7 +210,7 @@ Each root the project reads needs one top-level `terraform(...)`.
 | `evidence` | `TerraformEvidence` | required | The tier the compiler reads the root at: `source`, `plan` or `state`. See [Evidence tiers](/infrastructure/terraform-evidence#evidence-tiers). |
 | `root` | `use terraform` name | the `amends` root | Which root this declaration configures. |
 | `vars` | list of strings | none | Var files, relative to the project and inside the workspace. `terraform.tfvars` and `*.auto.tfvars` in the root are read without listing them. |
-| `ownership` | `TerraformOwnership` | `reference` | Only `reference` is available. |
+| `ownership` | `TerraformOwnership` | `reference` | `reference`, or `driven` to have `plan` and `apply` run the root. |
 
 A second `terraform(...)` for one root, or one inside an environment, is
 `AIN497`. Values differ per environment only through `vars:`.

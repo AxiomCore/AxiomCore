@@ -12,10 +12,12 @@ Amazon SQS on AWS, Pub/Sub on Google Cloud. The link step writes the delivery
 files, and the engine creates a small collection that holds the state of each
 task.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 `deliver` and delivery on cloud queues are Experimental and are not in any
 released Axiom CLI yet. The source forms, checks and generated files can
 change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Route delivery to queues

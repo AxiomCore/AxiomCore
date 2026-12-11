@@ -13,11 +13,12 @@ plan that records the provider and environment detail.
 
 <StatusNote status="experimental" title="Experimental">
 The infrastructure language, its compiler and the `axiom infra` commands are
-Experimental. The offline commands read source and write files only. Creating
-resources works only for emulated environments, in a local
-[sandbox](/infrastructure/sandbox); no command connects to a cloud provider or
-reads cloud credentials. Declarations and arguments can still change between
-releases.
+Experimental and verified on emulators only. `check`, `build` and `fmt` read
+source and write files only. Emulated environments are created in a
+[sandbox](/infrastructure/sandbox); [live environments](/infrastructure/live-environments)
+are planned and applied with your cloud login, but no run has used a real
+AWS account, Google Cloud project or Cloudflare account. Declarations and
+arguments can still change between releases.
 </StatusNote>
 
 <StatusNote status="experimental" title="Not yet released">
@@ -118,17 +119,19 @@ same contract bytes and different plans.
 
 ## Boundaries
 
-- The commands are offline. Nothing is created, changed or read in a cloud
-  account.
-- Amazon Web Services (`aws`) and Google Cloud (`gcp`) are the cloud provider
-  kinds the compiler accepts, and `local` runs SQL databases and workloads on
-  your machine in emulated environments. Each resource is realised by one
-  provider. See [Local development](/infrastructure/local-development).
+- `axiom infra check`, `build` and `fmt` are offline. Only `plan`, `apply`
+  and the other commands on [Plan and apply](/infrastructure/plan-and-apply)
+  read or change a cloud account, and only for a live environment.
+- Amazon Web Services (`aws`), Google Cloud (`gcp`) and
+  [Cloudflare](/infrastructure/cloudflare) (`cloudflare`) are the cloud
+  provider kinds the compiler accepts, and `local` runs SQL databases and
+  workloads on your machine in emulated environments. Each resource is
+  realised by one provider. See [Local development](/infrastructure/local-development).
 - Composite kinds can be shared with other infrastructure projects through
   the contract package. See [Cross-project imports](/infrastructure/cross-project).
 - A backend can import the project and run against an emulated environment.
   Live environments, planned and applied against cloud accounts, are
-  Experimental and tested against emulators only; see
+  Experimental and verified on emulators only; see
   [Live environments](/infrastructure/live-environments). See also
   [Use infrastructure in a backend](/infrastructure/backend-import) and
   [Link and run](/infrastructure/link).
@@ -162,3 +165,15 @@ same contract bytes and different plans.
   [Schedules](/infrastructure/schedules) and
   [Upload events](/infrastructure/object-events): run a backend's delivery on
   the project's queues and cloud scheduler.
+- [Live environments](/infrastructure/live-environments),
+  [State stores](/infrastructure/state-stores),
+  [Approvals](/infrastructure/approvals),
+  [Workload identities](/infrastructure/workload-identities) and
+  [External resources](/infrastructure/external-resources): plan and apply
+  against a cloud account.
+- [Networks and reachability](/infrastructure/network),
+  [Ingress, hostnames and certificates](/infrastructure/ingress-and-domains),
+  [Registries and image builds](/infrastructure/registry-and-images) and
+  [Function workloads](/infrastructure/functions): run workloads in the cloud.
+- [Logs and alerts](/infrastructure/observability) and
+  [Cloudflare](/infrastructure/cloudflare).

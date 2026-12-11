@@ -10,10 +10,12 @@ cannot give it, such as the instances of a `for_each` over a variable or a
 bucket's ARN. `axiom infra import capture` writes evidence;
 `axiom infra import status` tells you whether it is still usable.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 Terraform evidence and the `axiom infra import` commands are Experimental and
 are not in any released Axiom CLI yet. Flags, output and file formats can
 change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Evidence tiers

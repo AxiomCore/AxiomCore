@@ -9,10 +9,12 @@ the objects in a bucket, the messages waiting in a queue, the items in a
 collection, and so on. It never changes anything. `axiom infra sandbox purge`
 is the one command beside it that does: it empties a queue.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 `sandbox show` and `sandbox purge` are Experimental and are not in any
 released Axiom CLI yet. Their output and the `axiom-sandbox-show/v1` document
 can change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ```text title="Usage"

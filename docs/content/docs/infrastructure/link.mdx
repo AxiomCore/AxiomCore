@@ -79,8 +79,10 @@ kind = "backend"
 | `registry` | `Registries.<name>` | the only registry | Where the workload's image is pushed. See [Registries and image builds](/infrastructure/registry-and-images). |
 | `scheduler` | `Schedulers.<name>` | the only scheduler on the workload's provider | Which scheduler fires the backend's schedules. See [Schedules](/infrastructure/schedules#choose-a-workloads-scheduler). |
 
-`memory`, `instances` and `ingress` are checked but not used yet: nothing is
-provisioned for a workload. `logRetention` sets how long the workload's logs
+For a container workload, `memory`, `instances` and `ingress` are checked but
+not used yet: nothing is provisioned for it. A
+[function](/infrastructure/functions) or [Worker](/infrastructure/cloudflare)
+workload is provisioned on its page's terms. `logRetention` sets how long the workload's logs
 are kept (see [Logs and alerts](/infrastructure/observability)). Other
 arguments (`labels`, `name`, `on`, `options`, `removal`, `renamedFrom`,
 `runAs`) are `AIN112`, and so is a `workload` inside a composite-kind body. Two workloads

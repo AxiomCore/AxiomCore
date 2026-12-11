@@ -11,9 +11,11 @@ backend on a free port and points the suites at it. When the run ends, it
 stops everything and deletes the run's folder, whether the tests passed,
 failed or were interrupted.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 `axiom test --sandbox` is Experimental and is not in any released Axiom CLI
 yet. Its options, exit codes and output can change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ```mermaid title="One sandbox test run"

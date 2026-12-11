@@ -9,9 +9,11 @@ in the bucket, the cloud puts a message on the queue. A backend consumer
 routed to that queue receives each one as an `ObjectEvent`, for example to
 make a thumbnail when a user uploads a photo.
 
-<StatusNote status="experimental" title="Experimental, not yet released">
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
 `notify` is Experimental and is not in any released Axiom CLI yet. The source
 form, the event shape and the created resources can change between releases.
+Verified on emulators only: no run has used a real AWS account, Google
+Cloud project or Cloudflare account.
 </StatusNote>
 
 ## Declare a notification

@@ -75,9 +75,9 @@ refuses each one with `AIN112`.
   [Schedules](/infrastructure/schedules) and
   [Upload events](/infrastructure/object-events).
 - Identity providers and sites.
-- Provider-native resources (`native`, and `external native`).
-- Provider kinds other than `aws`, `gcp`, `local` and `cloudflare`, and
-  environment instances.
+- `native` resources of an AWS Cloud Control type (`AWS::Service::Type`), and
+  `external native`.
+- The `axiomCloud` provider kind, and environment instances.
 </StatusNote>
 
 | Refused word or form | Code |
@@ -87,10 +87,9 @@ refuses each one with `AIN112`.
 | `notify(to:)` naming a topic, and `notify` inside a composite-kind body | `AIN112` |
 | `external native`, `external identity` | `AIN112` |
 | `identity`, `site` | `AIN112` |
-| `native` | `AIN112` |
+| `native` with an AWS Cloud Control `type` | `AIN112` |
 | `environment(instances:)` | `AIN112` |
-| `ProviderKind.axiomCloud`, `stripe`, `github`, `neon`, `vercel` | `AIN112` |
-| `terraform(ownership: TerraformOwnership.driven)` | `AIN497` |
+| `ProviderKind.axiomCloud` | `AIN112` |
 | `[packages.<alias>]` with `kind = "infrastructure"` in a frontend or database manifest | `AIN112` |
 
 Live environments, `external` and the `[state]` and `[approvers]` manifest
@@ -113,6 +112,14 @@ is `AIN201`. On Cloudflare, a property the provider cannot apply (for
 example `deadLetter` or a non-default `visibility` on a queue) is `AIN201`,
 a Worker cannot consume a queue, and a backend
 cannot bind D1 yet. See [Cloudflare](/infrastructure/cloudflare#limits).
+
+`terraform(ownership: TerraformOwnership.driven)` is no longer refused: a
+driven root is planned and applied with the project; see
+[Import Terraform](/infrastructure/terraform#how-it-fits). `native` resources
+of the `stripe`, `github`, `neon` and `vercel` provider kinds are accepted
+too, with the codes under
+[Native resources](/reference/error-codes#native-resources). Both are
+Experimental and verified on emulators and fake vendor services only.
 
 `domain` is not a keyword; it is `AIN110` with the suggestion `hostname`. Any
 other unknown word is `AIN110` with the nearest known word.

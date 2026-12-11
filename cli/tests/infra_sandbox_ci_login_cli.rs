@@ -311,8 +311,11 @@ fn laxiom() -> Option<Laxiom> {
 }
 
 /// The binary as a GitHub Actions job against laxiom; `$HOME` is an empty profile.
+/// `AXIOM_TEST_AXIOM_CLI` pins a copy of the binary (a shared target dir may relink
+/// `axiom-cli` from another worktree while the e2e runs).
 fn axiom_lx(lx: &Laxiom, profile: &Path, proj: &Path, event: &str, event_path: Option<&Path>, args: &[&str]) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_axiom-cli"));
+    let bin = std::env::var_os("AXIOM_TEST_AXIOM_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_axiom-cli")));
+    let mut c = Command::new(bin);
     c.args(args)
         .current_dir(proj)
         .env("AXIOM_CLOUD_URL", &lx.url)

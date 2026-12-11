@@ -2645,7 +2645,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), &SOURCE.replace("environment production(mode: EnvironmentMode.live)", "environment production(mode: EnvironmentMode.live, protected: true)"));
         for command in [
-            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags { allow_destroy: true, ..Default::default() } },
+            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags { allow_destroy: true, ..Default::default() }, wait: false },
             EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
         ] {
             let name = command.name();

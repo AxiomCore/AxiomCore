@@ -1,0 +1,193 @@
+# Axiom infrastructure review and pull-request previews (IF14 DC14-14).
+#
+# A thin wrapper: every decision lives in the CLI. This action installs a
+# pinned CLI, maps its inputs to environment variables, and runs exactly
+# `axiom infra ci run` followed by `axiom infra ci comment`.
+#
+# Rules this file keeps (checked by cli/tests/infra_ci_action.rs, C14-13):
+# - no `${{ }}` expression inside any `run:` script; values reach scripts
+#   only through `env:`;
+# - the CLI version is pinned (an exact x.y.z, never "latest");
+# - GITHUB_TOKEN never reaches `ci run` (the engine); only `ci comment`
+#   gets it;
+# - a pull request from a fork (or one whose head repository is gone) gets
+#   no cloud identity: the OIDC request variables are removed before
+#   `ci run`, and no comment is posted with its read-only token;
+# - every `uses:` is pinned to a full commit SHA.
+#
+# The job needs `permissions: id-token: write, pull-requests: write,
+# contents: read` (see examples/preview.yml). Composite actions cannot set
+# permissions themselves.
+name: Axiom infrastructure
+description: Plan, apply and destroy per-pull-request infrastructure instances with the Axiom CLI, and keep one review comment on the pull request.
+author: AxiomCore
+
+branding:
+  icon: layers
+  color: purple
+
+inputs:
+  environment:
+    description: The instance template pull requests deploy to (`axiom infra ci run --env`). Also the template `schedule` sweeps and `workflow_dispatch` plans.
+    required: false
+    default: ''
+  push-environment:
+    description: The environment a push to the default branch plans (plan only; `--push-env`).
+    required: false
+    default: ''
+  instance:
+    description: The instance a manual (`workflow_dispatch`) run plans. Defaults to the event's `inputs.instance`.
+    required: false
+    default: ''
+  working-directory:
+    description: The infrastructure project folder.
+    required: false
+    default: .
+  version:
+    description: The exact Axiom CLI release to install (x.y.z).
+    required: false
+    default: 0.160.0
+  cli-path:
+    description: Use this already-installed CLI binary instead of downloading one (self-hosted runners, tests). Its version must still equal `version`.
+    required: false
+    default: ''
+  comment:
+    description: Post or update the pull request's infrastructure comment ("true" or "false").
+    required: false
+    default: 'true'
+  github-token:
+    description: "Token for the pull-request comment only (needs `pull-requests: write`). It is never given to the engine."
+    required: false
+    default: ${{ github.token }}
+  upload-artifact:
+    description: Upload the change set, cost report, comment and summary as a workflow artifact ("true" or "false").
+    required: false
+    default: 'true'
+  artifact-name:
+    description: Name of that workflow artifact (unique per job when the action runs more than once).
+    required: false
+    default: axiom-infra-ci
+
+outputs:
+  summary:
+    description: Path of the JSON summary `ci run` wrote (step, instance, change digest, apply or destroy result).
+    value: ${{ steps.run.outputs.summary }}
+  comment:
+    description: Path of the comment Markdown `ci run` wrote (absent when no step ran).
+    value: ${{ steps.run.outputs.comment }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install the Axiom CLI
+      id: install
+      shell: bash
+      env:
+        AXIOM_CI_VERSION: ${{ inputs.version }}
+        AXIOM_CI_CLI_PATH: ${{ inputs.cli-path }}
+        AXIOM_TELEMETRY: '0'
+        AXIOM_NO_UPDATE_CHECK: '1'
+      run: |
+        set -euo pipefail
+        if ! [[ "$AXIOM_CI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::version must be an exact release (x.y.z), got '$AXIOM_CI_VERSION'"
+          exit 1
+        fi
+        bin="$RUNNER_TEMP/axiom-infra-bin"
+        mkdir -p "$bin"
+        if [ -n "$AXIOM_CI_CLI_PATH" ]; then
+          ln -sf "$AXIOM_CI_CLI_PATH" "$bin/axiom"
+        else
+          curl -fsSL --proto '=https' --tlsv1.2 https://axiomcore.dev/install \
+            | VERSION="$AXIOM_CI_VERSION" INSTALL_DIR="$bin" bash
+        fi
+        installed="$("$bin/axiom" --version)"
+        case " $installed " in
+          *" $AXIOM_CI_VERSION "*) ;;
+          *) echo "::error::installed CLI reports '$installed', expected $AXIOM_CI_VERSION"; exit 1 ;;
+        esac
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "Axiom CLI: $installed"
+
+    - name: Infrastructure step for this event
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        # Blank on purpose: the engine never sees the comment token.
+        GITHUB_TOKEN: ''
+        GH_TOKEN: ''
+        AXIOM_CI_TEMPLATE: ${{ inputs.environment }}
+        AXIOM_CI_PUSH_ENV: ${{ inputs.push-environment }}
+        AXIOM_CI_INSTANCE: ${{ inputs.instance }}
+        AXIOM_CI_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        AXIOM_CI_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+        AXIOM_TELEMETRY: '0'
+        AXIOM_NO_UPDATE_CHECK: '1'
+      run: |
+        set -euo pipefail
+        unset GITHUB_TOKEN GH_TOKEN
+        # No cloud identity for a fork, a pull request whose head repository
+        # is gone, or any pull-request event other than `pull_request` (the
+        # CLI refuses those and withholds the identity too).
+        no_oidc=false
+        case "$GITHUB_EVENT_NAME" in
+          pull_request)
+            if [ -z "$AXIOM_CI_HEAD_REPO" ] || [ "$AXIOM_CI_HEAD_REPO" != "$AXIOM_CI_BASE_REPO" ]; then no_oidc=true; fi
+            ;;
+          pull_request?*) no_oidc=true ;;
+        esac
+        if [ "$no_oidc" = true ]; then
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+        fi
+        work="$RUNNER_TEMP/axiom-infra-ci"
+        mkdir -p "$work"
+        echo "summary=$work/summary.json" >> "$GITHUB_OUTPUT"
+        echo "comment=$work/comment.md" >> "$GITHUB_OUTPUT"
+        args=(infra ci run --event "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME" --work-dir "$work" --comment-out "$work/comment.md")
+        if [ -n "$AXIOM_CI_TEMPLATE" ]; then args+=(--env "$AXIOM_CI_TEMPLATE"); fi
+        if [ -n "$AXIOM_CI_PUSH_ENV" ]; then args+=(--push-env "$AXIOM_CI_PUSH_ENV"); fi
+        if [ -n "$AXIOM_CI_INSTANCE" ]; then args+=(--instance "$AXIOM_CI_INSTANCE"); fi
+        axiom "${args[@]}"
+
+    - name: Upload the change set and summary
+      if: always() && inputs.upload-artifact == 'true'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/axiom-infra-ci
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Pull-request comment
+      if: always()
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        AXIOM_CI_COMMENT: ${{ inputs.comment }}
+        AXIOM_CI_PR: ${{ github.event.pull_request.number }}
+        AXIOM_CI_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        AXIOM_CI_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+        AXIOM_TELEMETRY: '0'
+        AXIOM_NO_UPDATE_CHECK: '1'
+      run: |
+        set -euo pipefail
+        body="$RUNNER_TEMP/axiom-infra-ci/comment.md"
+        if [ ! -f "$body" ]; then
+          echo "No comment: no infrastructure step ran."
+          exit 0
+        fi
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$body" >> "$GITHUB_STEP_SUMMARY"; fi
+        if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ -z "$AXIOM_CI_PR" ]; then
+          echo "Not a pull request: the comment is in the job summary."
+          exit 0
+        fi
+        if [ -z "$AXIOM_CI_HEAD_REPO" ] || [ "$AXIOM_CI_HEAD_REPO" != "$AXIOM_CI_BASE_REPO" ]; then
+          echo "A pull request from a fork: its token is read-only, so the comment is in the job summary."
+          exit 0
+        fi
+        if [ "$AXIOM_CI_COMMENT" != true ]; then
+          echo "Comments are off: the comment is in the job summary."
+          exit 0
+        fi
+        axiom infra ci comment --repo "$GITHUB_REPOSITORY" --pr "$AXIOM_CI_PR" --body "$body"

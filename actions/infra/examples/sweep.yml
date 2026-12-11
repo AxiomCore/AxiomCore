@@ -1,0 +1,32 @@
+# Expired preview instances (IF14 DC14-15 backstop): `schedule` runs
+# `axiom infra instance sweep --env preview` through `axiom infra ci run`.
+# A pull request's close is the primary cleanup; this catches the rest.
+name: Infrastructure sweep
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: axiom-infra-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AXIOM_INFRA_AWS_ROLE_ARN: ${{ vars.AXIOM_INFRA_AWS_ROLE_ARN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: AxiomCore/AxiomCore/actions/infra@0000000000000000000000000000000000000000 # replace with the release commit
+        with:
+          environment: preview
+          working-directory: infra
+          comment: 'false'

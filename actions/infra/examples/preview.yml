@@ -1,0 +1,42 @@
+# Per-pull-request preview instances (IF14 DC14-15).
+# Copy to .github/workflows/infra-preview.yml in a project repository and
+# replace `AxiomCore/AxiomCore/actions/infra@<SHA>` with the released action's commit.
+#
+#   opened, reopened, synchronize  ->  apply instance pr-<n> of `preview`
+#   closed (merged or not)         ->  destroy pr-<n>, check 0 resources left
+#   from a fork                    ->  plan only, no cloud identity, no comment
+#
+# Credentials come only from the job's OIDC token (DC8-5): set
+# AXIOM_INFRA_<PROVIDER ID>_ROLE_ARN for AWS, or commit an external_account
+# file and name it in GOOGLE_APPLICATION_CREDENTIALS for GCP. No secret.
+name: Infrastructure preview
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+    paths: ['infra/**']
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: axiom-infra-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AXIOM_INFRA_AWS_ROLE_ARN: ${{ vars.AXIOM_INFRA_AWS_ROLE_ARN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # The engine runs in this checkout: keep the token out of .git/config.
+          persist-credentials: false
+      - uses: AxiomCore/AxiomCore/actions/infra@0000000000000000000000000000000000000000 # replace with the release commit
+        with:
+          environment: preview
+          working-directory: infra

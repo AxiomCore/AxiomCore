@@ -2360,8 +2360,6 @@ pub(super) async fn fidelity_report(
     Ok((out, format!("{human}\n")))
 }
 
-}
-
 /// The `terraformDriven` entries of the fidelity report at `path`, if any.
 fn previous_driven(path: &Path) -> Vec<infra_model::fidelity::TerraformDrivenFidelity> {
     std::fs::read(path)

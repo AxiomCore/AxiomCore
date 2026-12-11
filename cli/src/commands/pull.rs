@@ -36,6 +36,7 @@ impl Framework {
         }
     }
 
+    #[allow(clippy::should_implement_trait)] // existing inherent constructor returning Option; changing to FromStr changes the API
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
             "flutter" => Some(Framework::Flutter),
@@ -286,6 +287,7 @@ fn source_fingerprint(paths: &[PathBuf]) -> Vec<Option<Vec<u8>>> {
 }
 
 /// `axiom pull --watch`: poll local source contracts and regenerate on change.
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 async fn watch_and_repull(
     project_root: &Path,
     deps_path: &Path,
@@ -970,7 +972,7 @@ async fn run_codegen_flutter(
 async fn run_codegen_dart(
     project_root: &Path,
     installed_contract: &Path,
-    entry: &ContractEntry,
+    _entry: &ContractEntry,
     out_dir: &str,
 ) -> Result<()> {
     let frontend_cfg = axiom_lib::config::FrontendConfig {

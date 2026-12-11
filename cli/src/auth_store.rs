@@ -54,7 +54,7 @@ fn profile_directory() -> Result<PathBuf> {
     Ok(path)
 }
 pub fn get_config_dir() -> Result<PathBuf> {
-    let mut path = profile_directory()?;
+    let path = profile_directory()?;
     fs::create_dir_all(&path)?;
     #[cfg(unix)]
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))

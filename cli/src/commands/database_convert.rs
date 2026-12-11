@@ -16,8 +16,9 @@ use axiom_database::developer::{self as db, Release};
 use clap::Subcommand;
 use reqwest::Method;
 use serde_json::{json, Value};
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
 };

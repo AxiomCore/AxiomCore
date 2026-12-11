@@ -26,7 +26,7 @@ use axiom_lib::{
         TargetPolicy, APPLICATION_GRANT_SCHEMA, TARGET_POLICY_SCHEMA,
     },
     extension_binding::generate_extension_binding,
-    extension_source::{resolve_extension_sources, resolve_extension_sources_allow_pending_exports},
+    extension_source::resolve_extension_sources_allow_pending_exports,
     extension_workflow::{
         diff_extension_authority, extension_graph, inspect_extension,
         load_verified_extension_target, require_extension_diff_approval, verify_extension_workflow,
@@ -446,6 +446,7 @@ fn write_migrated_source(path: &Path, contents: &str) -> Result<()> {
 /// consumed by ordinary UI run/build commands. Generated Cargo/WASM/package
 /// machinery stays below `out`; the application owns only Acore, AxiomDeps,
 /// and authored source. Signing keys are ephemeral and never written to disk.
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 pub async fn handle_source_release(
     deps: PathBuf,
     alias: String,
@@ -1148,7 +1149,7 @@ pub async fn handle_run(
     let services = Arc::new(DeterministicHost::default());
     let state_fixture_sha256 = state.as_ref().map(|path| file_sha256(path)).transpose()?;
     if let Some(path) = state.as_ref() {
-        seed_reference_state(&services, &path)?;
+        seed_reference_state(&services, path)?;
     }
     let mut guest_snapshots = Vec::new();
     for (scope, snapshot, _) in &ui_snapshots {
@@ -1380,7 +1381,7 @@ pub(crate) fn load_reference_host<H: axiom_extension_broker::HostServices>(
     let authority_lock = decode_authority_lock(&loaded.authority_lock_bytes)?;
     let effective = axiom_lib::extension_authority::EffectiveTargetAuthority {
         permissions: loaded.effective.permissions.clone(),
-        budgets: loaded.effective.budgets.clone(),
+        budgets: loaded.effective.budgets,
     };
     // The reference host's policy deadline is the ceiling of the package's
     // `limits.deadlineMs` (effective = min of the two). `--deadline-ms`

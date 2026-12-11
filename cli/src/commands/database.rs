@@ -384,6 +384,7 @@ pub fn graph(path: &Path, id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 pub async fn plan(
     path: &Path,
     deployment: &Path,

@@ -104,6 +104,7 @@ pub fn classify_acore_source(source: &Path) -> Result<AcoreSourceKind> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 pub async fn handle_backend(
     source: PathBuf,
     mode: RunMode,

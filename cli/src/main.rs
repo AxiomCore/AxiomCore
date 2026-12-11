@@ -3686,7 +3686,7 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
                 commands::project_archive::handle_status(project.as_deref().or(project_option.as_deref()), *json).await
             }
             ProjectAction::Resources { project, action } => {
-                commands::resources::handle(&project, action.as_ref()).await
+                commands::resources::handle(project, action.as_ref()).await
             }
             ProjectAction::Signers { action } => commands::signers::handle(action).await,
             ProjectAction::Sandboxes(args) => commands::sandbox_environments::handle(args).await,
@@ -3702,10 +3702,10 @@ async fn execute_command(command: &Commands) -> anyhow::Result<()> {
                 environment,
             } => {
                 let selection = axiom_cloud::resources::ResourceSelection::new(
-                    &tier,
+                    tier,
                     database.as_deref(),
                     region.as_deref(),
-                    &environment,
+                    environment,
                 )?;
                 commands::project::handle_project_create(
                     name.clone(),
@@ -3922,52 +3922,49 @@ pub async fn handle_inspect(file_path: &Path) -> anyhow::Result<()> {
             f.render_widget(help, chunks[2]);
         })?;
 
-        if let Some(event) = tui.event_rx.recv().await {
-            match event {
-                crate::tui::Event::Key(key) => match key.code {
-                    KeyCode::Tab => {
-                        state.inspect_context.active_tab = match state.inspect_context.active_tab {
-                            InspectTab::Endpoints => InspectTab::Models,
-                            InspectTab::Models => InspectTab::Endpoints,
-                        };
+        if let Some(crate::tui::Event::Key(key)) = tui.event_rx.recv().await {
+            match key.code {
+                KeyCode::Tab => {
+                    state.inspect_context.active_tab = match state.inspect_context.active_tab {
+                        InspectTab::Endpoints => InspectTab::Models,
+                        InspectTab::Models => InspectTab::Endpoints,
+                    };
 
-                        state.inspect_context.selected_endpoint_idx = 0;
-                        state.inspect_context.selected_model_idx = 0;
-                    }
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        state.inspect_context.selected_endpoint_idx = state
-                            .inspect_context
-                            .selected_endpoint_idx
-                            .saturating_sub(1)
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        match state.inspect_context.active_tab {
-                            InspectTab::Endpoints => {
-                                let count = state
-                                    .inspect_context
-                                    .contract
-                                    .as_ref()
-                                    .map(|c| c.endpoints.len())
-                                    .unwrap_or(0);
-                                state.inspect_context.selected_endpoint_idx =
-                                    (state.inspect_context.selected_endpoint_idx + 1)
-                                        .min(count.saturating_sub(1));
-                            }
-                            InspectTab::Models => {
-                                if let Some(ref contract) = state.inspect_context.contract {
-                                    // IMPORTANT: Use the combined length of models and enums
-                                    let total_types =
-                                        contract.ir.models.len() + contract.ir.enums.len();
-                                    state.inspect_context.selected_model_idx =
-                                        (state.inspect_context.selected_model_idx + 1)
-                                            .min(total_types.saturating_sub(1));
-                                }
+                    state.inspect_context.selected_endpoint_idx = 0;
+                    state.inspect_context.selected_model_idx = 0;
+                }
+                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.inspect_context.selected_endpoint_idx = state
+                        .inspect_context
+                        .selected_endpoint_idx
+                        .saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    match state.inspect_context.active_tab {
+                        InspectTab::Endpoints => {
+                            let count = state
+                                .inspect_context
+                                .contract
+                                .as_ref()
+                                .map(|c| c.endpoints.len())
+                                .unwrap_or(0);
+                            state.inspect_context.selected_endpoint_idx =
+                                (state.inspect_context.selected_endpoint_idx + 1)
+                                    .min(count.saturating_sub(1));
+                        }
+                        InspectTab::Models => {
+                            if let Some(ref contract) = state.inspect_context.contract {
+                                // IMPORTANT: Use the combined length of models and enums
+                                let total_types =
+                                    contract.ir.models.len() + contract.ir.enums.len();
+                                state.inspect_context.selected_model_idx =
+                                    (state.inspect_context.selected_model_idx + 1)
+                                        .min(total_types.saturating_sub(1));
                             }
                         }
                     }
-                    _ => {}
-                },
+                }
                 _ => {}
             }
         }

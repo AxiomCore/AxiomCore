@@ -12,6 +12,7 @@
 //! never leave the folder: `axiom auth config export|diff|push --from local` read only the
 //! emulated settings, without loopback callbacks or origins and without the mock provider
 //! ([`promotable`]).
+#![allow(clippy::result_large_err)] // the module's error type is large by design; boxing it changes the API
 use super::config::{self, Config};
 use super::{print, usage, AuthArgs};
 use anyhow::{Context, Result};
@@ -373,6 +374,7 @@ impl Emulator {
         Ok((Arc::new(emulator), installed))
     }
 
+    #[allow(dead_code)] // no caller today; removing it is out of scope for a lint-only pass
     pub fn verifying_key(&self) -> VerifyingKey {
         self.key.verifying_key()
     }

@@ -106,13 +106,12 @@ pub async fn handle_init(entrypoint_arg: Option<String>, module_arg: Option<Stri
                         let i = state.init_context.selected_framework;
                         state.init_context.selected_framework = (i + 1) % 3;
                     }
-                    KeyCode::Enter => {
-                        if state.init_context.selected_framework == 0 {
+                    KeyCode::Enter
+                        if state.init_context.selected_framework == 0 => {
                             // FastAPI
                             state.init_context.step = InitStep::ProjectName;
                             state.init_context.current_step += 1;
                         }
-                    }
                     _ => {}
                 },
                 InitStep::ProjectName => match key.code {
@@ -141,8 +140,8 @@ pub async fn handle_init(entrypoint_arg: Option<String>, module_arg: Option<Stri
                             state.init_context.cursor_position += 1;
                         }
                     }
-                    KeyCode::Enter => {
-                        if !state.init_context.project_name.is_empty() {
+                    KeyCode::Enter
+                        if !state.init_context.project_name.is_empty() => {
                             state.init_context.step = InitStep::Entrypoint;
                             state.init_context.current_step += 1;
 
@@ -158,7 +157,6 @@ pub async fn handle_init(entrypoint_arg: Option<String>, module_arg: Option<Stri
                             state.init_context.cursor_position =
                                 state.init_context.entrypoint.len();
                         }
-                    }
                     _ => {}
                 },
                 InitStep::Entrypoint => match key.code {
@@ -186,8 +184,8 @@ pub async fn handle_init(entrypoint_arg: Option<String>, module_arg: Option<Stri
                             state.init_context.cursor_position += 1;
                         }
                     }
-                    KeyCode::Enter => {
-                        if !state.init_context.entrypoint.is_empty() {
+                    KeyCode::Enter
+                        if !state.init_context.entrypoint.is_empty() => {
                             // WRITE FILE AND GO TO SUCCESS
                             let is_go = state.init_context.languages
                                 [state.init_context.selected_language]
@@ -204,7 +202,6 @@ pub async fn handle_init(entrypoint_arg: Option<String>, module_arg: Option<Stri
                                 state.init_context.step = InitStep::Success;
                             }
                         }
-                    }
                     _ => {}
                 },
                 InitStep::Success => {} // Handled by 'q' logic at top

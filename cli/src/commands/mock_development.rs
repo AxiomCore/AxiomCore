@@ -27,6 +27,7 @@ struct Candidate {
     binding: Option<Binding>,
 }
 
+#[allow(clippy::result_large_err)] // boxing the error changes the API
 async fn compile(
     source: &Path,
     variant: Option<&str>,

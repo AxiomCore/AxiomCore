@@ -20,7 +20,7 @@ pub fn get_watch_context() -> Option<(PathBuf, Vec<PathBuf>)> {
 fn watch_targets(source: &Path, content: &str) -> Vec<PathBuf> {
     let re = regex::Regex::new(r#"amends\s+"axiom-(fastapi|go):([^"]+)""#).unwrap();
     let mut targets = vec![source.to_path_buf()];
-    if let Some(caps) = re.captures(&content) {
+    if let Some(caps) = re.captures(content) {
         let entrypoint = &caps[2];
         let file = if &caps[1] == "fastapi" {
             entrypoint

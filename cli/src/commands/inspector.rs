@@ -2055,7 +2055,7 @@ fn workspace_fingerprint(workspace: &Path) -> Result<String> {
 }
 
 fn fingerprint_files(
-    workspace: &Path,
+    _workspace: &Path,
     directory: &Path,
     depth: usize,
     files: &mut Vec<PathBuf>,
@@ -2087,7 +2087,7 @@ fn fingerprint_files(
             {
                 continue;
             }
-            fingerprint_files(workspace, &path, depth + 1, files)?;
+            fingerprint_files(_workspace, &path, depth + 1, files)?;
         } else if metadata.is_file() && is_inspector_input(&path) {
             files.push(path);
         }

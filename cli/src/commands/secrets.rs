@@ -346,6 +346,7 @@ pub async fn runtime(
         database.as_ref(),
     )?)
 }
+#[allow(clippy::result_large_err)] // boxing the error changes the API
 fn development_identity() -> axiom_server::Result<Zeroizing<String>> {
     std::thread::scope(|scope| {
         scope

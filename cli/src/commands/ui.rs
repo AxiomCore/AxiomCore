@@ -52,6 +52,8 @@ const UI_HOST_GITHUB_REPOSITORY: &str = "AxiomCore/AxiomCore";
 const UI_HOST_RELEASE_TAG_PREFIX: &str = "ui-host-v";
 // Exact pin data and complete npm inputs are generated from the host authority.
 include!("ui_toolchain.generated.rs");
+// The generated pin records these for provenance only; naming them here keeps dead_code quiet.
+const _: [&str; 3] = [LYNX_UI_VERSION, LYNX_UI_SOURCE_COMMIT, LYNX_UI_NPM_INTEGRITY];
 // This is a public Ed25519 verification key, not a signing secret. Releases
 // from the fixed Axiom-owned repository must verify with this key before an
 // archive reaches the local host cache. An environment override supports a
@@ -1158,6 +1160,7 @@ fn web_host_archive_is_current(host: &UiHostInstallation) -> Result<bool> {
     Ok(true)
 }
 
+#[allow(dead_code)] // no caller today; removing it is out of scope for a lint-only pass
 fn web_model(compilation: &UiCompilation, lock_path: &Path, hot_reload: bool) -> Result<Vec<u8>> {
     web_model_with_runtime_config(
         compilation,
@@ -1372,8 +1375,8 @@ async fn handle_run_web(
                             if graph_changed || package_changed&&matches!(update.outcome,HotReloadOutcome::RejectedLastGood{..}) {
                                 report_reload(&update);
                             }
-                            if !matches!(update.outcome, HotReloadOutcome::RejectedLastGood { .. }) {
-                                if graph_changed || extension_changed {
+                            if !matches!(update.outcome, HotReloadOutcome::RejectedLastGood { .. })
+                                && (graph_changed || extension_changed) {
                                     if let Some(compilation) = session.last_good() {
                                     match assemble_verified_extensions(&source, compilation, UiTarget::Web)
                                         .and_then(|assembly| {
@@ -1405,7 +1408,6 @@ async fn handle_run_web(
                                     }
                                     }
                                 }
-                            }
                         }
                         Err(error) => eprintln!("Could not apply the UI edit: {error}"),
                     }
@@ -2255,7 +2257,7 @@ pub async fn handle_test_options(
                     .as_ref()
                     .context("compiled application IR missing")?,
                 suite_text.as_bytes(),
-                &layer,
+                layer,
             )?)?;
         if let Some(path) = report {
             write_ui_test_report(&path, &value)?;
@@ -2478,14 +2480,10 @@ fn assemble_application_artifact(
         .unwrap_or_default();
     let unsigned = contracts
         .iter()
-        .filter_map(|contract| {
-            (!contract["verified"].as_bool().unwrap_or(false)).then(|| {
-                contract["localName"]
+        .filter(|&contract| !contract["verified"].as_bool().unwrap_or(false)).map(|contract| contract["localName"]
                     .as_str()
                     .unwrap_or("unknown")
-                    .to_string()
-            })
-        })
+                    .to_string())
         .collect::<Vec<_>>();
     if !unsigned.is_empty() && !development {
         bail!(
@@ -3599,7 +3597,7 @@ fn build_verified_runtime_config_value(
                     {
                         bail!("AXIOM_UI_RUNTIME_LOCK: signed proof digest mismatch for contract `{}`; resolve and review the lock again", import.alias);
                     }
-                    verify_locked_artifact_bytes(&artifact, &locked.artifact_sha256, &signature, &public_key)
+                    verify_locked_artifact_bytes(&artifact, &locked.artifact_sha256, signature, public_key)
                         .with_context(|| format!("AXIOM_UI_RUNTIME_VERIFY: verify contract `{}`", import.alias))?;
                     (signature.clone(), public_key.clone(), true)
                 }
@@ -3769,7 +3767,7 @@ fn assemble_verified_extensions(
         }
         let effective_authority = axiom_lib::extension_authority::EffectiveTargetAuthority {
             permissions: loaded.effective.permissions.clone(),
-            budgets: loaded.effective.budgets.clone(),
+            budgets: loaded.effective.budgets,
         };
         profile
             .validate_authority(&effective_authority)
@@ -3978,6 +3976,7 @@ fn development_runtime_config_value(
     Ok(config)
 }
 
+#[allow(dead_code)] // no caller today; removing it is out of scope for a lint-only pass
 fn build_verified_runtime_config(compilation: &UiCompilation, lock_path: &Path) -> Result<String> {
     runtime_config_source(&build_verified_runtime_config_value(
         compilation,
@@ -4252,7 +4251,7 @@ fn compile_virtual_lynx_bundle(
     // config discovery still needs a valid home, even with an empty env.
     let compiler_home = project.join("sandbox-home");
     std::fs::create_dir_all(&compiler_home)?;
-    let output = axiom_lib::compiler_sandbox::command(&node, asset_root)?
+    let output = axiom_lib::compiler_sandbox::command_with_staging(&node, asset_root, None)?
         .env("HOME", &compiler_home)
         .arg(&rspeedy)
         .arg("build")
@@ -4841,10 +4840,9 @@ fn configure_android_loopback(device: &str, base_urls: &[String]) -> Result<()> 
 fn loopback_port(base_url: &str) -> Option<u16> {
     let (default_port, authority) = if let Some(value) = base_url.strip_prefix("http://") {
         (80, value)
-    } else if let Some(value) = base_url.strip_prefix("https://") {
-        (443, value)
     } else {
-        return None;
+        let value = base_url.strip_prefix("https://")?;
+        (443, value)
     };
     let authority = authority.split('/').next()?;
     let (host, port) = authority
@@ -5884,7 +5882,7 @@ fn verify_release_manifest_signature(manifest: &Path) -> Result<()> {
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>> {
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         bail!("hex value must have an even length");
     }
     (0..value.len())

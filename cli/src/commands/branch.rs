@@ -378,6 +378,7 @@ fn print(json_out: bool, value: &Value, human: impl FnOnce(&Value) -> Vec<String
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // existing signature; grouping the arguments is a refactor, not a lint fix
 async fn admin(client: &axiom_cloud::CloudClient, project: &str, environment: &str, method: Method, rest: &str, query: &[(&str, String)], body: Option<&Value>, idempotency_key: Option<&str>) -> Result<Value> {
     let result = match idempotency_key {
         Some(key) => client.auth_admin_request_keyed(method, project, environment, rest, body, key).await,

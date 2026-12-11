@@ -630,11 +630,10 @@ fn hide_at(value: &mut Value, path: &mut Vec<Step>, kind: Option<&str>) {
                 path.pop();
             }
         }
-        Value::String(_) => {
-            if !value.as_str().is_some_and(|text| shown_metadata(path, text)) {
+        Value::String(_)
+            if !value.as_str().is_some_and(|text| shown_metadata(path, text)) => {
                 *value = text_summary(value, kind);
             }
-        }
         _ => {}
     }
 }

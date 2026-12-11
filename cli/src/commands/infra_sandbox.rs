@@ -1166,6 +1166,48 @@ mod tests {
         assert_eq!(fail.code, "AIN231", "{}", fail.message);
     }
 
+    /// IF17 EGR-NATIVE: a project with two AWS native types gets each type's
+    /// own service on the hosted allowlist, as well as Cloud Control.
+    #[test]
+    fn hosted_egress_names_each_native_types_service() {
+        use infra_sandbox::native_egress::hosted_egress;
+        let dir = tempfile::tempdir().unwrap();
+        project(
+            dir.path(),
+            "provider cloud(kind: ProviderKind.aws, default: true)\nbucket files()\n\
+             native jobs(on: Providers.cloud, type: \"AWS::SQS::Queue\", properties: {queueName: \"jobs\"})\n\
+             native logs(on: Providers.cloud, type: \"AWS::Logs::LogGroup\", properties: {logGroupName: \"app\"})\n\
+             environment sandbox(mode: EnvironmentMode.emulated)\n",
+        );
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        let region = aws_region(p.plan(), p.emulated("sandbox").unwrap_or_else(|f| panic!("{}", f.message)));
+        let egress = hosted_egress(p.plan(), &region).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        assert_eq!(egress.services, ["cloudcontrol", "cloudwatchlogs", "iam", "s3", "sqs"]);
+        assert_eq!(
+            egress.native_hosts,
+            [format!("cloudcontrolapi.{region}.amazonaws.com"), format!("logs.{region}.amazonaws.com"), format!("sqs.{region}.amazonaws.com")]
+        );
+    }
+
+    /// IF17 EGR-NATIVE: a namespace with no mapping is refused, never guessed.
+    #[test]
+    fn hosted_egress_refuses_an_unknown_namespace() {
+        use infra_sandbox::native_egress::hosted_egress;
+        let dir = tempfile::tempdir().unwrap();
+        project(
+            dir.path(),
+            "provider cloud(kind: ProviderKind.aws, default: true)\n\
+             native jobs(on: Providers.cloud, type: \"AWS::SQS::Queue\", properties: {queueName: \"jobs\"})\n\
+             native pool(on: Providers.cloud, type: \"AWS::Cognito::UserPool\", properties: {userPoolName: \"p\"})\n\
+             environment sandbox(mode: EnvironmentMode.emulated)\n",
+        );
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        let e = hosted_egress(p.plan(), "eu-west-2").expect_err("refused");
+        assert_eq!(e.code, "AXINFRA_SANDBOX_NATIVE_SERVICE", "{}", e.message);
+        assert!(e.message.contains("native.pool (AWS::Cognito::UserPool: namespace `Cognito` has no hosted egress mapping)"), "{}", e.message);
+        assert!(!e.message.contains("native.jobs"), "{}", e.message);
+    }
+
     #[tokio::test]
     async fn status_and_down_without_a_sandbox() {
         let dir = tempfile::tempdir().unwrap();

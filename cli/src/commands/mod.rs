@@ -46,7 +46,6 @@ pub mod worker_run;
 pub mod infra_engine;
 pub mod infra_credentials;
 pub mod infra_approve;
-pub mod infra_adopt;
 pub mod infra_state;
 pub mod infra_sandbox;
 pub mod infra_sandbox_cloud;

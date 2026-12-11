@@ -748,7 +748,17 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     // DC10-18: a workload whose link is behind the applied plan is not rolled out.
     if !destroy {
         let stale = infra_link::stale_links(p.infra(), env).map_err(Fail::cli)?;
-        if let Some((w, linked, now)) = stale.first() {
+        // No cycle (VERIFY10): refuse only when `infra link` would succeed
+        // now; a link that needs this apply's outputs is done by the apply
+        // itself (L10-LINK-1).
+        let linkable = !stale.is_empty() && relinks(p, env) && link_would_succeed(p, env).await;
+        if !stale.is_empty() && !linkable {
+            eprintln!(
+                "Note: the link of {} is behind the applied plan and cannot run before this apply; apply links again before rollout.",
+                stale.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        if let Some((w, linked, now)) = stale.first().filter(|_| linkable) {
             return Err(Fail::new(
                 "AXINFRA_LINK_HOST_MISMATCH",
                 format!(
@@ -764,6 +774,9 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
         // again after the apply, which rewrites outputs from state).
         super::infra_seed::refresh_gcp_secret_versions(p, env).await?;
     }
+    // LINK-RELINK: the outputs this apply started from; a post-apply link
+    // runs when they moved.
+    let outputs_before = std::fs::read(p.env_dir(env).join("outputs.json")).ok();
     let imports = p.imports(env)?;
     let (change, notes) = match change_file {
         Some(path) => {
@@ -839,6 +852,12 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
     req.release = if destroy { None } else { with_launch(p, env, release(p, env, store.read(&cx.env_key)?.as_ref())?).await? };
     req.wait = wait.then(WaitPolicy::default);
     req.progress = super::infra_rollback::stderr_progress();
+    // IF10 LINK-RELINK (ruling L10-LINK-1): link again inside the apply,
+    // with the outputs of the phases before rollout, and roll out with it.
+    let relinks = !destroy && relinks(p, env);
+    if relinks {
+        req.relink = Some(relink_hook(p, env, run.as_ref()));
+    }
     let summary = match apply(&req, &target).await {
         Ok(s) => s,
         Err(e) => {
@@ -987,6 +1006,19 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
             base["secretVersionsError"] = json!(f.message);
         }
     }
+    // LINK-RELINK: the in-apply link, and a link after the apply when the
+    // outputs moved (a plan change without a rollout, seeded secrets, a link
+    // the in-apply step could not finish), so the records pin the applied
+    // plan and the next apply needs no `axiom infra link`.
+    if let Some(r) = &summary.relink {
+        base["relink"] = json!({"replaced": r.replaced, "error": r.error});
+        if !r.replaced.is_empty() {
+            human.push_str(&format!("Linked again before rollout: {}\n", r.replaced.join(", ")));
+        }
+        if let Some(e) = &r.error {
+            human.push_str(&format!("Warning: the link before rollout gave nothing ({e}); rolled out with the planned launch values\n"));
+        }
+    }
     if let Some(r) = &run {
         let _ = r.sup.set_status(SandboxStatus::Applied, Some(&change.plan_sha256.to_hex()));
         match fidelity_report(p, env, &target, r).await {
@@ -1020,6 +1052,24 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
             // secret's current (seeded) version for the link step.
             if let Err(f) = super::infra_seed::refresh_secret_versions(p, env, r.record.endpoint(), &r.record.region, &r.deployer).await {
                 base["secretVersionsError"] = json!(f.message);
+            }
+        }
+    }
+    if relinks {
+        let after = std::fs::read(p.env_dir(env).join("outputs.json")).ok();
+        let stale = infra_link::stale_links(p.infra(), env).map(|v| !v.is_empty()).unwrap_or(true);
+        if after != outputs_before || stale {
+            match post_apply_relink(p, env).await {
+                Ok(done) => {
+                    base["linkedAfterApply"] = json!({"linked": done.linked, "refused": done.refused});
+                    for r in &done.refused {
+                        human.push_str(&format!("Warning: link after apply refused {r}; run `axiom infra link --env {env}` once it is fixed\n"));
+                    }
+                }
+                Err(e) => {
+                    base["linkedAfterApply"] = json!({"error": format!("{e:#}")});
+                    human.push_str(&format!("Warning: link after apply failed: {e:#}\n"));
+                }
             }
         }
     }
@@ -1315,6 +1365,64 @@ pub(super) fn release(p: &Project, env: &str, state: Option<&State>) -> std::res
         r.sites.insert(res.id.clone(), content_sha256(&dir)?);
     }
     Ok((!(r.digests.is_empty() && r.schemas.is_empty() && r.sites.is_empty())).then_some(r))
+}
+
+/// Whether `apply` links itself (ruling L10-LINK-1): an emulated
+/// environment (link refuses live ones, AIN112) declaring workloads.
+fn relinks(p: &Project, env: &str) -> bool {
+    let plan = &p.infra().plan;
+    !plan.workloads.is_empty() && plan.environments.iter().any(|e| e.name == env && e.mode == axiom_lib::infrastructure::Mode::Emulated)
+}
+
+/// The in-apply link (ruling L10-LINK-1): write the outputs the engine gives
+/// (the plan being applied, rows before rollout) as `outputs.json`, pin the
+/// sandbox secrets' current versions in it as after an apply, then link
+/// every workload with it ([`infra_link::relink_environment`]) and hand the
+/// launch values to the rollout. Runs on a blocking thread (the link builds
+/// the backends).
+fn relink_hook(p: &Project, env: &str, run: Option<&Running>) -> infra_engine::apply::RelinkHook {
+    let root = p.infra().root.clone();
+    let env = env.to_owned();
+    let aws = run.map(|r| (r.record.endpoint(), r.record.region.clone(), r.deployer.clone()));
+    let handle = tokio::runtime::Handle::current();
+    std::sync::Arc::new(move |outputs: Outputs| -> infra_engine::apply::RelinkFuture {
+        let (root, env, aws, handle) = (root.clone(), env.clone(), aws.clone(), handle.clone());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(async move {
+                    let dir = infra_link::environment_dir(&root, &env, None);
+                    let bytes = Document::to_canonical_bytes(&outputs).map_err(|e| format!("outputs: {e}"))?;
+                    write_private(&dir.join("outputs.json"), &bytes).map_err(|f| f.message)?;
+                    let p = Project::load(&root).map_err(|f| f.message)?;
+                    if let Some((endpoint, region, deployer)) = &aws {
+                        super::infra_seed::refresh_secret_versions(&p, &env, endpoint.clone(), region, deployer).await.map_err(|f| f.message)?;
+                    }
+                    super::infra_seed::refresh_gcp_secret_versions(&p, &env).await.map_err(|f| f.message)?;
+                    let outputs = infra_link::read_outputs(&dir).map_err(|e| format!("{e:#}"))?.ok_or("outputs.json is missing")?;
+                    let done = infra_link::relink_environment(&root, &env, &outputs).await.map_err(|e| format!("{e:#}"))?;
+                    if !done.refused.is_empty() {
+                        eprintln!("Link before rollout refused {}", done.refused.join("; "));
+                    }
+                    Ok(infra_engine::apply::Relinked { launch: done.launch })
+                })
+            })
+            .await
+            .map_err(|e| format!("link task: {e}"))?
+        })
+    })
+}
+
+/// Would `axiom infra link --env <env>` succeed now (every declared workload
+/// links with the environment's current outputs)? Writes nothing.
+async fn link_would_succeed(p: &Project, env: &str) -> bool {
+    let Ok(Some(outputs)) = infra_link::read_outputs(&p.env_dir(env)) else { return false };
+    matches!(infra_link::relink_environment_with(&p.infra().root, env, &outputs, false).await, Ok(d) if d.refused.is_empty())
+}
+
+/// The link after an apply (ruling L10-LINK-1), with the outputs it wrote.
+async fn post_apply_relink(p: &Project, env: &str) -> anyhow::Result<infra_link::Relinked> {
+    let Some(outputs) = infra_link::read_outputs(&p.env_dir(env))? else { return Ok(infra_link::Relinked::default()) };
+    infra_link::relink_environment(&p.infra().root, env, &outputs).await
 }
 
 /// IF10 launch hand-off (CLI10-B): `release` with each container

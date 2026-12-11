@@ -267,10 +267,20 @@ still links before the environment is applied. `axiom run` applies the
 environment first; `axiom infra link` does not, and running a backend from
 its files before an apply is refused with `AIN311`.
 
-After an apply that changes the plan, link again: each workload's link
-records the plan it was linked against, and the next `axiom infra apply`
-refuses with `AXINFRA_LINK_HOST_MISMATCH` while a workload's link is behind
-the applied plan.
+In an emulated environment, `axiom infra apply` links again itself. When
+workloads roll out, it links after the network, data and migration steps,
+using the outputs those steps wrote, and the workloads roll out with that
+link. It also links after the apply whenever the outputs changed. You don't
+need to run `axiom infra link` after an apply that changes the plan.
+
+Each workload's link records the plan it was linked against. If a link file
+is changed outside apply and ends up behind the applied plan (for example,
+an older `link.json` is restored), the next `axiom infra apply` refuses with
+`AXINFRA_LINK_HOST_MISMATCH` before changing anything, but only when
+`axiom infra link` can fix it right away. If the link itself needs outputs
+that only this apply creates (`AIN311`), the apply goes ahead and links
+during the apply instead. A refused apply is always fixed by
+`axiom infra link`, and a link refused with `AIN311` by `axiom infra apply`.
 
 ## Run a backend with `axiom run`
 

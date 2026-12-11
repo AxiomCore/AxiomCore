@@ -2854,7 +2854,7 @@ pub(super) struct PackageContexts {
 
 impl PackageContexts {
     pub(super) fn new(p: &Project, env: &str) -> Self {
-        Self { dir: p.env_dir(env).join("images") }
+        Self { dir: p.instance_dir(env, None).join("images") }
     }
 
     #[cfg(test)]

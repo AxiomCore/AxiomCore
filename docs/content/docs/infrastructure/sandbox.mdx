@@ -107,11 +107,17 @@ before any emulator is installed or started.
 | `sqlDatabase` | `localEngine` | A PostgreSQL server on your machine. See [Local development](/infrastructure/local-development). |
 | `workload` | `localEngine` | The backend process that `axiom run` starts. |
 | `cache` | `unsupported` | Needs Docker, which the sandbox does not use. |
+| `network` | `emulated` | The EC2 VPC API. Rules are stored, not enforced. |
+| `ingress` | `substituted` | A local stand-in on `127.0.0.1` that `axiom run` starts. See [below](#networks-ingress-and-domains). |
+| `hostname` | `substituted` | None: the name resolves to `127.0.0.1`. |
+| `certificate` | `substituted` | None: issued locally at once. |
+| `registry`, and the derived `image.<workload>` | `substituted` | Not needed: the backend runs as a local process. |
 
 | Class | Meaning |
 | --- | --- |
 | `emulated` | The emulator implements the service's API. |
 | `localEngine` | A real engine runs on your machine instead of the emulator. |
+| `substituted` | A local stand-in, or nothing, takes the place of the cloud service; the cloud API is never called. |
 | `unsupported` | The sandbox cannot run the resource; plans that use it are refused. |
 
 ```text title="Output: a project with a cache"
@@ -121,6 +127,50 @@ axiom infra: AXINFRA_SANDBOX_CLASS: cache.sessions (cache on aws) cannot run in 
 The sandbox does not run Docker, so remove the resource from the emulated
 environment's plan, or keep the cache in a project you do not run in a
 sandbox.
+
+## Networks, ingress and domains
+
+<StatusNote status="experimental" title="Experimental, verified on emulators only">
+Networks, ingress, hostnames, certificates and registries are Experimental,
+are not in any released Axiom CLI yet, and have been verified on local cloud
+emulators only.
+</StatusNote>
+
+An emulated environment derives the same [network and reachability
+edges](/infrastructure/network) as a live one, so `axiom infra plan` shows the
+same reachability section. The network is created in the AWS emulator's VPC
+API, which stores security group rules but does not enforce them.
+
+The sandbox never opens a load balancer, writes a DNS record or requests a
+certificate. Instead:
+
+- `axiom run` starts a stand-in for each `ingress`: a reverse proxy on
+  `127.0.0.1` only, with the load balancer's routes in order, `404` when no
+  route matches, a `301` redirect on its HTTP port, and the
+  `/_axiom/ready` health checks against the local backend. It prints its URL
+  and records its ports in `.axiom/infrastructure/.sandbox/<env>/ingress.json`
+  (`axiom-sandbox-ingress/v1`), so a restart reuses them. A stopped backend
+  gives `502`.
+- Every `hostname` resolves to `127.0.0.1`, and the ingress's `url` output is
+  `https://` and its first hostname.
+- Every `certificate` is issued at once, so nothing waits for validation.
+- No image is built, so a `registry` is not needed.
+
+The fidelity report adds a note for each of these rows. None of them claims
+that network rules, TLS, certificate validation or traffic shifting were
+checked:
+
+| Kind | What the fidelity report notes |
+| --- | --- |
+| `network` | Network rules are stored, not enforced. An unbound workload could reach this resource here. |
+| `ingress` | Routed through a loopback reverse proxy (127.0.0.1 only) with the load balancer's routes, 404 default, HTTP-to-HTTPS redirect and real health checks against the local process. Listener TLS and its policy, the certificate on the listener, security groups and blue/green traffic shifting were not exercised. |
+| `hostname` | Not emulated; the name resolves to loopback (127.0.0.1) and the local URL is used. No DNS record was written. |
+| `certificate` | Not emulated; plain HTTP is used locally. No certificate was issued, and no DNS validation or validation wait was exercised. |
+| `registry`, `image` | No image was built; the backend ran as a local process. |
+
+The report also prints how many reachability edges were derived, that none
+is enforced, and the `axiom infra plan` command that shows the rules a cloud
+would enforce.
 
 ## axiom infra sandbox up
 

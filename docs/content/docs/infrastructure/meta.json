@@ -31,6 +31,9 @@
     "object-events",
     "server-cache",
     "observability",
+    "network",
+    "ingress-and-domains",
+    "registry-and-images",
     "cli",
     "limits"
   ]

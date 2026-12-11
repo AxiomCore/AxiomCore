@@ -8,7 +8,7 @@ pageType: reference
 prints the change set: the resources to create, update, replace or delete,
 the risks that need your approval and the workloads' authority changes.
 `axiom infra apply` carries the change set out and records the result in
-local state. `drift`, `outputs`, `status` and `destroy` complete the set.
+local state. `drift`, `dns`, `outputs`, `status` and `destroy` complete the set.
 
 <StatusNote status="experimental" title="Experimental, not yet released">
 These commands are Experimental and are not in any released Axiom CLI yet.
@@ -37,6 +37,7 @@ axiom infra plan [OPTIONS]
 axiom infra apply [OPTIONS]
 axiom infra drift [OPTIONS]
 axiom infra destroy [OPTIONS]
+axiom infra dns [OPTIONS]
 axiom infra outputs [OPTIONS]
 axiom infra status [OPTIONS]
 ```
@@ -98,10 +99,10 @@ codes are listed under
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Success. For `drift`, no drift. |
+| 0 | Success. For `drift`, no drift. For `apply`, also when rows are left waiting. |
 | 1 | Any failure: the project, the sandbox, a provider call or a file. |
 | 2 | `drift` found drift. |
-| 3 | An earlier apply was interrupted; some resources are still in an intermediate state. Run `axiom infra apply` to finish it. |
+| 3 | An earlier apply was interrupted, or rows are still waiting; some resources are in an intermediate state. Run `axiom infra apply` to finish it. |
 | 4 | The change set needs approval, or a protected resource would be deleted or replaced. Nothing was applied. |
 
 ## axiom infra plan
@@ -150,6 +151,16 @@ Each line is an action and a resource's logical id. A line can add:
 When the project declares workloads, `plan` also prints an `Authority:`
 section with one line per workload grant that is added or removed. After it,
 `Needs:` lists the `--allow-*` switches the change set's risks call for.
+
+When the environment has a network, `plan` then prints a reachability
+section: one line per network path the change opens or closes, with the ports,
+the provider rule and an `EXPOSURE` mark where it makes something public. With
+`--json`, the same entries are in `reachability`. See
+[The plan's reachability section](/infrastructure/network#the-plans-reachability-section).
+
+A change set that builds a container image from source, because no
+`axiom-server-host` base image is published, adds a `Warning:` line that names
+the long build. See [Base images](/infrastructure/registry-and-images#base-images).
 
 A second `plan` after a complete apply prints only `noop` and `read` lines.
 
@@ -213,6 +224,7 @@ Create, update and delete resources so the environment matches the project.
 | `--allow-exposure` | Allow changes that widen public exposure. |
 | `--allow-authority-increase` | Allow a workload's authority to widen. |
 | `--strict-flags` | Require each flagged risk's `--allow-*` switch even though emulated environments approve it automatically. |
+| `--wait` | Keep polling rows that are waiting, such as a certificate awaiting DNS validation, until they finish or the provider's limit passes, then apply the rows blocked on them. See [Waiting for validation](/infrastructure/ingress-and-domains#waiting-for-validation). |
 
 In a protected live environment, `apply` needs `--plan` with an approved
 change set, and the `--allow-*` switches are ignored with a warning. See
@@ -248,12 +260,19 @@ environment's outputs and ends with the sandbox's
 | `scheduled` | The provider deletes the resource after a waiting period, such as an encryption key. |
 | `failed (<code>: <message>)` | The provider call failed. |
 | `skipped (blocked by <resources>)` | A resource it depends on failed. |
+| `waiting (...)` | Not finished yet: a certificate awaiting DNS validation, or a provider operation still in progress. |
+| `blocked (waiting for <resources>)` | A resource it depends on is waiting; it was not called. |
 | `needsReplan` | A value the change set assumed has changed; run `plan` again. |
 
 With `--json`, the object holds the change set fields of `plan`, plus
 `results` (one `{resource, action, outcome, detail}` per resource),
 `complete`, `serial` (the new state serial), `retained`, `scheduled`,
 `outputsPath` and `fidelity`.
+
+When rows are left waiting, `apply` still exits with status 0. It ends with a
+`Waiting:` line that names them, and with `--json` the result has
+`status: "waiting"` and a `waiting` list. Run `apply` again later, or with
+`--wait`, to finish them. Until then `drift` exits with status 3.
 
 In the sandbox, `apply` then loads the [seed data](/infrastructure/seeds) of
 every resource that has not been seeded yet and prints a `Seeds loaded:`
@@ -361,6 +380,18 @@ rows read.
 
 The `finding` text is for display only. An environment with no state yet has
 nothing to compare and exits 0.
+
+## axiom infra dns
+
+Print the DNS records an environment needs: hostname records and certificate
+validation records, each marked `publish` (you create it at your DNS host) or
+`written` (Axiom wrote it into a zone it can see), with its status. It reads
+local state only. See
+[`axiom infra dns`](/infrastructure/ingress-and-domains#axiom-infra-dns).
+
+```bash title="Terminal: infra/"
+axiom infra dns --env sandbox
+```
 
 ## axiom infra outputs
 

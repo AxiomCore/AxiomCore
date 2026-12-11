@@ -1,0 +1,7 @@
+Reachability changes for `staging`:
+  + web (ingress) -> api                 tcp/8080           rule workload.api <- ingress.web
+  + internet -> web (ingress)            tcp/80,443         rule ingress.web <- 0.0.0.0/0, ::/0  EXPOSURE  needs --allow-exposure
+  + api -> main (sqlDatabase)            tcp/5432           rule sqlDatabase.main <- workload.api
+  + reports -> main (sqlDatabase)        tcp/5432           rule sqlDatabase.main <- workload.reports
+Reachability for staging: 0 edge(s) unchanged, 4 change(s)
+Not reachable from anywhere: sqlDatabase.main (no public address)

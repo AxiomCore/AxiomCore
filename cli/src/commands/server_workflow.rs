@@ -119,16 +119,32 @@ pub fn handle(action: &ServerAction) -> Result<bool> {
             target,
             runtime_source,
             builder_image,
+            base,
             output,
             output_input,
         } => {
             let container = matches!(target.as_str(), "container-amd64" | "container-arm64");
             anyhow::ensure!(container || secrets.environment.is_none(), "AXSECRET_UNSUPPORTED_TARGET: --environment seals a secrets profile into container releases only");
-            anyhow::ensure!(container || (builder_image.is_none() && output_input.is_none()), "AXPACKAGE_CONTAINER_ONLY: --builder-image and --output-input apply to container targets only");
+            anyhow::ensure!(container || (builder_image.is_none() && output_input.is_none() && base.is_none()), "AXPACKAGE_CONTAINER_ONLY: --builder-image, --base and --output-input apply to container targets only");
             let out = || output.as_deref().ok_or_else(|| anyhow::anyhow!("--output is required"));
             if container {
                 let sealed = secrets.sealed(contract)?;
-                if let Some(directory) = output_input {
+                if let Some(base) = base {
+                    // IF9 DC9-17: the base from the runtime image manifest, or fallback A.
+                    match super::server_builder::select_base(target, base)? {
+                        super::server_builder::BaseSelection::Published { image, pinned_by } => {
+                            anyhow::ensure!(runtime_source.is_none(), "AXPACKAGE_BASE_SOURCE: a published base needs no --runtime-source");
+                            let metadata = axiom_server::container::package_prebuilt_context(contract, plan, deployment, bindings.as_deref(), target, &image, out()?, sealed.as_ref())?;
+                            println!("{}", json!({"containerContext":out()?,"metadata":metadata,"base":{"image":image.reference(),"pinnedBy":pinned_by},"buildPath":"publishedBase","preflight":"artifacts-only","configuration":"validated before readiness"}));
+                        }
+                        super::server_builder::BaseSelection::FullCompile { warning } => {
+                            let source = runtime_source.as_deref().ok_or_else(|| anyhow::anyhow!("AXPACKAGE_BASE_UNPUBLISHED: {warning}; pass --runtime-source DIR to package the full-compile context"))?;
+                            eprintln!("warning: {warning}");
+                            axiom_server::container::package_context_with_secrets(contract, plan, deployment, bindings.as_deref(), target, source, out()?, sealed.as_ref())?;
+                            println!("{}", json!({"containerContext":out()?,"buildPath":"fullCompile","warning":warning,"preflight":"artifacts-only"}));
+                        }
+                    }
+                } else if let Some(directory) = output_input {
                     let metadata = axiom_server::container::package_input_only(contract, plan, deployment, bindings.as_deref(), target, directory, sealed.as_ref())?;
                     println!("{}", json!({"containerInput":directory,"metadata":metadata,"preflight":"artifacts-only"}));
                 } else if let Some(source) = runtime_source {

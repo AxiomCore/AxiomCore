@@ -1220,7 +1220,10 @@ pub async fn plan_mode_records(infra: &InfraProject, environment: &str, instance
             target: TargetClass::Development,
             plan_mode: true,
         };
-        records.push(link_job(&job)?.output.record);
+        // Plan mode links the plan being planned: the outputs on disk are the
+        // last apply's, of the previous plan by definition, so they are not
+        // read (a source edit would otherwise refuse with AIN311 "stale").
+        records.push(link_job_with(&job, None)?.output.record);
     }
     Ok(Some(records))
 }

@@ -43,6 +43,17 @@ pub const LOCAL_KINDS: &[ResourceKind] = &[ResourceKind::SqlDatabase, ResourceKi
 /// Kinds routed to the local driver when declared on `aws` or `gcp` in an
 /// emulated environment (sandbox class `localEngine`).
 pub const LOCAL_ENGINE_KINDS: &[ResourceKind] = &[ResourceKind::SqlDatabase];
+/// IF9 lead ruling L9-SBX-1: kinds whose sandbox class is `substituted` on
+/// `aws` and `gcp` in emulated environments. The engine never reaches the
+/// cloud driver for them: [`Routed`] sends them here, where the row is only
+/// recorded. The CLI's loopback ingress stand-in
+/// (`infra_sandbox::start_ingresses`) serves the routes, every hostname
+/// resolves to loopback, and a certificate counts as issued at once. No
+/// Route 53 or Cloud DNS zone, no Floci ELBv2, no ACM or Certificate Manager
+/// call is made.
+pub const SUBSTITUTED_KINDS: &[ResourceKind] = &[ResourceKind::Ingress, ResourceKind::Hostname, ResourceKind::Certificate];
+/// Address every substituted hostname and ingress resolves to.
+pub const SUBSTITUTED_ADDRESS: &str = "127.0.0.1";
 /// Folder (under `.axiom/infrastructure`) holding local resources. Not a
 /// valid environment name, so it never meets an environment folder.
 const LOCAL_DIR: &str = "local-engine";
@@ -113,7 +124,8 @@ impl LocalDriver {
         let ok = !physical.is_empty()
             && physical.len() <= 200
             && !physical.starts_with('.')
-            && physical.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            && !physical.contains("..")
+            && physical.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
         if !ok || !kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
             return Err(err(ErrorCategory::Validation, "LocalNameInvalid", format!("`{physical}` is not a usable local resource name")));
         }
@@ -268,7 +280,7 @@ impl Driver for LocalDriver {
             let Some(record) = Self::read_record(&dir)? else { return Ok(Observed::Absent) };
             let attributes = match &record.postgres {
                 Some(pg) => sql_attributes(&record.physical_name, &pg.database, running_port(&dir.join("data")).unwrap_or(pg.port)),
-                None => workload_attributes(&record.physical_name),
+                None => record_attributes(record.kind, &record.physical_name, &record.properties),
             };
             Ok(Self::observed(&record, ctx, identity, attributes))
         })
@@ -317,8 +329,11 @@ impl Driver for LocalDriver {
                     Ok(Reconciled {
                         identity: Identity { kind: desired.kind.as_str().into(), physical_name: record.physical_name.clone(), native_ids: Default::default() },
                         properties: record.properties,
-                        attributes: workload_attributes(&desired.identity.physical_name),
-                        steps: vec![Step { call: "local:recordWorkload".into(), outcome: if changed { "applied" } else { "skipped" }.into() }],
+                        attributes: record_attributes(desired.kind, &desired.identity.physical_name, &desired.properties),
+                        steps: vec![Step {
+                            call: if SUBSTITUTED_KINDS.contains(&desired.kind) { format!("local:substitute:{}", desired.kind) } else { "local:recordWorkload".into() },
+                            outcome: if changed { "applied" } else { "skipped" }.into(),
+                        }],
                         service_grants: Vec::new(),
                         members: Vec::new(),
                     })
@@ -438,7 +453,7 @@ fn emulated_only(ctx: &Ctx) -> DriverResult<()> {
 }
 
 fn supported(kind: ResourceKind) -> DriverResult<()> {
-    if LOCAL_KINDS.contains(&kind) {
+    if LOCAL_KINDS.contains(&kind) || SUBSTITUTED_KINDS.contains(&kind) {
         Ok(())
     } else {
         Err(err(ErrorCategory::Unsupported, "LocalKindUnsupported", format!("the local provider does not realise {kind}")))
@@ -479,6 +494,44 @@ fn workload_attributes(physical: &str) -> Attributes {
     Attributes::from([("id".to_owned(), TypedValue::String(physical.to_owned()))])
 }
 
+/// Attributes of a recorded (non-database) row. Substituted kinds
+/// (L9-SBX-1) carry what their dependents read from the cloud drivers'
+/// rows, pointing at loopback: an ingress's `address` (a hostname's
+/// `target`), a certificate's `arn`/`certificateMap` (the ingress's
+/// `certificate`) and `validationStatus: issued`.
+fn record_attributes(kind: ResourceKind, physical: &str, properties: &Properties) -> Attributes {
+    let s = |v: &str| TypedValue::String(v.to_owned());
+    let mut a = workload_attributes(physical);
+    match kind {
+        ResourceKind::Ingress => {
+            let first_host = match properties.get("hostnames") {
+                Some(TypedValue::List(items)) => items.iter().find_map(|v| match v {
+                    TypedValue::String(h) if !h.is_empty() => Some(h.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            a.insert("address".into(), s(SUBSTITUTED_ADDRESS));
+            a.insert("url".into(), s(&first_host.map_or_else(|| format!("http://{SUBSTITUTED_ADDRESS}"), |h| format!("https://{h}"))));
+        }
+        ResourceKind::Hostname => {
+            if let Some(TypedValue::String(f)) = properties.get("fqdn") {
+                a.insert("fqdn".into(), s(f));
+            }
+            a.insert("address".into(), s(SUBSTITUTED_ADDRESS));
+        }
+        ResourceKind::Certificate => {
+            let id = format!("local-certificate:{physical}");
+            a.insert("id".into(), s(&id));
+            a.insert("arn".into(), s(&id));
+            a.insert("certificateMap".into(), s(&id));
+            a.insert(infra_engine::wait::VALIDATION_STATUS.into(), s(infra_engine::wait::STATUS_ISSUED));
+        }
+        _ => {}
+    }
+    a
+}
+
 // ---------------------------------------------------------------------------
 // Routing for emulated cloud providers
 
@@ -490,16 +543,17 @@ pub struct Routed {
 }
 
 impl Routed {
-    /// `cloud` serving every kind except [`LOCAL_ENGINE_KINDS`], which go to `local`.
+    /// `cloud` serving every kind except [`LOCAL_ENGINE_KINDS`] and
+    /// [`SUBSTITUTED_KINDS`], which go to `local`.
     pub fn new(cloud: Arc<dyn Driver>, local: Arc<LocalDriver>) -> Self {
         let mut kinds: Vec<ResourceKind> = cloud.kinds().to_vec();
-        let extra: Vec<ResourceKind> = LOCAL_ENGINE_KINDS.iter().copied().filter(|k| !kinds.contains(k)).collect();
+        let extra: Vec<ResourceKind> = LOCAL_ENGINE_KINDS.iter().chain(SUBSTITUTED_KINDS).copied().filter(|k| !kinds.contains(k)).collect();
         kinds.extend(extra);
         Self { cloud, local, kinds }
     }
 
     fn pick_kind(&self, kind: ResourceKind) -> &dyn Driver {
-        if LOCAL_ENGINE_KINDS.contains(&kind) { self.local.as_ref() } else { self.cloud.as_ref() }
+        if LOCAL_ENGINE_KINDS.contains(&kind) || SUBSTITUTED_KINDS.contains(&kind) { self.local.as_ref() } else { self.cloud.as_ref() }
     }
 
     fn pick(&self, kind_word: &str) -> &dyn Driver {
@@ -1111,5 +1165,122 @@ mod tests {
         assert_eq!(d.delete(&c, &desired.identity, DeleteRemoval::Destroy).await.unwrap(), Deleted::Gone);
         assert_eq!(d.read(&c, &desired.identity).await.unwrap(), Observed::Absent);
         assert_eq!(d.delete(&c, &desired.identity, DeleteRemoval::Destroy).await.unwrap(), Deleted::Gone, "idempotent");
+    }
+
+    /// A cloud driver that fails every call: the substituted kinds must never reach it.
+    struct Refusing;
+    fn refused<'a, T: Send + 'a>(what: &'static str) -> Fut<'a, T> {
+        Box::pin(async move { Err(err(ErrorCategory::Validation, "CloudCalled", what)) })
+    }
+    impl Driver for Refusing {
+        fn provider(&self) -> ProviderKind {
+            ProviderKind::Aws
+        }
+        fn kinds(&self) -> &[ResourceKind] {
+            &[ResourceKind::Bucket, ResourceKind::Ingress, ResourceKind::Hostname, ResourceKind::Certificate]
+        }
+        fn diff(&self, _: &Ctx, _: ResourceKind, _: &Properties, _: &Properties) -> DriverResult<Diff> {
+            Err(err(ErrorCategory::Validation, "CloudCalled", "diff"))
+        }
+        fn read<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Identity) -> Fut<'a, Observed>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            refused("read")
+        }
+        fn reconcile<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Desired, _: Observed) -> Fut<'a, Reconciled>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            refused("reconcile")
+        }
+        fn delete<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Identity, _: DeleteRemoval) -> Fut<'a, Deleted>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            refused("delete")
+        }
+        fn list<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 ListScope, _: Option<String>) -> Fut<'a, ListPage>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            refused("list")
+        }
+        fn probe<'l0, 'l1, 'l2, 'l3, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Identity, _: &'l3 Attributes) -> Fut<'a, Probe>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            'l3: 'a,
+            Self: 'a,
+        {
+            refused("probe")
+        }
+    }
+
+    /// IF9 L9-SBX-1: in an emulated environment the AWS (and GCP) `ingress`,
+    /// `hostname` and `certificate` rows never reach the cloud driver; they
+    /// are recorded locally with loopback attributes, a certificate is issued
+    /// at once, and a second reconcile changes nothing. Other kinds still go
+    /// to the cloud driver.
+    #[tokio::test]
+    async fn substituted_kinds_never_reach_the_cloud_driver() {
+        use infra_engine::wait::{certificate_status, CertificateStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let routed = Routed::new(Arc::new(Refusing), Arc::new(LocalDriver::new(dir.path())));
+        let s = |v: &str| TypedValue::String(v.into());
+        let rows = [
+            (ResourceKind::Certificate, "shop-edge-sandbox-ab12cd", Properties::from([("hostnames".to_owned(), TypedValue::List(vec![s("api.shop.example")]))])),
+            (
+                ResourceKind::Ingress,
+                "shop-edge-sandbox-ab12cd",
+                Properties::from([
+                    ("hostnames".to_owned(), TypedValue::List(vec![s("api.shop.example")])),
+                    ("certificate".to_owned(), s("local-certificate:shop-edge-sandbox-ab12cd")),
+                ]),
+            ),
+            (ResourceKind::Hostname, "api.shop.example", Properties::from([("fqdn".to_owned(), s("api.shop.example")), ("target".to_owned(), s("127.0.0.1"))])),
+        ];
+        for (kind, physical, properties) in rows {
+            let mut c = ctx("shop.infra", "sandbox", &format!("{kind}.edge"));
+            c.provider = ProviderKind::Aws;
+            let desired = Desired { kind, identity: Identity::planned(kind, physical), properties, removal: infra_model::enums::RemovalPolicy::Destroy, adoption: None, prior_status: None };
+            assert_eq!(routed.read(&c, &desired.identity).await.unwrap(), Observed::Absent, "{kind}");
+            let r = routed.reconcile(&c, &desired, Observed::Absent).await.unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(r.steps[0].call, format!("local:substitute:{kind}"));
+            match kind {
+                ResourceKind::Ingress => {
+                    assert_eq!(r.attributes.get("address"), Some(&s("127.0.0.1")));
+                    assert_eq!(r.attributes.get("url"), Some(&s("https://api.shop.example")));
+                }
+                ResourceKind::Hostname => assert_eq!(r.attributes.get("fqdn"), Some(&s("api.shop.example"))),
+                _ => {
+                    assert_eq!(certificate_status(kind, &r.attributes), CertificateStatus::Issued);
+                    assert!(r.attributes.contains_key("arn") && r.attributes.contains_key("certificateMap"));
+                }
+            }
+            let observed = routed.read(&c, &desired.identity).await.unwrap();
+            assert!(matches!(&observed, Observed::Owned { attributes, .. } if *attributes == r.attributes), "{kind}");
+            assert_eq!(routed.reconcile(&c, &desired, observed).await.unwrap().applied_steps(), 0, "{kind}: no-op");
+            assert_eq!(routed.probe(&c, &desired.identity, &r.attributes).await.unwrap(), Probe::NotApplicable);
+            assert_eq!(routed.delete(&c, &desired.identity, DeleteRemoval::Destroy).await.unwrap(), Deleted::Gone);
+            assert_eq!(routed.read(&c, &desired.identity).await.unwrap(), Observed::Absent);
+        }
+        // Everything else still goes to the cloud driver.
+        let c = ctx("shop.infra", "sandbox", "bucket.b");
+        assert_eq!(routed.read(&c, &Identity::planned(ResourceKind::Bucket, "b")).await.unwrap_err().provider_code, "CloudCalled");
+        assert!(routed.kinds().contains(&ResourceKind::SqlDatabase));
     }
 }

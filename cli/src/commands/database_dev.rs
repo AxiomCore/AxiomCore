@@ -1383,6 +1383,9 @@ pub async fn run_backend_with(
     endpoint_args.port = None;
     // Storage resource → connection of its `sqlDatabase` on a local server.
     let mut local_databases: BTreeMap<String, ConnectionArgs> = BTreeMap::new();
+    // IF9 SBX9: loopback stand-ins for the environment's AWS ingresses, kept
+    // for as long as the backend runs.
+    let mut _ingresses = Vec::new();
     if let Some(session) = &session {
         let mut backend = super::infra_link::read_backend(&root, &source_dir, &output, &plan_path, Some(&session.import))?;
         if plan.storage.values().any(|s| s.resource.is_some()) {
@@ -1393,6 +1396,9 @@ pub async fn run_backend_with(
         // IF4: the emulated environment is brought up and applied, so the
         // link finds its outputs (DC4-10).
         super::run::provision_environment(&session.import.infra_root, &session.environment).await?;
+        _ingresses = super::infra_sandbox::start_ingresses(&session.import.infra_root, &session.environment, port)
+            .await
+            .map_err(|f| anyhow::anyhow!("{}: {}", f.code, f.message))?;
         session.check(&backend)?;
         // Database flags (or DATABASE_URL) name the database explicitly;
         // otherwise a storage bound to a `sqlDatabase` uses its local server.

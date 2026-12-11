@@ -2735,6 +2735,7 @@ name = "infra-aws"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "axiom-lib",
  "base64 0.22.1",
  "http 1.4.0",
  "infra-model",
@@ -2744,6 +2745,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tokio",
 ]
 
 [[package]]
@@ -2763,6 +2765,7 @@ name = "infra-gcp"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "axiom-lib",
  "infra-model",
  "infra-signers",
  "reqwest 0.12.28",

@@ -388,6 +388,28 @@ for `use infrastructure`, `resource x(from:)` and `secret x(from:)`. See
 A second `use infrastructure` with one alias in a backend is `AXB006`, and so
 is any argument other than `payload:` or `item:` on a `from:` resource.
 
+### Networks, ingress, domains and registries
+
+These come from `axiom infra check`, `axiom infra build` and, where the row
+says so, the link step. They are Experimental and verified on emulators only.
+See [Networks and reachability](/infrastructure/network),
+[Ingress, hostnames and certificates](/infrastructure/ingress-and-domains) and
+[Registries and image builds](/infrastructure/registry-and-images).
+
+| Code | Message | Severity | What to do |
+| --- | --- | --- | --- |
+| `AIN280` | Workload `{w}` is `ingress: public` and also routed by ingress `{i}` | error | Route the workload through the ingress only: set its `ingress` to `Ingress.internal`, or remove the route. |
+| `AIN283` | `{constructor}` names the subnets of an external network; network `{n}` is managed (use Aws.Vpc.Network or Gcp.Vpc.Network). Or: `{constructor}` configures a managed network; external network `{n}` is never modified (name its subnets with Aws.Vpc.Subnets or Gcp.Vpc.Subnet). Or: external network `{n}` needs its subnets | error | Use `Aws.Vpc.Network` or `Gcp.Vpc.Network` on a declared network, and `Aws.Vpc.Subnets` or `Gcp.Vpc.Subnet` on an `external network`. |
+| `AIN284` | Hostname `{fqdn}` is not equal to or under zone `{zone}` | error | Fix `fqdn` or `zone`. |
+| `AIN285` | Certificate `{c}` does not cover ingress hostname `{h}` | error | Add the hostname to the certificate's `hostnames`, or a `*.` name one label above it. |
+| `AIN286` | Registry `keep` must be at least 2 in an environment with workloads (rollback needs the previous digest): `{registry}` keeps `{n}` in `{env}` | error | Raise `keep`, or its override in that environment, to 2 or more. |
+| `AIN287` | Workload `{w}` has outbound bindings but network `{n}` has `egress: false` | error | Registered; not raised yet. Set `egress: true`, or remove the outbound binding. |
+| `AIN288` | Database `{d}` in external GCP network `{n}` needs `serviceRange:` (Private Service Access range) in Gcp.Vpc.Subnet | error | Add `serviceRange` to the network's `Gcp.Vpc.Subnet`. |
+| `AIN289` | Edge `{w}` → external `{r}` is required but not managed; the probe checks it after rollout | warning, link step | Make sure the external resource admits the workload. |
+| `AIN290` | Workload `{w}` has outbound bindings but is placed in external subnet `{s}` with no default route | warning | Registered; not raised yet. Give the subnet a route out, or use a managed network. |
+| `AIN291` | `Gcp.Vpc.Network(cloudNat: true)`: with Direct VPC egress, Cloud NAT can delay cold starts by 30 s or more; Google recommends a Serverless VPC Access connector for that case | warning | Leave `cloudNat` off unless you need all traffic to leave through one address. Cloud NAT is not provisioned yet, so `true` is also refused at apply. |
+| `AIN371` | Ingress "`{i}`" has no hostname on a gateway without a default HTTPS URL; add `hostnames:`. Or: Ingress "`{i}`" routes to runtimes `{list}`; use one ingress per runtime | error | Add `hostnames`, or split the ingress by runtime. For a workload's own provider URL, use `workload(ingress: Ingress.public)` instead. |
+
 ### Link step
 
 `axiom infra link`, `axiom run` and `axiom server deployment` print these for a
@@ -606,6 +628,23 @@ stable.
 | `AXINFRA_ADOPT_UNOWNED` | The resource exists in the cloud and is not owned by this project and environment; the message names its owner, if another Axiom project | Remove or rename the existing resource, or give this resource another name. To take it over, use `axiom infra adopt` with `--allow-unowned`; see [Adopt an existing resource](/infrastructure/external-resources#adopt-an-existing-resource). |
 | `AXINFRA_ADOPT_WRITER_CONFLICT` | The change set would write a resource this project only reads: `external`, from an imported project, or a Terraform resource in reference mode | Change the resource in the project that owns it. |
 
+### Networks, domains and image builds
+
+| Code | Message | What to do |
+| --- | --- | --- |
+| `AXINFRA_CHANGE_FOREIGN_RECORD` | A DNS record for `{fqdn}` exists and is not owned by this project and environment (no `_axiom-owner` TXT record, or another environment's); nothing was written | Remove the record at your DNS host, or choose another hostname. See [Ownership and foreign records](/infrastructure/ingress-and-domains#ownership-and-foreign-records). |
+| `AXINFRA_CERTIFICATE_FAILED` | `{certificate}`: certificate validation failed: `{reason}`; its dependents are skipped | Fix the cause, such as a CAA record that forbids the issuer, then run `axiom infra apply` again. |
+| `AXINFRA_DNS_MANUAL` | Google Cloud: no Cloud DNS zone the engine can see holds `{zone}`: publish `{record}` (checked through resolver `{resolver}`), then apply again | Publish the record at your DNS host. `axiom infra dns` lists every record. |
+| `AXINFRA_REGISTRY_REQUIRED` | `{workload}` runs as a container in `{env}`, which needs a registry to build its image into; declare a `registry` (and `workload(registry:)` when there are several). Refused at plan time | Declare a `registry`. |
+| `AXINFRA_BUILD_UNAVAILABLE` | No published axiom-server-host base exists for runtime `{version}` (`{target}`), and a protected environment does not build the runtime from source; use a CLI release that pins a published base | Use a CLI release that pins a published base image. Unprotected environments build from source instead, with a plan warning. |
+| `AXINFRA_BUILD_FAILED` | The image build for `{workload}` failed, with the build service's reason | Read the reason, fix the backend or its context, then apply again. A build that fails on its input is not retried; one the service aborted or timed out is. |
+| `AXINFRA_GCP_BUILD_MACHINE_TYPE` | Image builds use the standard builder; `options.machineType` must not be set | Report it: Axiom never sends a machine type. |
+| `AXINFRA_GCP_REGISTRY_MISSING` | Registry `{registry}` has no Artifact Registry repository yet | Run `axiom infra apply` again; the registry is created before the image. |
+
+A certificate that is still validating is not an error: `apply` reports it as
+waiting and exits with status 0. See
+[Waiting for validation](/infrastructure/ingress-and-domains#waiting-for-validation).
+
 ### State
 
 | Code | Message | What to do |
@@ -636,7 +675,7 @@ stable.
 | --- | --- | --- |
 | `AXINFRA_FORMAT_UNSUPPORTED` | `{file}`: missing `format` key, or an unknown or newer format version | Use a file written by this CLI version, such as `plan --out`. |
 | `AXINFRA_FORMAT_NOT_CANONICAL` | The document is not canonical JSON, or a list is unsorted or has duplicates | Do not edit change sets or state by hand; write them again with the CLI. |
-| `AXINFRA_FORMAT_INVALID` | The document breaks a rule of its format, such as a bad reference or a size limit; also a physical name that breaks the provider's naming rule | Write the file again with the CLI. For a name, shorten the resource or project name. |
+| `AXINFRA_FORMAT_INVALID` | The document breaks a rule of its format, such as a bad reference or a size limit; also a physical name that breaks the provider's naming rule. Also: `{workload}` names a registry that is not a registry of the plan, or names none while the plan declares several | Write the file again with the CLI. For a name, shorten the resource or project name. For a registry, set `workload(registry:)` to one of the plan's registries. |
 | `AXINFRA_FORMAT_CONTRACT_MISMATCH` | The plan's contract digest differs from the contract | Build the project again. |
 | `AXINFRA_CLI` | Any other failure, with its message, such as a file that cannot be read | Read the message. |
 

@@ -109,6 +109,12 @@ pub enum ServerAction {
         /// this CLI release pins for the target
         #[arg(long, conflicts_with = "runtime_source")]
         builder_image: Option<String>,
+        /// Container targets: build on the `axiom-server-host` base image (`auto`: the one the
+        /// runtime image manifest pins; or `<registry>/<repository>@sha256:<digest>`). The
+        /// context then has no Rust build stage and no source. With no published base, `auto`
+        /// falls back to the full compile, which needs --runtime-source and builds much longer
+        #[arg(long, value_name = "REF", conflicts_with_all = ["builder_image", "output_input"])]
+        base: Option<String>,
         /// New container context or release directory
         #[arg(short, long, required_unless_present = "output_input", conflicts_with = "output_input")]
         output: Option<PathBuf>,

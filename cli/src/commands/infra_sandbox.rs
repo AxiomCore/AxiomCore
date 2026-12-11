@@ -528,6 +528,89 @@ pub(super) fn check_classes(resources: &[PlannedResource]) -> std::result::Resul
 
 /// The region of the environment's first AWS provider that sets one, else
 /// the emulator's default.
+/// IF9 SBX9 (lead ruling on PR9-4): each AWS `ingress` of an emulated
+/// environment is stood in for by a loopback reverse proxy run by this
+/// foreground process (`axiom run`), never by Floci's ALB. Routes come from
+/// the plan in declaration order; every routed workload's slot `a` target is
+/// the local `axiom serve` port. The listener port map goes to
+/// `<sandbox>/ingress.json`, and a restart asks for the same ports again.
+pub(super) fn ingress_specs(
+    plan: &Plan,
+    serve_port: u16,
+    previous: Option<&infra_sandbox::ingress_proxy::IngressFile>,
+) -> Vec<infra_sandbox::ingress_proxy::IngressSpec> {
+    use infra_sandbox::ingress_proxy::{HealthCheck, IngressSpec, ListenerPorts, Route};
+    let mut out = Vec::new();
+    for r in plan.resources.iter().filter(|r| r.kind == infra_model::ResourceKind::Ingress) {
+        if plan.provider(&r.provider).map(|x| x.kind) != Some(ProviderKind::Aws) {
+            continue; // GCP ingress is `substituted` by the local serve URL itself.
+        }
+        let mut routes = Vec::new();
+        if let Some(TypedValue::List(items)) = r.properties.iter().find(|p| p.name == "routes").map(|p| &p.value) {
+            for item in items {
+                let TypedValue::Record(fields) = item else { continue };
+                let field = |n: &str| fields.iter().find(|f| f.name == n).map(|f| &f.value);
+                let path = match field("path") {
+                    Some(TypedValue::String(p)) => p.clone(),
+                    _ => continue,
+                };
+                let to = match field("to") {
+                    Some(TypedValue::Ref(rf)) => rf.resource.clone(),
+                    Some(TypedValue::String(s)) => s.clone(),
+                    _ => continue,
+                };
+                routes.push(Route { path, to });
+            }
+        }
+        let targets = routes.iter().map(|rt| (rt.to.clone(), serve_port)).collect();
+        let ports = previous
+            .and_then(|f| f.ingresses.iter().find(|i| i.resource == r.id))
+            .map(|i| {
+                let port_of = |cloud: u16| {
+                    i.listeners.iter().find(|l| l.port == cloud).and_then(|l| l.local.rsplit_once(':')).and_then(|(_, p)| p.parse().ok()).unwrap_or(0)
+                };
+                ListenerPorts { https: port_of(443), http: port_of(80) }
+            })
+            .unwrap_or_default();
+        out.push(IngressSpec { resource: r.id.clone(), routes, targets, health: HealthCheck::default(), ports });
+    }
+    out
+}
+
+/// Start the stand-ins of `env`'s AWS ingresses (none: nothing starts) and
+/// record them in `ingress.json`. The proxies stop when the returned values
+/// are dropped.
+pub(crate) async fn start_ingresses(
+    root: &Path,
+    env: &str,
+    serve_port: u16,
+) -> std::result::Result<Vec<infra_sandbox::ingress_proxy::IngressProxy>, Fail> {
+    use infra_sandbox::ingress_proxy::{read_records, write_records, IngressProxy};
+    let p = Project::load(root)?;
+    let paths = sandbox_paths(p.root(), env);
+    let previous = read_records(&paths).ok().flatten();
+    let specs = ingress_specs(p.plan(), serve_port, previous.as_ref());
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut proxies = Vec::new();
+    for spec in specs {
+        let mut retry = spec.clone();
+        // A port recorded by an earlier run may be taken now: let the OS choose.
+        let proxy = match IngressProxy::start(spec).await {
+            Ok(x) => x,
+            Err(_) => {
+                retry.ports = Default::default();
+                IngressProxy::start(retry).await?
+            }
+        };
+        eprintln!("Ingress {} (local stand-in for the AWS load balancer): {}", proxy.record().resource, proxy.url());
+        proxies.push(proxy);
+    }
+    write_records(&paths, &proxies.iter().map(|x| x.record()).collect::<Vec<_>>())?;
+    Ok(proxies)
+}
+
 pub(super) fn aws_region(plan: &Plan, penv: &PlanEnvironment) -> String {
     let params = infra_engine::resolve::parameter_values(plan, penv);
     for prov in plan.providers.iter().filter(|p| p.kind == ProviderKind::Aws) {
@@ -1165,6 +1248,58 @@ mod tests {
     fn project(dir: &Path, body: &str) {
         std::fs::write(dir.join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n").unwrap();
         std::fs::write(dir.join("main.acore"), format!("project(id: \"t.infra\", version: \"1.0.0\")\nmodule t.infra\n\n{body}")).unwrap();
+    }
+
+    const INGRESS_BODY: &str = "provider cloud(kind: ProviderKind.aws, default: true)\n\
+        hostname api(fqdn: \"api.shop.example\", zone: \"shop.example\")\n\
+        certificate edge(hostnames: [Hostnames.api])\n\
+        ingress edge(\n  routes: [\n    route(path: \"/api/*\", to: Workloads.api),\n    route(path: \"/\", to: Workloads.web),\n  ],\n  hostnames: [Hostnames.api],\n  certificate: Certificates.edge,\n)\n\
+        registry images(keep: 10)\n\
+        workload api(backend: \"backend\", runtime: WorkloadRuntime.container)\n\
+        workload web(backend: \"backend\", runtime: WorkloadRuntime.container)\n\
+        environment sandbox(mode: EnvironmentMode.emulated)\n";
+
+    /// IF9 SBX9/CLI9: the AWS ingress stand-in takes the plan's routes in
+    /// declaration order, targets every routed workload at the local serve
+    /// port, binds loopback only, and records its port map in ingress.json;
+    /// a later start asks for the same ports.
+    #[tokio::test]
+    async fn ingress_stand_ins_follow_the_plan() {
+        use infra_sandbox::ingress_proxy::{read_records, Route};
+        let backend = |dir: &Path| {
+            std::fs::write(dir.join("AxiomDeps.toml"), "type = \"infrastructure\"\ntargets = [\"server\"]\n\n[projects.backend]\npath = \"backend\"\nkind = \"backend\"\n").unwrap();
+            std::fs::create_dir_all(dir.join("backend")).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), INGRESS_BODY);
+        backend(dir.path());
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        let specs = ingress_specs(p.plan(), 4100, None);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].resource, "ingress.edge");
+        assert_eq!(
+            specs[0].routes,
+            [Route { path: "/api/*".into(), to: "workload.api".into() }, Route { path: "/".into(), to: "workload.web".into() }]
+        );
+        assert_eq!(specs[0].targets, BTreeMap::from([("workload.api".to_owned(), 4100), ("workload.web".to_owned(), 4100)]));
+        assert_eq!((specs[0].ports.https, specs[0].ports.http), (0, 0));
+
+        let proxies = start_ingresses(dir.path(), "sandbox", 1).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        assert_eq!(proxies.len(), 1);
+        assert!(proxies[0].url().starts_with("http://127.0.0.1:"), "{}", proxies[0].url());
+        let file = read_records(&sandbox_paths(dir.path(), "sandbox")).unwrap().expect("ingress.json");
+        assert_eq!(file.ingresses.len(), 1);
+        assert!(file.ingresses[0].listeners.iter().all(|l| l.local.starts_with("127.0.0.1:")), "{:?}", file.ingresses[0].listeners);
+        let again = ingress_specs(p.plan(), 4100, Some(&file));
+        assert_eq!(again[0].ports, proxies[0].ports(), "a restart asks for the recorded ports");
+        drop(proxies);
+        // GCP ingresses get no stand-in (substituted by the local serve URL).
+        let gcp = tempfile::tempdir().unwrap();
+        project(gcp.path(), &INGRESS_BODY.replace("ProviderKind.aws", "ProviderKind.gcp"));
+        backend(gcp.path());
+        if let Ok(p) = Project::load(gcp.path()) {
+            assert!(ingress_specs(p.plan(), 4100, None).is_empty());
+        }
     }
 
     #[tokio::test]

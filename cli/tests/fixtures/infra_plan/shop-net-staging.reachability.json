@@ -1,0 +1,103 @@
+[
+  {
+    "change": "add",
+    "from": {
+      "kind": "ingress",
+      "id": "ingress.web"
+    },
+    "to": {
+      "kind": "workload",
+      "id": "workload.api"
+    },
+    "protocol": "tcp",
+    "ports": [
+      {
+        "from": 8080,
+        "to": 8080
+      }
+    ],
+    "layers": [
+      {
+        "layer": "network",
+        "native": "rule workload.api <- ingress.web"
+      }
+    ]
+  },
+  {
+    "change": "add",
+    "from": {
+      "kind": "internet",
+      "id": "internet"
+    },
+    "to": {
+      "kind": "ingress",
+      "id": "ingress.web"
+    },
+    "protocol": "tcp",
+    "ports": [
+      {
+        "from": 80,
+        "to": 80
+      },
+      {
+        "from": 443,
+        "to": 443
+      }
+    ],
+    "layers": [
+      {
+        "layer": "network",
+        "native": "rule ingress.web <- 0.0.0.0/0, ::/0"
+      }
+    ],
+    "risk": "exposure"
+  },
+  {
+    "change": "add",
+    "from": {
+      "kind": "workload",
+      "id": "workload.api"
+    },
+    "to": {
+      "kind": "sqlDatabase",
+      "id": "sqlDatabase.main"
+    },
+    "protocol": "tcp",
+    "ports": [
+      {
+        "from": 5432,
+        "to": 5432
+      }
+    ],
+    "layers": [
+      {
+        "layer": "network",
+        "native": "rule sqlDatabase.main <- workload.api"
+      }
+    ]
+  },
+  {
+    "change": "add",
+    "from": {
+      "kind": "workload",
+      "id": "workload.reports"
+    },
+    "to": {
+      "kind": "sqlDatabase",
+      "id": "sqlDatabase.main"
+    },
+    "protocol": "tcp",
+    "ports": [
+      {
+        "from": 5432,
+        "to": 5432
+      }
+    ],
+    "layers": [
+      {
+        "layer": "network",
+        "native": "rule sqlDatabase.main <- workload.reports"
+      }
+    ]
+  }
+]

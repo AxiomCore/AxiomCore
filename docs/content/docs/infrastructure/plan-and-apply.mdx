@@ -93,7 +93,7 @@ codes are listed under
 | 0 | Success. For `drift`, no drift. |
 | 1 | Any failure: the project, the sandbox, a provider call or a file. |
 | 2 | `drift` found drift. |
-| 3 | An earlier apply was interrupted; some resources are still in an intermediate state. Run `axiom infra apply` to finish it. |
+| 3 | An earlier apply was interrupted, or a resource still awaits validation; some resources are not settled. Run `axiom infra apply` to finish or re-check them. |
 | 4 | The change set needs approval, or a protected resource would be deleted or replaced. Nothing was applied. |
 
 ## axiom infra plan
@@ -205,6 +205,8 @@ Create, update and delete resources so the environment matches the project.
 | `--allow-exposure` | Allow changes that widen public exposure. |
 | `--allow-authority-increase` | Allow a workload's authority to widen. |
 | `--strict-flags` | Require each flagged risk's `--allow-*` switch even though emulated environments approve it automatically. |
+| `--wait` | Wait for resources awaiting an outside validation (see below), then apply what depends on them. |
+| `--wait-minutes <MINUTES>` | How long `--wait` waits. Default: 1440 (one day). |
 
 ```bash title="Terminal: infra/"
 axiom infra apply --env sandbox
@@ -288,6 +290,25 @@ no switch overrides it. `apply` exits with status 4 and
 If the command is stopped part way, the next `apply` finishes the work and
 leaves exactly one of each resource. Until then, `drift` exits with status 3
 and `status` reports that an apply was interrupted.
+
+### Resources awaiting validation
+
+Some resources exist but cannot be used until something outside Axiom
+confirms them. For example, a Vercel domain stays unverified until its DNS
+record is in place. `apply` records such a resource as
+`awaitingValidation`, not as done, and does not call the resources that
+depend on it: they are reported as `waiting` and keep `blockedBy` in state.
+The apply still succeeds, and its output names what awaits validation.
+
+- `status` lists the resources awaiting validation, and the resources
+  blocked by them.
+- `drift` reports them and exits with status 3.
+- The next `plan` and `apply` check each one again. Once it is validated,
+  the resources waiting on it are applied.
+- `apply --wait` keeps checking (every 30 seconds) until each one is
+  validated, then applies the resources waiting on them in the same run.
+  After `--wait-minutes`, a resource that is still waiting stays
+  `awaitingValidation` and the apply still succeeds.
 
 An `apply` holds the sandbox lock, so `axiom infra sandbox up`, `reset`,
 `down` and `destroy` wait for it to finish, and it waits for them.

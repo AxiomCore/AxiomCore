@@ -22,7 +22,7 @@
 use super::infra_link::{self, InfraProject};
 use super::infra_local;
 use anyhow::Result;
-use infra_engine::apply::Outcome;
+use infra_engine::apply::{Outcome, ValidationWait};
 use infra_engine::target::{ownership, row_attributes, row_identity};
 use infra_engine::{
     apply, decide, drift, plan, ApplyRequest, ApprovalDecision, ApprovalInput, EnvContext, LocalStateStore, PlanRequest, Planned,
@@ -243,10 +243,33 @@ impl AllowFlags {
     }
 }
 
+/// `apply --wait`: wait for resources awaiting an outside validation.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct WaitFlags {
+    /// Wait for resources that await an outside validation (a domain's DNS
+    /// record) and then apply what depends on them, instead of leaving them
+    /// for the next apply.
+    #[arg(long)]
+    pub wait: bool,
+    /// How long --wait waits, in minutes (default 1440, one day). Resources
+    /// still waiting then stay "awaiting validation"; the apply succeeds.
+    #[arg(long, value_name = "MINUTES", requires = "wait")]
+    pub wait_minutes: Option<u64>,
+}
+
+impl WaitFlags {
+    fn policy(&self) -> Option<ValidationWait> {
+        self.wait.then(|| ValidationWait {
+            ceiling_ms: self.wait_minutes.map_or(ValidationWait::DEFAULT_CEILING_MS, |m| m.saturating_mul(60_000)),
+            interval_ms: ValidationWait::DEFAULT_INTERVAL_MS,
+        })
+    }
+}
+
 /// One engine command.
 pub enum EngineCommand<'a> {
     Plan { env: Option<&'a str>, out: Option<&'a Path>, refresh: bool },
-    Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags },
+    Apply { env: Option<&'a str>, plan: Option<&'a Path>, allow: AllowFlags, wait: WaitFlags },
     Drift { env: Option<&'a str> },
     Destroy { env: Option<&'a str>, allow: AllowFlags },
     Outputs { env: Option<&'a str> },
@@ -280,9 +303,9 @@ async fn dispatch(start: &Path, command: EngineCommand<'_>) -> Res {
             let env = project.environment(env)?;
             cmd_plan(&project, &env, out, refresh).await
         }
-        EngineCommand::Apply { env, plan, allow } => {
+        EngineCommand::Apply { env, plan, allow, wait } => {
             let env = project.environment(env)?;
-            cmd_apply(&project, &env, plan, &allow, false).await
+            cmd_apply_wait(&project, &env, plan, &allow, false, wait.policy()).await
         }
         EngineCommand::Destroy { env, allow } => {
             let env = project.environment(env)?;
@@ -671,6 +694,18 @@ async fn cmd_plan(p: &Project, env: &str, out: Option<&Path>, refresh: bool) -> 
 }
 
 pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>, flags: &AllowFlags, destroy: bool) -> Res {
+    cmd_apply_wait(p, env, change_file, flags, destroy, None).await
+}
+
+/// [`cmd_apply`] with `--wait` (rows awaiting validation are polled).
+pub(super) async fn cmd_apply_wait(
+    p: &Project,
+    env: &str,
+    change_file: Option<&Path>,
+    flags: &AllowFlags,
+    destroy: bool,
+    wait: Option<ValidationWait>,
+) -> Res {
     let (target, run) = target(p, env).await?;
     // Part 70 §3.3: an apply holds the sandbox lock, so `up`, `reset`,
     // `down` and `destroy` wait for it (and it waits for them).
@@ -744,6 +779,7 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     // The derived inputs the change set was planned with (schedules); a
     // destroy derives nothing.
     req.derived = if destroy { None } else { p.link_inputs(env).await?.derived };
+    req.wait = wait;
     let summary = match apply(&req, &target).await {
         Ok(s) => s,
         Err(e) => {
@@ -767,6 +803,8 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
                 Outcome::Failed { error } => ("failed", json!({"code": error.code, "message": error.message})),
                 Outcome::Skipped { blocked_by } => ("skipped", json!({"blockedBy": blocked_by})),
                 Outcome::NeedsReplan { reason } => ("needsReplan", json!({"reason": reason})),
+                Outcome::AwaitingValidation => ("awaitingValidation", Value::Null),
+                Outcome::Waiting { blocked_by } => ("waiting", json!({"blockedBy": blocked_by})),
             };
             json!({"resource": r.resource, "action": r.action.as_str(), "outcome": outcome, "detail": detail})
         })
@@ -779,14 +817,26 @@ pub(super) async fn cmd_apply(p: &Project, env: &str, change_file: Option<&Path>
     base["serial"] = json!(summary.serial.0.to_string());
     base["retained"] = json!(retained);
     base["scheduled"] = json!(scheduled);
+    let awaiting = summary.awaiting_validation();
+    let waiting = summary.waiting();
+    base["awaitingValidation"] = json!(awaiting);
+    base["waiting"] = json!(waiting);
     let mut human = change_human(&change, &sha);
     for r in &summary.results {
         let outcome = match &r.outcome {
             Outcome::Failed { error } => format!("failed ({}: {})", error.code, error.message),
             Outcome::Skipped { blocked_by } => format!("skipped (blocked by {})", blocked_by.join(", ")),
+            Outcome::AwaitingValidation => "applied, awaiting validation".to_owned(),
+            Outcome::Waiting { blocked_by } => format!("waiting (for {} to be validated)", blocked_by.join(", ")),
             other => format!("{other:?}").to_lowercase(),
         };
         human.push_str(&format!("  → {} {outcome}\n", r.resource));
+    }
+    if !awaiting.is_empty() {
+        human.push_str(&format!(
+            "Awaiting validation: {}. Add the DNS records the provider asks for; the next `axiom infra apply` checks again (or pass --wait).\n",
+            awaiting.join(", ")
+        ));
     }
     if !retained.is_empty() {
         human.push_str(&format!("Retained (left in the cloud, rows removed): {}\n", retained.join(", ")));
@@ -1166,6 +1216,7 @@ fn finding_text(f: &DriftFinding) -> String {
         DriftFinding::Unowned => "no longer owned by this project".into(),
         DriftFinding::Interrupted { status } => format!("interrupted ({status:?})"),
         DriftFinding::Failed => "the last apply failed".into(),
+        DriftFinding::AwaitingValidation => "awaiting validation (the next apply checks again)".into(),
         DriftFinding::ReadOnlyChanged { changed } => format!("Terraform-owned, differs ({})", changed.join(", ")),
         DriftFinding::ReadOnlyMissing => "Terraform-owned, not found".into(),
     }
@@ -1234,6 +1285,20 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
                 *counts.entry(r.status.as_str()).or_default() += 1;
             }
         }
+        // Rows waiting for an outside validation (a domain's DNS record),
+        // and rows not applied yet because they depend on one.
+        let awaiting: Vec<&str> = state
+            .iter()
+            .flat_map(|s| s.resources.iter())
+            .filter(|r| r.status == ResourceStatus::AwaitingValidation)
+            .map(|r| r.id.as_str())
+            .collect();
+        let blocked: Vec<Value> = state
+            .iter()
+            .flat_map(|s| s.resources.iter())
+            .filter(|r| !r.blocked_by.is_empty())
+            .map(|r| json!({"resource": r.id, "blockedBy": r.blocked_by}))
+            .collect();
         let interrupted = state.as_ref().is_some_and(|s| s.resources.iter().any(|r| r.status.is_intermediate()));
         let applied = state.as_ref().and_then(|s| s.last_plan_sha256);
         let current = applied == Some(plan_sha);
@@ -1256,6 +1321,8 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
                                                     "lastChangeSha256": s.last_change_sha256.map(|d| d.to_hex())})),
             "planApplied": current,
             "interrupted": interrupted,
+            "awaitingValidation": awaiting,
+            "blocked": blocked,
             "sandbox": sandbox,
             "outputs": outputs.is_file().then_some(outputs),
         }));
@@ -1278,7 +1345,9 @@ async fn cmd_status(p: &Project, named: Option<&str>) -> Res {
             "; the plan changed since the last apply"
         };
         let sandbox_text = if sandbox.iter().any(|s| s["running"] == json!(true)) { "sandbox running" } else { "sandbox not running" };
-        human.push_str(&format!("  {name:<12} emulated  {state_text}{plan_text}; {sandbox_text}\n"));
+        let awaiting_text =
+            if awaiting.is_empty() { String::new() } else { format!("; awaiting validation: {} (the next apply checks again)", awaiting.join(", ")) };
+        human.push_str(&format!("  {name:<12} emulated  {state_text}{plan_text}{awaiting_text}; {sandbox_text}\n"));
     }
     Ok(Done::ok(json!({"namespace": plan_doc.namespace, "planSha256": plan_sha.to_hex(), "environments": rows}), human))
 }
@@ -1447,7 +1516,7 @@ mod tests {
         project(dir.path(), SOURCE);
         for command in [
             EngineCommand::Plan { env: Some("production"), out: None, refresh: false },
-            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default() },
+            EngineCommand::Apply { env: Some("production"), plan: None, allow: AllowFlags::default(), wait: WaitFlags::default() },
             EngineCommand::Drift { env: Some("production") },
             EngineCommand::Destroy { env: Some("production"), allow: AllowFlags::default() },
             EngineCommand::Outputs { env: Some("production") },
@@ -1479,6 +1548,58 @@ mod tests {
         assert_eq!(envs[0]["state"], Value::Null);
         assert_eq!(envs[1]["mode"], "live");
         assert!(!dir.path().join(".axiom/infrastructure/state").exists(), "status creates no state folder");
+    }
+
+    /// A state row for the status test.
+    fn status_row(cx: &EnvContext<'_>, id: &str, kind: infra_model::ResourceKind, provider: (&str, ProviderKind), status: ResourceStatus) -> infra_model::state::StateRow {
+        infra_model::state::StateRow {
+            id: id.into(),
+            instance_id: "a1b2c3d4".into(),
+            kind,
+            provider: provider.0.into(),
+            provider_kind: provider.1,
+            mode: infra_model::Mode::Emulated,
+            status,
+            physical_name: id.replace('.', "-"),
+            properties: vec![],
+            attributes: vec![],
+            sealed: None,
+            blocked_by: vec![],
+            removal: infra_model::RemovalPolicy::Destroy,
+            serial: infra_model::codec::Dec(1),
+            ownership_tag: infra_model::identity::owner_hash(&cx.plan.namespace, &cx.env_key, id),
+            native_ids: BTreeMap::new(),
+            replacement: None,
+            service_grants: vec![],
+            members: vec![],
+        }
+    }
+
+    /// `status` names rows awaiting validation and the rows waiting on them
+    /// (IF17 C17-9), from local state only.
+    #[tokio::test]
+    async fn status_names_rows_awaiting_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        project(dir.path(), SOURCE);
+        let p = Project::load(dir.path()).unwrap_or_else(|f| panic!("{}", f.message));
+        let cx = EnvContext::new(p.plan(), "dev", None).unwrap();
+        let mut state = cx.fresh_state(infra_model::codec::Uuid::parse("0b6f3c2e-1a2b-4c3d-8e4f-5a6b7c8d9e0f").unwrap(), None).unwrap();
+        let mut blocked = status_row(&cx, "bucket.files", infra_model::ResourceKind::Bucket, ("provider.cloud", ProviderKind::Aws), ResourceStatus::Ready);
+        blocked.blocked_by = vec!["native.domain".into()];
+        let domain =
+            status_row(&cx, "native.domain", infra_model::ResourceKind::Native, ("provider.web", ProviderKind::Vercel), ResourceStatus::AwaitingValidation);
+        state.resources = vec![blocked, domain];
+        let store = p.store().unwrap_or_else(|f| panic!("{}", f.message));
+        store.lock(&cx.env_key, "test").unwrap().commit(&mut state).unwrap();
+
+        let done = dispatch(dir.path(), EngineCommand::Status { env: Some("dev") }).await.unwrap_or_else(|f| panic!("{}", f.message));
+        let env = &done.json["environments"][0];
+        assert_eq!(env["awaitingValidation"], json!(["native.domain"]), "{}", done.json);
+        assert_eq!(env["blocked"], json!([{"resource": "bucket.files", "blockedBy": ["native.domain"]}]));
+        assert_eq!(env["state"]["byStatus"]["awaitingValidation"], 1);
+        assert_eq!(env["interrupted"], false, "awaiting validation is not an interrupted apply");
+        assert!(done.human.contains("1 awaitingValidation"), "{}", done.human);
+        assert!(done.human.contains("; awaiting validation: native.domain (the next apply checks again)"), "{}", done.human);
     }
 
     const AWS_DB: &str = "project(id: \"fixture.db\", version: \"0.1.0\")\nprovider cloud(kind: ProviderKind.aws, default: true)\n\
@@ -1542,7 +1663,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             db_project(&root, source);
-            let done = dispatch(&root, EngineCommand::Apply { env: Some(env), plan: None, allow: AllowFlags::default() }).await.unwrap_or_else(fail);
+            let done = dispatch(&root, EngineCommand::Apply { env: Some(env), plan: None, allow: AllowFlags::default(), wait: WaitFlags::default() }).await.unwrap_or_else(fail);
             assert_eq!(done.json["complete"], true, "{}", done.json);
             assert_eq!(done.json["probes"][0]["probe"], "passed", "{}", done.json);
             assert_eq!(servers_under(&root).len(), 1, "one postmaster: {:?}", servers_under(&root));

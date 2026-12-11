@@ -154,6 +154,8 @@ pub enum InfraAction {
         plan: Option<PathBuf>,
         #[command(flatten)]
         allow: super::infra_engine::AllowFlags,
+        #[command(flatten)]
+        wait: super::infra_engine::WaitFlags,
     },
     /// Compare the cloud with state (Experimental).
     ///
@@ -332,7 +334,9 @@ fn engine_command(action: &InfraAction) -> super::infra_engine::EngineCommand<'_
     use super::infra_engine::EngineCommand;
     match action {
         InfraAction::Plan { env, out, refresh } => EngineCommand::Plan { env: env.as_deref(), out: out.as_deref(), refresh: *refresh },
-        InfraAction::Apply { env, plan, allow } => EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow },
+        InfraAction::Apply { env, plan, allow, wait } => {
+            EngineCommand::Apply { env: env.as_deref(), plan: plan.as_deref(), allow: *allow, wait: *wait }
+        }
         InfraAction::Drift { env } => EngineCommand::Drift { env: env.as_deref() },
         InfraAction::Destroy { env, allow } => EngineCommand::Destroy { env: env.as_deref(), allow: *allow },
         InfraAction::Outputs { env } => EngineCommand::Outputs { env: env.as_deref() },

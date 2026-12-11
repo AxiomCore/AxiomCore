@@ -67,13 +67,26 @@ pub enum SandboxAction {
     /// in-place updates apply at once; a change that deletes or replaces
     /// data is held until confirmed at a terminal prompt (never without a
     /// terminal). Ctrl-C stops watching; the sandbox keeps running.
+    ///
+    /// With --cloud: upload the plan and seed files and start a hosted
+    /// sandbox in Axiom Cloud (Experimental). It is reseeded from them on
+    /// every start; credentials stay in memory (`sandbox env --cloud`).
     Up {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
         /// Keep watching the sources and apply changes to the sandbox.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "cloud")]
         watch: bool,
+        /// Act on the environment's hosted sandbox in Axiom Cloud instead of the local one.
+        #[arg(long)]
+        cloud: bool,
+        /// A preview instance of the environment (with --cloud).
+        #[arg(long, value_name = "NAME", requires = "cloud")]
+        instance: Option<String>,
+        /// With --cloud: return once the request is accepted, without waiting until ready.
+        #[arg(long, requires = "cloud")]
+        no_wait: bool,
     },
     /// Show whether the sandbox is running, where, and its last fidelity report.
     ///
@@ -82,15 +95,30 @@ pub enum SandboxAction {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Act on the environment's hosted sandbox in Axiom Cloud instead of the local one.
+        #[arg(long)]
+        cloud: bool,
+        /// A preview instance of the environment (with --cloud).
+        #[arg(long, value_name = "NAME", requires = "cloud")]
+        instance: Option<String>,
     },
     /// Print `export` lines for a local process to reach the sandbox.
     ///
     /// The values include the sandbox deployer key (minted for this sandbox
     /// only; it is not a cloud credential).
+    ///
+    /// With --cloud: the hosted sandbox's endpoint and short-lived gateway
+    /// credentials, fetched for this command and never stored.
     Env {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Act on the environment's hosted sandbox in Axiom Cloud instead of the local one.
+        #[arg(long)]
+        cloud: bool,
+        /// A preview instance of the environment (with --cloud).
+        #[arg(long, value_name = "NAME", requires = "cloud")]
+        instance: Option<String>,
     },
     /// Print the end of the emulator's logs.
     Logs {
@@ -108,19 +136,42 @@ pub enum SandboxAction {
     ///
     /// The emulator keeps running on the same port. The environment's old
     /// state document is moved aside.
+    ///
+    /// With --cloud: replace the hosted sandbox with a new instance (new
+    /// keys, the declared seed loaded again).
     Reset {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
         /// Do not apply the project after the reset.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "cloud")]
         no_apply: bool,
+        /// Act on the environment's hosted sandbox in Axiom Cloud instead of the local one.
+        #[arg(long)]
+        cloud: bool,
+        /// A preview instance of the environment (with --cloud).
+        #[arg(long, value_name = "NAME", requires = "cloud")]
+        instance: Option<String>,
+        /// With --cloud: confirm without a terminal prompt.
+        #[arg(long, requires = "cloud")]
+        yes: bool,
     },
     /// Stop the sandbox and keep its data.
+    ///
+    /// With --cloud: delete the hosted sandbox (its data was never kept).
     Down {
         /// Environment (default: the single emulated environment).
         #[arg(long = "env", value_name = "NAME")]
         env: Option<String>,
+        /// Act on the environment's hosted sandbox in Axiom Cloud instead of the local one.
+        #[arg(long)]
+        cloud: bool,
+        /// A preview instance of the environment (with --cloud).
+        #[arg(long, value_name = "NAME", requires = "cloud")]
+        instance: Option<String>,
+        /// With --cloud: confirm without a terminal prompt.
+        #[arg(long, requires = "cloud")]
+        yes: bool,
     },
     /// Stop the sandbox and delete its folder, data and keys.
     ///
@@ -175,14 +226,20 @@ pub enum SandboxAction {
         #[arg(long, value_name = "ID")]
         id: Option<String>,
         /// Show a secret's value (a terminal only, or with --out).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "cloud")]
         reveal: bool,
         /// Write the object, or with --reveal the secret value, to this new file (mode 0600).
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", conflicts_with = "cloud")]
         out: Option<PathBuf>,
         /// Keep printing new deliveries until interrupted (notifications).
         #[arg(long)]
         follow: bool,
+        /// Act on the environment's hosted sandbox in Axiom Cloud instead of the local one.
+        #[arg(long)]
+        cloud: bool,
+        /// A preview instance of the environment (with --cloud).
+        #[arg(long, value_name = "NAME", requires = "cloud")]
+        instance: Option<String>,
     },
     /// Delete every message in a sandbox queue.
     ///
@@ -348,7 +405,10 @@ pub(super) fn record(project: &Path, env: &str, kind: EventKind, summary: impl I
 /// Run one sandbox command for the project that owns `start`.
 pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<()> {
     let name = action.name();
-    if let SandboxAction::Up { env, watch: true } = action {
+    if let Some(result) = cloud(start, action).await {
+        return eng::emit(name, as_json, result);
+    }
+    if let SandboxAction::Up { env, watch: true, .. } = action {
         if as_json {
             return eng::emit(name, true, Err(Fail::new("AXINFRA_CLI", "--watch prints as it goes; it does not take --json")));
         }
@@ -407,6 +467,34 @@ pub async fn run(start: &Path, action: &SandboxAction, as_json: bool) -> Result<
     eng::emit(name, as_json, result)
 }
 
+/// The `--cloud` forms (IF15, `infra_sandbox_cloud.rs`); `None` for the local ones.
+async fn cloud(start: &Path, action: &SandboxAction) -> Option<Res> {
+    use super::infra_sandbox_cloud as hosted;
+    let args = |instance: &Option<String>, yes: bool| hosted::CloudArgs { instance: instance.clone(), yes };
+    Some(match action {
+        SandboxAction::Up { env, cloud: true, instance, no_wait, .. } => hosted::up(start, env.as_deref(), &args(instance, false), !*no_wait).await,
+        SandboxAction::Status { env, cloud: true, instance } => hosted::status(start, env.as_deref(), &args(instance, false)).await,
+        SandboxAction::Env { env, cloud: true, instance } => hosted::env_vars(start, env.as_deref(), &args(instance, false)).await,
+        SandboxAction::Reset { env, cloud: true, instance, yes, .. } => hosted::reset(start, env.as_deref(), &args(instance, *yes)).await,
+        SandboxAction::Down { env, cloud: true, instance, yes } => hosted::down(start, env.as_deref(), &args(instance, *yes)).await,
+        SandboxAction::Show { resource, object, env, limit, prefix, next, key, sort, to, id, cloud: true, instance, .. } => {
+            let req = super::infra_show::ShowRequest {
+                resource: resource.clone(),
+                object: object.clone(),
+                prefix: prefix.clone(),
+                limit: *limit,
+                next: next.clone(),
+                key: key.clone(),
+                sort: sort.clone(),
+                to: to.clone(),
+                id: id.clone(),
+            };
+            hosted::show(start, env.as_deref(), &args(instance, false), &req).await
+        }
+        _ => return None,
+    })
+}
+
 async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
     match action {
         SandboxAction::Up { env, .. } => {
@@ -414,12 +502,12 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
             let env = p.environment(env.as_deref())?;
             up(&p, &env).await
         }
-        SandboxAction::Status { env } => {
+        SandboxAction::Status { env, .. } => {
             let (place, _) = Place::find(start, env.as_deref())?;
             refuse_stale(&place.root, &place.env)?;
             status(&place).await
         }
-        SandboxAction::Env { env } => {
+        SandboxAction::Env { env, .. } => {
             let (place, _) = Place::find(start, env.as_deref())?;
             refuse_stale(&place.root, &place.env)?;
             env_vars(&place).await
@@ -429,13 +517,13 @@ async fn dispatch(start: &Path, action: &SandboxAction) -> Res {
             refuse_stale(&place.root, &place.env)?;
             logs(&place, *lines)
         }
-        SandboxAction::Reset { env, no_apply } => {
+        SandboxAction::Reset { env, no_apply, .. } => {
             let p = Project::load(start)?;
             let env = p.environment(env.as_deref())?;
             refuse_stale(p.root(), &env)?;
             reset(&p, &env, !*no_apply).await
         }
-        SandboxAction::Down { env } => {
+        SandboxAction::Down { env, .. } => {
             let (place, _) = Place::find(start, env.as_deref())?;
             refuse_stale(&place.root, &place.env)?;
             down(&place).await
@@ -1332,7 +1420,7 @@ mod tests {
             "provider cloud(kind: ProviderKind.aws, default: true)\ncache sessions(memory: 2Gi)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n",
         );
         // No engine root is consulted: the class check fails first.
-        let fail = dispatch(dir.path(), &SandboxAction::Up { env: None, watch: false }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: None, watch: false, cloud: false, instance: None, no_wait: false }).await.err().expect("refused");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_CLASS", "{}", fail.message);
         assert!(fail.message.contains("cache"), "{}", fail.message);
         assert!(fail.message.contains("cannot run in a sandbox") && fail.message.contains("(sandbox class: unsupported)"), "{}", fail.message);
@@ -1349,7 +1437,7 @@ mod tests {
         let old = dir.path().join(".axiom/infrastructure/sandbox/sandbox");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("engine.json"), "{}").unwrap();
-        for action in [SandboxAction::Status { env: None }, SandboxAction::Up { env: None, watch: false }, SandboxAction::Down { env: None }] {
+        for action in [SandboxAction::Status { env: None, cloud: false, instance: None }, SandboxAction::Up { env: None, watch: false, cloud: false, instance: None, no_wait: false }, SandboxAction::Down { env: None, cloud: false, instance: None, yes: false }] {
             let fail = dispatch(dir.path(), &action).await.err().expect("refused");
             assert_eq!(fail.code, "AXINFRA_SANDBOX_CONFIG_DRIFT", "{}", fail.message);
             assert!(fail.message.contains("axiom infra sandbox destroy --env sandbox"), "{}", fail.message);
@@ -1366,7 +1454,7 @@ mod tests {
             dir.path(),
             "provider cloud(kind: ProviderKind.aws, default: true)\nparameter account(type: String)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\nenvironment prod(mode: EnvironmentMode.live) {\n  parameter account(value: \"123456789012\")\n  provider cloud(region: \"eu-west-2\", account: Parameters.account)\n}\n",
         );
-        let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()), watch: false }).await.err().expect("refused");
+        let fail = dispatch(dir.path(), &SandboxAction::Up { env: Some("prod".into()), watch: false, cloud: false, instance: None, no_wait: false }).await.err().expect("refused");
         assert_eq!(fail.code, "AIN231", "{}", fail.message);
     }
 
@@ -1374,11 +1462,11 @@ mod tests {
     async fn status_and_down_without_a_sandbox() {
         let dir = tempfile::tempdir().unwrap();
         project(dir.path(), "provider cloud(kind: ProviderKind.aws, default: true)\nbucket b(access: BucketAccess.private)\nenvironment sandbox(mode: EnvironmentMode.emulated)\n");
-        let done = dispatch(dir.path(), &SandboxAction::Status { env: None }).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        let done = dispatch(dir.path(), &SandboxAction::Status { env: None, cloud: false, instance: None }).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
         assert!(done.human.contains("not created"), "{}", done.human);
-        let done = dispatch(dir.path(), &SandboxAction::Down { env: None }).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
+        let done = dispatch(dir.path(), &SandboxAction::Down { env: None, cloud: false, instance: None, yes: false }).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
         assert!(done.human.contains("was not running"), "{}", done.human);
-        let fail = dispatch(dir.path(), &SandboxAction::Env { env: None }).await.err().expect("not running");
+        let fail = dispatch(dir.path(), &SandboxAction::Env { env: None, cloud: false, instance: None }).await.err().expect("not running");
         assert_eq!(fail.code, "AXINFRA_SANDBOX_NOT_READY");
     }
 }

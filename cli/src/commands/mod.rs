@@ -44,6 +44,7 @@ pub mod infra_approve;
 pub mod infra_adopt;
 pub mod infra_state;
 pub mod infra_sandbox;
+pub mod infra_sandbox_cloud;
 pub mod infra_seed;
 pub mod engine_manifest;
 pub mod infra_metric_pump;

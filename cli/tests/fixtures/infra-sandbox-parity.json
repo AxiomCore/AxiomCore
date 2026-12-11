@@ -1,0 +1,228 @@
+{
+  "about": "Hosted infrastructure sandbox parity (IF15 C15-13). `answers` are the scripted control-plane answers both fakes serve (state machine in each test). `requests` and `cli` are recorded by AxiomCore cli/tests/infra_sandbox_parity_cli.rs (parity_session_matches_infra_sandbox_fixture; regenerate with AXIOM_UPDATE_FIXTURES=1) for the session status, reset, status, down. The dashboard test (axiom-frontend apps/dashboard/tests/project-infra-sandbox.test.cjs) runs the same session through the page. Keep the two copies identical.",
+  "answers": {
+    "deleting": {
+      "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+      "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+      "environment": "staging",
+      "expiresAt": "2026-12-10T10:00:00Z",
+      "health": {
+        "checkedAt": "2026-12-09T10:20:00Z",
+        "status": "healthy"
+      },
+      "id": "0b6c1d4e-1111-4222-8333-944455556666",
+      "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+      "readyAt": "2026-12-09T10:00:05Z",
+      "requestedAt": "2026-12-09T10:00:00Z",
+      "revision": 3,
+      "status": "deleting"
+    },
+    "events": {
+      "id": "0b6c1d4e-1111-4222-8333-944455556666",
+      "items": [
+        {
+          "createdAt": "2026-12-09T10:10:05Z",
+          "id": "e3",
+          "kind": "reset",
+          "message": "Revision 2 is ready",
+          "status": "ready"
+        },
+        {
+          "createdAt": "2026-12-09T10:00:05Z",
+          "id": "e2",
+          "kind": "provision",
+          "message": "Hosted sandbox is ready",
+          "status": "ready"
+        },
+        {
+          "createdAt": "2026-12-09T10:00:00Z",
+          "id": "e1",
+          "kind": "request",
+          "message": "Hosted sandbox requested",
+          "status": "requested"
+        }
+      ]
+    },
+    "notFound": {
+      "category": "notFound",
+      "code": "AXINFRA_SANDBOX_NOT_FOUND",
+      "message": "No hosted sandbox for this environment; run `axiom infra sandbox up --cloud`",
+      "requestId": "req-1",
+      "retryable": false
+    },
+    "ready": {
+      "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+      "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+      "environment": "staging",
+      "expiresAt": "2026-12-10T10:00:00Z",
+      "health": {
+        "checkedAt": "2026-12-09T10:05:00Z",
+        "status": "healthy"
+      },
+      "id": "0b6c1d4e-1111-4222-8333-944455556666",
+      "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+      "readyAt": "2026-12-09T10:00:05Z",
+      "requestedAt": "2026-12-09T10:00:00Z",
+      "revision": 2,
+      "status": "ready"
+    },
+    "readyAfterReset": {
+      "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+      "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+      "environment": "staging",
+      "expiresAt": "2026-12-10T10:00:00Z",
+      "health": {
+        "checkedAt": "2026-12-09T10:20:00Z",
+        "status": "healthy"
+      },
+      "id": "0b6c1d4e-1111-4222-8333-944455556666",
+      "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+      "readyAt": "2026-12-09T10:00:05Z",
+      "requestedAt": "2026-12-09T10:00:00Z",
+      "revision": 3,
+      "status": "ready"
+    },
+    "resetting": {
+      "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+      "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+      "environment": "staging",
+      "expiresAt": "2026-12-10T10:00:00Z",
+      "health": {
+        "status": "unknown"
+      },
+      "id": "0b6c1d4e-1111-4222-8333-944455556666",
+      "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+      "readyAt": "2026-12-09T10:00:05Z",
+      "requestedAt": "2026-12-09T10:00:00Z",
+      "revision": 3,
+      "status": "resetting"
+    }
+  },
+  "cli": {
+    "down": {
+      "cloud": true,
+      "command": "sandbox down",
+      "environment": "staging",
+      "exitCode": 0,
+      "ok": true,
+      "sandbox": {
+        "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+        "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+        "environment": "staging",
+        "expiresAt": "2026-12-10T10:00:00Z",
+        "health": {
+          "checkedAt": "2026-12-09T10:20:00Z",
+          "status": "healthy"
+        },
+        "id": "0b6c1d4e-1111-4222-8333-944455556666",
+        "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+        "readyAt": "2026-12-09T10:00:05Z",
+        "requestedAt": "2026-12-09T10:00:00Z",
+        "revision": 3,
+        "status": "deleting"
+      }
+    },
+    "reset": {
+      "cloud": true,
+      "command": "sandbox reset",
+      "environment": "staging",
+      "exitCode": 0,
+      "ok": true,
+      "sandbox": {
+        "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+        "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+        "environment": "staging",
+        "expiresAt": "2026-12-10T10:00:00Z",
+        "health": {
+          "status": "unknown"
+        },
+        "id": "0b6c1d4e-1111-4222-8333-944455556666",
+        "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+        "readyAt": "2026-12-09T10:00:05Z",
+        "requestedAt": "2026-12-09T10:00:00Z",
+        "revision": 3,
+        "status": "resetting"
+      }
+    },
+    "status": {
+      "cloud": true,
+      "command": "sandbox status",
+      "environment": "staging",
+      "exitCode": 0,
+      "ok": true,
+      "sandbox": {
+        "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+        "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+        "environment": "staging",
+        "expiresAt": "2026-12-10T10:00:00Z",
+        "health": {
+          "checkedAt": "2026-12-09T10:05:00Z",
+          "status": "healthy"
+        },
+        "id": "0b6c1d4e-1111-4222-8333-944455556666",
+        "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+        "readyAt": "2026-12-09T10:00:05Z",
+        "requestedAt": "2026-12-09T10:00:00Z",
+        "revision": 2,
+        "status": "ready"
+      }
+    },
+    "statusAfterReset": {
+      "cloud": true,
+      "command": "sandbox status",
+      "environment": "staging",
+      "exitCode": 0,
+      "ok": true,
+      "sandbox": {
+        "bundleId": "7d3f9a10-5b2c-4e8d-9f01-23456789abcd",
+        "endpoint": "https://sbx-0b6c1d4e111142228333944455556666.sbx.axiomcore.dev",
+        "environment": "staging",
+        "expiresAt": "2026-12-10T10:00:00Z",
+        "health": {
+          "checkedAt": "2026-12-09T10:20:00Z",
+          "status": "healthy"
+        },
+        "id": "0b6c1d4e-1111-4222-8333-944455556666",
+        "instanceId": "sbx-0b6c1d4e111142228333944455556666",
+        "readyAt": "2026-12-09T10:00:05Z",
+        "requestedAt": "2026-12-09T10:00:00Z",
+        "revision": 3,
+        "status": "ready"
+      }
+    }
+  },
+  "environment": "staging",
+  "path": "/api/v1/projects/demo/infrastructure/environments/staging/sandbox",
+  "project": "demo",
+  "requests": [
+    {
+      "action": "status",
+      "body": null,
+      "idempotency_key": false,
+      "method": "GET",
+      "path": "/api/v1/projects/demo/infrastructure/environments/staging/sandbox"
+    },
+    {
+      "action": "reset",
+      "body": {},
+      "idempotency_key": true,
+      "method": "POST",
+      "path": "/api/v1/projects/demo/infrastructure/environments/staging/sandbox/reset"
+    },
+    {
+      "action": "status",
+      "body": null,
+      "idempotency_key": false,
+      "method": "GET",
+      "path": "/api/v1/projects/demo/infrastructure/environments/staging/sandbox"
+    },
+    {
+      "action": "delete",
+      "body": null,
+      "idempotency_key": true,
+      "method": "DELETE",
+      "path": "/api/v1/projects/demo/infrastructure/environments/staging/sandbox"
+    }
+  ],
+  "schema": "axiom-infra-sandbox-parity/v1"
+}

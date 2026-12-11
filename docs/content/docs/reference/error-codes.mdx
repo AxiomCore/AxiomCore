@@ -452,13 +452,20 @@ text form is `error[{code}]: {subject}: {message}`. See
 | `AIN368` | Workload "`{workload}`": endpoint `{endpoint}` answers with server-sent events, an NDJSON stream or a WebSocket; a `{host}` returns one bounded response per request | error | Return a JSON response, or serve the endpoint from a container workload. |
 | `AIN369` | Workload "`{workload}`": upload `{name}` accepts up to `{n}` bytes, but a Lambda request carries at most 6291456 bytes | error | Lower the maximum, or upload directly to a bucket with a signed upload URL. |
 | `AIN362` | Binding `{name}` → `{kind}` `{id}` on `{provider}`: there is no adapter, a cache needs an emulator this development host does not run, or a GCP collection has no emulator. When starting: `{name}` needs the `{provider}` adapter, which this Axiom server does not include yet | error | The development host serves storage and `app` bindings only. Remove the call or use a hand-written resource. |
-| `AIN372` | Hosted backend uses `{name}` (`{kind}` `{id}`), which needs egress the hosted platform does not allow yet | error | Use the `development` or `local-postgres` target. |
+| `AIN372` | Hosted backend uses `{name}` (`{kind}` `{id}`), which needs egress the hosted platform does not allow yet | error | In an emulated environment, start its hosted sandbox with `axiom infra sandbox up --cloud` and link again: the binding then goes through the sandbox. A cache stays `AIN372` in a live environment. Otherwise use the `development` or `local-postgres` target. See [Hosted egress](/infrastructure/link#hosted-egress). |
 | `AIN382` | `{n}` configuration values (`{bytes}` bytes of names) exceed the hosted limit | error | Bind fewer values for the hosted target. |
 | `AIN384` | Generated file `{file}` was edited by hand; the edit was discarded | warning | Do not edit generated files. |
 | `AIN385` | The backend plan has guards but no authentication source is available for `{workload}` in `{env}` | error | Sign an issuer in the backend contract. |
 | `AIN386` | Policy `{policy}` (or the admission of action `{action}`) needs coordination and no coordination store is bound to `{workload}` | error | A shared coordination store is not available yet. |
 | `AXINFRA_LINK_NAME_ESCAPED` | The configuration name for `{resource}` key `{key}` is `{name}` | warning | No action needed: the escaped name is used. |
 | `AXINFRA_LINK_INTERNAL` | Internal: the inputs are inconsistent | error | Rebuild both projects. Report it if it stays. |
+
+### Hosted sandboxes
+
+| Code | Message | Severity | Fix |
+| --- | --- | --- | --- |
+| `AIN297` | `{env}` uses Axiom Cloud resources only (never emulated), or mixes them with emulated cloud resources | error | A hosted sandbox serves AWS and Google Cloud resources only. Use `axiom infra sandbox up` locally for a mixed environment. Refused before any request to Axiom Cloud. See [Hosted sandboxes](/infrastructure/sandbox#hosted-sandboxes---cloud). |
+| `AIN112` | `--instance {name}`: environment instances are not available in this version | error | Remove `--instance`; a hosted sandbox serves the environment itself. |
 
 ### Frontend wiring
 

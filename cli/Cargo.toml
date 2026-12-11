@@ -14,6 +14,10 @@ dev-inspect-ownership = ["axiom-server/dev-inspect-ownership"]
 # (DC8-24): live GCP environments need it in the released binary. Emulated
 # GCP providers bind to the emulator named by AXIOM_INFRA_GCP_ENDPOINT.
 infra-gcp = ["dep:infra-gcp"]
+# IF15 (HS-9): also accept the test hosted-sandbox domain
+# `http://<instance>.sbx.localhost:<port>` (tests against a local control
+# plane only). A release build with it is a compile error (infra_sandbox_cloud.rs).
+hosted-sandbox-test-domain = ["infra-model/hosted-sandbox-test-domain"]
 
 [dependencies]
 axiom-lib = { path = "../../axiom-lib" }

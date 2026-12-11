@@ -18,40 +18,7 @@ const BACKEND_MANIFEST: &str = "type = \"backend\"\ntargets = [\"server\"]\n\n[p
 /// The shop-full workload binds `files`, `orders`, `sessions` and `avatars`
 /// to infrastructure resources; `bind` takes hand-written resources that fit
 /// the interface (one operation each is enough).
-const SHOP_FULL_BACKEND: &str = r#"project(id: "shop.backend", version: "1.0.0")
-use infrastructure Infra from "infra"
-
-model ObjectDelete { key: String ifVersion: String? }
-model ItemKey { pk: String sk: String? }
-model ItemDelete { key: Models.ItemKey ifVersion: String? }
-model Order { orderId: String }
-model OrderSend { body: Models.Order attributes: Map<String, String>? deduplicationId: String? }
-model OrderSent { messageId: String }
-model Ack { ok: Bool }
-
-resource files(lifetime: ProviderLifetime.application) {
-  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
-}
-resource avatars(lifetime: ProviderLifetime.application) {
-  operation delete(input: Models.ObjectDelete, output: Void, effect: EffectKind.delete)
-}
-resource sessions(lifetime: ProviderLifetime.application) {
-  operation delete(input: Models.ItemDelete, output: Void, effect: EffectKind.delete)
-}
-resource orders(lifetime: ProviderLifetime.application) {
-  operation send(input: Models.OrderSend, output: Models.OrderSent, effect: EffectKind.publish)
-}
-
-action place(kind: ActionKind.command, input: Models.Order, output: Models.Ack) {
-  managed {
-    let sent = await Resources.orders.send(input: {body: {orderId: Input.orderId}})
-    await Resources.files.delete(input: {key: sent.messageId})
-    await Resources.avatars.delete(input: {key: sent.messageId})
-    await Resources.sessions.delete(input: {key: {pk: sent.messageId}})
-    return {ok: true}
-  }
-}
-"#;
+const SHOP_FULL_BACKEND: &str = include_str!("support/shop_full_backend.acore");
 
 fn acore_fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acore/tests/fixtures")
@@ -875,4 +842,155 @@ fn run_env_passes_database_flags_to_the_development_database() {
     );
     // The connection URL (which may hold a password) is never printed.
     assert!(!err.contains("nobody@"), "{}", text(&with));
+}
+
+// ---------------------------------------------------- hosted egress (IF15 HS-11)
+
+/// A loopback Axiom Cloud that knows one project (`shop`) and answers the sandbox status of
+/// environment `sandbox` with `sandbox` (`None`: the environment has no hosted sandbox).
+/// Records each request line.
+struct FakeCloud {
+    url: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeCloud {
+    fn start(sandbox: Option<serde_json::Value>) -> FakeCloud {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, done) = (seen.clone(), stop.clone());
+        let worker = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let mut s = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                let mut head = Vec::new();
+                let mut b = [0];
+                while !head.ends_with(b"\r\n\r\n") && s.read_exact(&mut b).is_ok() {
+                    head.push(b[0]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_owned();
+                log.lock().unwrap().push(line.clone());
+                let path = line.split(' ').nth(1).unwrap_or("");
+                let (status, body) = match path {
+                    "/api/v1/projects" => (
+                        "200 OK",
+                        serde_json::json!([{"id": "p-1", "name": "shop", "slug": "shop", "visibility": "private", "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-10T00:00:00Z"}]).to_string(),
+                    ),
+                    "/api/v1/projects/shop/infrastructure/environments/sandbox/sandbox" => match &sandbox {
+                        Some(v) => ("200 OK", v.to_string()),
+                        None => ("404 Not Found", r#"{"code":"AXINFRA_SANDBOX_NOT_FOUND","category":"notFound","message":"No hosted sandbox","retryable":false}"#.to_owned()),
+                    },
+                    _ => ("404 Not Found", r#"{"code":"AXINFRA_API_NOT_FOUND","category":"notFound","message":"No such route","retryable":false}"#.to_owned()),
+                };
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        FakeCloud { url, seen, stop, worker: Some(worker) }
+    }
+}
+
+impl Drop for FakeCloud {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+const SANDBOX_HOST: &str = "sbx-0123456789abcdef0123456789abcdef.sbx.example.test";
+
+fn sandbox_view(status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "s-1", "environment": "sandbox", "instanceId": "sbx-0123456789abcdef0123456789abcdef", "status": status,
+        "endpoint": format!("https://{SANDBOX_HOST}"), "revision": 1, "requestedAt": "2026-12-10T00:00:00Z"
+    })
+}
+
+/// shop-full without its SQL database (a hosted sandbox serves cloud resources only), signed in
+/// to `cloud` with the infrastructure folder linked to project `shop`.
+fn hosted_shop(cloud: &str) -> (Shop, Vec<(String, String)>) {
+    let infra: String = fixture("infrastructure/imports/valid/shop-full/main.acore").lines().filter(|l| !l.contains("sqlDatabase")).map(|l| format!("{l}\n")).collect();
+    let shop = Shop::new(&infra, SHOP_FULL_BACKEND);
+    let profile = shop.root.join(".profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let auth = serde_json::json!({"access_token": "fake-session", "refresh_token": "fake-refresh", "projects": {shop.infra().to_string_lossy(): "shop"}});
+    std::fs::write(profile.join("auth.json"), auth.to_string()).unwrap();
+    let p = profile.to_string_lossy().into_owned();
+    let env = vec![("AXIOM_CLOUD_URL".into(), cloud.to_owned()), ("HOME".into(), p.clone()), ("AXIOM_LOCAL_PROFILE_DIR".into(), p)];
+    (shop, env)
+}
+
+fn hosted_link(shop: &Shop, env: &[(String, String)]) -> Output {
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    axiom(&shop.infra(), &["infra", "link", "--env", "sandbox", "--target", "hosted", "--json"], &env)
+}
+
+/// F5: with the environment's hosted sandbox live, a hosted link succeeds; its bindings go
+/// through the sandbox gateway, attested as the workload (`deployment.json` `egressHosts`).
+#[test]
+fn hosted_link_goes_through_the_live_hosted_sandbox() {
+    for status in ["ready", "resetting"] {
+        let cloud = FakeCloud::start(Some(sandbox_view(status)));
+        let (shop, env) = hosted_shop(&cloud.url);
+        let out = hosted_link(&shop, &env);
+        assert!(out.status.success(), "{status}: {}", text(&out));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let link = &v["links"][0];
+        assert_eq!(link["workload"], "workload.api", "{v}");
+        assert_eq!(link["egressHosts"], serde_json::json!([{"host": SANDBOX_HOST, "kind": "infraSandbox", "workload": "api"}]), "{v}");
+        let dir = PathBuf::from(link["directory"].as_str().unwrap());
+        let deployment: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("deployment.json")).unwrap()).unwrap();
+        assert_eq!(deployment["egressHosts"], link["egressHosts"]);
+        // Only the project list and the status were asked; no credential was fetched.
+        let seen = cloud.seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|l| l.starts_with("GET /api/v1/projects/shop/infrastructure/environments/sandbox/sandbox ")), "{seen:?}");
+        assert!(!seen.iter().any(|l| l.contains("credentials")), "{seen:?}");
+    }
+}
+
+/// Without a live hosted sandbox (none, or a failed one), or without Cloud, the hosted
+/// bindings stay `AIN372` with the `sandbox up --cloud` note, and nothing is written.
+#[test]
+fn hosted_link_without_a_live_sandbox_stays_ain372() {
+    for (case, sandbox) in [("none", None), ("failed", Some(sandbox_view("failed")))] {
+        let cloud = FakeCloud::start(sandbox);
+        let (shop, env) = hosted_shop(&cloud.url);
+        let out = hosted_link(&shop, &env);
+        assert!(!out.status.success(), "{case}: {}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("AIN372") && err.contains("sandbox up --cloud"), "{case}: {}", text(&out));
+        assert!(!err.contains("could not ask Axiom Cloud"), "{case}: {}", text(&out));
+        assert!(tree(&shop.generated()).is_empty(), "{case}: {:?}", tree(&shop.generated()).keys().collect::<Vec<_>>());
+    }
+    // Not signed in: the link says why it could not ask, and keeps the refusal.
+    let (shop, mut env) = hosted_shop("http://127.0.0.1:9");
+    std::fs::remove_file(shop.root.join(".profile/auth.json")).unwrap();
+    env.retain(|(k, _)| k != "AXIOM_CLOUD_URL");
+    let out = hosted_link(&shop, &env);
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("could not ask Axiom Cloud") && err.contains("AIN372"), "{}", text(&out));
+    // The development target never asks Cloud.
+    let cloud = FakeCloud::start(Some(sandbox_view("ready")));
+    let (shop, env) = hosted_shop(&cloud.url);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let out = axiom(&shop.infra(), &["infra", "link", "--env", "sandbox", "--json"], &env);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(cloud.seen.lock().unwrap().is_empty(), "{:?}", cloud.seen.lock().unwrap());
 }

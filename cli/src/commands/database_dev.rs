@@ -1663,6 +1663,7 @@ pub async fn run_backend_with(
             registry_file_env: "AXIOM_DATABASE_DEV_IDENTITIES".into(),
         }),
         coordination: None,
+        egress_hosts: Vec::new(),
     };
     let deployment_path = root.join(".axiom/database/deployment.json");
     private_write(&deployment_path, &serde_json::to_vec(&deployment)?)?;

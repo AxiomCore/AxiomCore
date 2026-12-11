@@ -21,8 +21,8 @@ use axiom_lib::database::DatabaseContractIR;
 use axiom_lib::deps_manifest::{parse_axiom_deps_v2, AxiomDepsManifestV2, INFRASTRUCTURE_CONTRACT_TYPE};
 use axiom_lib::infrastructure::link::record::{BindingVia, ConfigurationSource, Generated, TargetClass};
 use axiom_lib::infrastructure::link::{
-    self, Approval, BackendInput, LinkDiagnostic, LinkOutput, LinkRecord, LinkSeverity, SiblingInput, WorkloadSelector,
-    IMPLICIT_DEV_WORKLOAD,
+    self, Approval, BackendInput, HostedEgress, LinkDiagnostic, LinkOutput, LinkRecord, LinkSeverity, SiblingInput,
+    WorkloadSelector, IMPLICIT_DEV_WORKLOAD,
 };
 use axiom_lib::infrastructure::outputs::Outputs;
 use axiom_lib::infrastructure::projects_lock::{LockedProject, LockedProjectKind, ProjectDigests, ProjectsLock};
@@ -531,12 +531,17 @@ fn sibling_contracts(infra: &InfraProject, backend: &BackendBuilt) -> Result<Vec
 
 /// Run the link step for `job`. Errors are printed and fail; nothing is written.
 pub fn link_job(job: &LinkJob<'_>) -> Result<Linked> {
+    link_job_egress(job, &HostedEgress::default())
+}
+
+/// `link_job` with what Axiom Cloud reported about hosted egress (IF15 HS-11, HS-13).
+fn link_job_egress(job: &LinkJob<'_>, egress: &HostedEgress) -> Result<Linked> {
     let outputs = read_outputs(&environment_dir(&job.infra.root, job.environment, job.instance))?;
-    link_job_with(job, outputs.as_ref())
+    link_job_with(job, outputs.as_ref(), egress)
 }
 
 /// `link_job` with the outputs given (`None`: link as if none were applied).
-fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>) -> Result<Linked> {
+fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>, egress: &HostedEgress) -> Result<Linked> {
     let siblings_owned = sibling_contracts(job.infra, job.backend)?;
     let siblings: Vec<SiblingInput<'_>> = siblings_owned
         .iter()
@@ -573,7 +578,7 @@ fn link_job_with(job: &LinkJob<'_>, outputs: Option<&Outputs>) -> Result<Linked>
         },
         previous: previous.as_ref(),
     };
-    let output = match link::link(&input) {
+    let output = match link::link_with(&input, egress) {
         Ok(output) => output,
         Err(errors) => {
             print_diagnostics(&errors);
@@ -724,7 +729,7 @@ impl DevSession {
     /// Outputs are not read: the environment is applied right after, which
     /// writes them again (they may be stale or absent before).
     pub fn check_link(&self, backend: &BackendBuilt) -> Result<()> {
-        let linked = link_job_with(&self.job(backend), None)?;
+        let linked = link_job_with(&self.job(backend), None, &HostedEgress::default())?;
         if let Some(deployment) = &linked.output.deployment {
             check_providers(deployment)?;
         }
@@ -943,6 +948,7 @@ fn report(links: &[Linked], as_json: bool, dry_run: bool) -> Result<()> {
                     "workload": l.output.record.workload,
                     "files": if dry_run { Vec::new() } else { l.files.iter().map(|(n, _)| l.dir.join(n)).collect::<Vec<_>>() },
                     "missingAppValues": unset_app_values(&l.output),
+                    "egressHosts": l.output.deployment.as_ref().map(|d| serde_json::to_value(&d.egress_hosts).unwrap_or(Value::Null)).unwrap_or_else(|| json!([])),
                     "warnings": diagnostics_json(&l.warnings),
                     "record": serde_json::to_value(&l.output.record).unwrap_or(Value::Null),
                 })
@@ -965,6 +971,9 @@ fn report(links: &[Linked], as_json: bool, dry_run: bool) -> Result<()> {
             for (name, _) in &l.files {
                 println!("  {}", l.dir.join(name).display());
             }
+            for h in l.output.deployment.iter().flat_map(|d| &d.egress_hosts) {
+                println!("  egress {} ({})", h.host, serde_json::to_value(h.kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default());
+            }
         }
         let missing = unset_app_values(&l.output);
         if !missing.is_empty() {
@@ -976,6 +985,29 @@ fn report(links: &[Linked], as_json: bool, dry_run: bool) -> Result<()> {
 
 // ---------------------------------------------------------------------------
 // axiom infra link / lock
+
+/// What Axiom Cloud says about hosted egress for a `--target hosted` link (IF15 HS-11, HS-13);
+/// the other targets never ask. In an emulated environment, the project's live hosted sandbox
+/// for it (`axiom infra sandbox up --cloud`) lifts `AIN372`: the bindings go through its
+/// gateway, listed in `deployment.json` `egressHosts`. In a live environment (`--dry-run`),
+/// stage 3 is available when the folder is linked to an Axiom Cloud project the signed-in
+/// session reaches; the derived API hosts still need an approval before a deploy. When Cloud
+/// cannot be asked (not signed in, no linked project, no network), the link keeps every
+/// `AIN372` and says why on stderr.
+async fn hosted_egress(infra: &InfraProject, environment: &str, target: LinkTarget, emulated: bool) -> HostedEgress {
+    if target != LinkTarget::Hosted {
+        return HostedEgress::default();
+    }
+    let looked_up = if emulated {
+        super::infra_sandbox_cloud::live_sandbox(&infra.root, environment).await.map(|sandbox| HostedEgress { sandbox, cloud_api: false })
+    } else {
+        super::infra_sandbox_cloud::cloud_project(&infra.root, environment).await.map(|()| HostedEgress { sandbox: None, cloud_api: true })
+    };
+    looked_up.unwrap_or_else(|f| {
+        eprintln!("note: could not ask Axiom Cloud about hosted egress for `{environment}` ({}: {}); hosted bindings stay AIN372", f.code, f.message);
+        HostedEgress::default()
+    })
+}
 
 /// `axiom infra link`.
 pub async fn infra_link(
@@ -1062,6 +1094,7 @@ pub async fn infra_link(
         };
         check_projects_lock(&infra, lock, &artifacts)?;
     }
+    let egress = hosted_egress(&infra, &environment, target, emulated).await;
     let mut links = Vec::new();
     for (alias, declared) in &selected {
         let job = LinkJob {
@@ -1077,7 +1110,7 @@ pub async fn infra_link(
             target: target.into(),
             plan_mode: dry_run && !emulated,
         };
-        links.push(link_job(&job)?);
+        links.push(link_job_egress(&job, &egress)?);
     }
     if !dry_run {
         write_links(&links)?;
@@ -1454,6 +1487,7 @@ mod development_host_tests {
             grants: Default::default(),
             authentication: None,
             coordination: None,
+            egress_hosts: Vec::new(),
         };
         super::check_providers(&deployment).unwrap();
         deployment.bindings.insert("hot".into(), binding("nope"));

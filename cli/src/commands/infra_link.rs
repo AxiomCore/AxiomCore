@@ -379,6 +379,32 @@ fn workload_dir_name(selector: &WorkloadSelector<'_>) -> String {
     }
 }
 
+/// DC10-18 (INT10): `AXINFRA_LINK_HOST_MISMATCH`. Each declared workload's
+/// link record for `environment` (`<env>/<workload>/link.json`) pins the
+/// infrastructure plan it was linked against (`infrastructure.planSha256`);
+/// the environment's `outputs.json` pins the plan last applied. Link needs
+/// outputs of the current plan (AIN311), so it always follows the apply that
+/// changed the plan; a record behind the applied plan means that link was
+/// skipped, and the workload would roll out with a stale host declaration.
+/// `apply` refuses before any change and asks for `axiom infra link`. No
+/// outputs yet, or a workload never linked here: nothing to check. Returns
+/// `(workload, linked plan, applied plan)` per stale workload.
+pub fn stale_links(infra: &InfraProject, environment: &str) -> Result<Vec<(String, String, String)>> {
+    let dir = environment_dir(&infra.root, environment, None);
+    let Some(outputs) = read_outputs(&dir)? else { return Ok(Vec::new()) };
+    let applied = outputs.plan_sha256;
+    let mut stale = Vec::new();
+    for w in &infra.plan.workloads {
+        let short = w.id.strip_prefix("workload.").unwrap_or(&w.id);
+        let Ok(bytes) = std::fs::read(dir.join(short).join("link.json")) else { continue };
+        let Ok(record) = LinkRecord::from_canonical_bytes(&bytes) else { continue };
+        if record.infrastructure.plan_sha256 != applied {
+            stale.push((w.id.clone(), record.infrastructure.plan_sha256.to_hex(), applied.to_hex()));
+        }
+    }
+    Ok(stale)
+}
+
 /// `<infra>/.axiom/infrastructure/<env>[/<instance>]`.
 pub fn environment_dir(infra_root: &Path, environment: &str, instance: Option<&str>) -> PathBuf {
     let mut dir = infra_root.join(".axiom/infrastructure").join(environment);

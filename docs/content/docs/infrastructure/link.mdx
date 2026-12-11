@@ -267,6 +267,11 @@ still links before the environment is applied. `axiom run` applies the
 environment first; `axiom infra link` does not, and running a backend from
 its files before an apply is refused with `AIN311`.
 
+After an apply that changes the plan, link again: each workload's link
+records the plan it was linked against, and the next `axiom infra apply`
+refuses with `AXINFRA_LINK_HOST_MISMATCH` while a workload's link is behind
+the applied plan.
+
 ## Run a backend with `axiom run`
 
 This example is a backend with a PostgreSQL table and an outbound payment

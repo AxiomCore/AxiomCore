@@ -745,6 +745,25 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
         None => None,
     };
     let plan_doc = p.plan();
+    // DC10-18: a workload whose link is behind the applied plan is not rolled out.
+    if !destroy {
+        let stale = infra_link::stale_links(p.infra(), env).map_err(Fail::cli)?;
+        if let Some((w, linked, now)) = stale.first() {
+            return Err(Fail::new(
+                "AXINFRA_LINK_HOST_MISMATCH",
+                format!(
+                    "{w} was linked against plan {} but plan {} is applied; run `axiom infra link --env {env}` before apply{}",
+                    &linked[..12.min(linked.len())],
+                    &now[..12.min(now.len())],
+                    if stale.len() > 1 { format!(" ({} workloads)", stale.len()) } else { String::new() }
+                ),
+            ));
+        }
+        // INT10: a version added to an emulated GCP secret since the last
+        // apply reaches this apply's launch values (outputs pin it; written
+        // again after the apply, which rewrites outputs from state).
+        super::infra_seed::refresh_gcp_secret_versions(p, env).await?;
+    }
     let imports = p.imports(env)?;
     let (change, notes) = match change_file {
         Some(path) => {
@@ -959,6 +978,13 @@ pub(super) async fn cmd_apply_with(p: &Project, env: &str, change_file: Option<&
                 let _ = r.sup.set_status(SandboxStatus::Ready, None);
             }
             return Err(f.data(base));
+        }
+    }
+    // INT10: an emulated GCP environment pins its secrets' latest versions
+    // (no seeds there; AIN342 asks for a version, then apply and link).
+    if !destroy {
+        if let Err(f) = super::infra_seed::refresh_gcp_secret_versions(p, env).await {
+            base["secretVersionsError"] = json!(f.message);
         }
     }
     if let Some(r) = &run {

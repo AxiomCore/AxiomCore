@@ -45,9 +45,12 @@ axiom infra ci comment --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --body "$RU
 Pass values such as the pull-request number to the step through `env:`,
 never by writing `${{ ... }}` into the command itself.
 
-{/* CIACTION: one sentence about the GitHub Action in actions/infra/ goes here once its inputs are final. */}
-A GitHub Action that installs a pinned Axiom CLI and runs these two commands
-is being prepared; its inputs are documented with it.
+The composite GitHub Action in `actions/infra/` of the AxiomCore repository
+runs these two commands for you: give it the instance template as
+`environment` and an exact CLI release as `version`, and it installs that
+CLI, withholds `GITHUB_TOKEN` from `ci run`, and passes the token only to
+`ci comment` (its README lists the other inputs). It is not yet published
+to the GitHub Marketplace.
 
 The job needs these permissions:
 

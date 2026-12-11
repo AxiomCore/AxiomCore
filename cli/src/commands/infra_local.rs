@@ -1057,6 +1057,97 @@ mod tests {
         }
     }
 
+    /// A cloud driver whose `list` always fails with one category (INT14:
+    /// the emulated "unsupported list is empty" rule must not hide other
+    /// errors, or any error on a live binding).
+    struct ListFails(ErrorCategory);
+
+    impl Driver for ListFails {
+        fn provider(&self) -> ProviderKind {
+            ProviderKind::Gcp
+        }
+        fn kinds(&self) -> &[ResourceKind] {
+            &[ResourceKind::Collection, ResourceKind::Bucket]
+        }
+        fn diff(&self, _: &Ctx, _: ResourceKind, _: &Properties, _: &Properties) -> DriverResult<Diff> {
+            unreachable!("diff")
+        }
+        fn read<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Identity) -> Fut<'a, Observed>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            unreachable!("read")
+        }
+        fn reconcile<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Desired, _: Observed) -> Fut<'a, Reconciled>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            unreachable!("reconcile")
+        }
+        fn delete<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Identity, _: DeleteRemoval) -> Fut<'a, Deleted>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            unreachable!("delete")
+        }
+        fn list<'l0, 'l1, 'l2, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 ListScope, _: Option<String>) -> Fut<'a, ListPage>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            Self: 'a,
+        {
+            let category = self.0;
+            Box::pin(async move { Err(err(category, "StubList", "list failed")) })
+        }
+        fn probe<'l0, 'l1, 'l2, 'l3, 'a>(&'l0 self, _: &'l1 Ctx, _: &'l2 Identity, _: &'l3 Attributes) -> Fut<'a, Probe>
+        where
+            'l0: 'a,
+            'l1: 'a,
+            'l2: 'a,
+            'l3: 'a,
+            Self: 'a,
+        {
+            unreachable!("probe")
+        }
+    }
+
+    #[tokio::test]
+    async fn emulated_unsupported_list_is_empty_but_other_errors_surface() {
+        let routed = |c| Routed::new(Arc::new(ListFails(c)), Arc::new(LocalDriver::new(Path::new("/nonexistent"))));
+        let scope = |kind| ListScope { project: "p".into(), environment: Some("preview~pr-1".into()), kind };
+        let mut emulated = ctx("p", "preview~pr-1", "collection.c");
+        emulated.provider = ProviderKind::Gcp;
+        let mut live = emulated.clone();
+        live.mode = Mode::Live;
+
+        // Emulated, a kind the emulator cannot serve: an empty last page.
+        let page = routed(ErrorCategory::Unsupported).list(&emulated, &scope(Some(ResourceKind::Collection)), None).await.unwrap();
+        assert!(page.items.is_empty() && page.cursor.is_none());
+        // Emulated, any other failure still fails the list (and so the destroy).
+        for c in [ErrorCategory::Transient, ErrorCategory::Unauthorized, ErrorCategory::NotFound, ErrorCategory::Validation] {
+            let e = routed(c).list(&emulated, &scope(Some(ResourceKind::Collection)), None).await.unwrap_err();
+            assert_eq!(e.category, c);
+        }
+        // Live: never masked, not even `unsupported`.
+        for c in [ErrorCategory::Unsupported, ErrorCategory::Transient] {
+            let e = routed(c).list(&live, &scope(Some(ResourceKind::Bucket)), None).await.unwrap_err();
+            assert_eq!(e.category, c);
+        }
+        // A listing without a kind goes to the cloud driver unchanged.
+        let e = routed(ErrorCategory::Unsupported).list(&emulated, &scope(None), None).await.unwrap_err();
+        assert_eq!(e.category, ErrorCategory::Unsupported);
+    }
+
     #[test]
     fn engine_major_and_names() {
         let p = Properties::from([("engine".to_owned(), TypedValue::Enum("SqlEngine.postgres17".into()))]);

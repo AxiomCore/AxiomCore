@@ -1228,7 +1228,7 @@ impl Github {
             }
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             if !(200..300).contains(&status) {
-                let message = v["message"].as_str().map(|m| sanitize(m)).unwrap_or_default();
+                let message = v["message"].as_str().map(sanitize).unwrap_or_default();
                 return Err(Fail::new(GITHUB_FAILED, format!("{method} {path}: HTTP {status} {message}").trim_end().to_owned()));
             }
             return Ok((status, v, h("link")));

@@ -614,14 +614,15 @@ async fn comment_is_created_once_then_updated_by_marker() {
     gh.state.lock().unwrap().fail_first = vec![(502, None), (403, Some(1))];
     let done = ci_comment(&gh.url, token, "acme/shop", 7, &body).await.unwrap_or_else(|f| panic!("{}: {}", f.code, f.message));
     assert_eq!((done.json["action"].as_str(), done.json["commentId"].as_u64()), (Some("updated"), Some(id)));
-    let s = gh.state.lock().unwrap();
-    let ours: Vec<&(u64, String)> = s.comments.iter().filter(|c| c.1.starts_with("<!-- axiom-infra:shop.infra:preview -->")).collect();
-    assert_eq!(ours.len(), 1, "one comment per marker");
-    assert!(ours[0].1.contains("Applied again."));
-    assert_eq!(s.comments.len(), 121);
-    assert!(s.log.iter().any(|l| l.contains("page=2")), "paged: {:?}", s.log);
-    assert!(s.log.iter().any(|l| l.starts_with("PATCH /repos/acme/shop/issues/comments/")));
-    drop(s);
+    {
+        let s = gh.state.lock().unwrap();
+        let ours: Vec<&(u64, String)> = s.comments.iter().filter(|c| c.1.starts_with("<!-- axiom-infra:shop.infra:preview -->")).collect();
+        assert_eq!(ours.len(), 1, "one comment per marker");
+        assert!(ours[0].1.contains("Applied again."));
+        assert_eq!(s.comments.len(), 121);
+        assert!(s.log.iter().any(|l| l.contains("page=2")), "paged: {:?}", s.log);
+        assert!(s.log.iter().any(|l| l.starts_with("PATCH /repos/acme/shop/issues/comments/")));
+    }
     // Another template's marker is another comment.
     let mut other = sample_view();
     other.template = "review".into();

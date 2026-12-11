@@ -192,7 +192,7 @@ impl World {
         let q = api.json(Service::Sqs, "GetQueueUrl", json!({"QueueName": self.queue}), OpKind::Read).await.unwrap();
         let url = q["QueueUrl"].as_str().unwrap().to_owned();
         let a = api.json(Service::Sqs, "GetQueueAttributes", json!({"QueueUrl": url, "AttributeNames": ["All"]}), OpKind::Read).await.unwrap();
-        let r = api.s3("ListBuckets", http::Method::GET, "", "", None, OpKind::Read).await.unwrap();
+        let r = api.s3("ListBuckets", http1::Method::GET, "", "", None, OpKind::Read).await.unwrap();
         let body = String::from_utf8_lossy(&r.body).into_owned();
         let at = body.find(&format!("<Name>{}</Name>", self.bucket)).expect("bucket listed");
         let created = body[at..].split("<CreationDate>").nth(1).and_then(|x| x.split('<').next()).unwrap_or("").to_owned();

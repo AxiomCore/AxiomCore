@@ -54,7 +54,7 @@ capability rather than inherited by the entire platform.
 | Swift / Apple integration | Experimental | Runtime distribution foundations without full public binding parity. |
 | Acore UI and `.axiomapp` | Alpha | Browser, Android Emulator, and iOS Simulator development workflows. |
 | Axiom Cloud Dashboard | Alpha | Accounts, projects, contracts, release evidence, environments, tests, reviews, and observability. |
-| Axiom Studio (macOS Apple Silicon) | Alpha | Standalone desktop app ([Download v0.5.2](https://github.com/AxiomCore/AxiomCore/releases/tag/studio-v0.5.2)); ad-hoc signed macOS 13+ `arm64` build. Windows build paused. |
+| Axiom Studio (macOS Apple Silicon) | Alpha | Standalone desktop app ([Download v0.5.3](https://github.com/AxiomCore/AxiomCore/releases/tag/studio-v0.5.3)); ad-hoc signed macOS 13+ `arm64` build. Windows build paused. |
 | Acode and Axiom Marketplace | Coming soon | Product direction only; no supported installation workflow today. |
 
 Read the [full support matrix](./docs/content/docs/introduction/support-matrix.mdx)
